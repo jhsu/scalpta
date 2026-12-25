@@ -1,0 +1,93 @@
+namespace scalpta.units
+
+// Model length units. Geometry is unitless f64 internally; conversion happens at I/O boundaries.
+
+@derive(Copy, Eq, Show)
+pub enum Unit {
+    Micrometer
+    Millimeter
+    Centimeter
+    Meter
+    Inch
+    Foot
+}
+
+pub struct UnknownUnit {
+    pub raw: str
+}
+
+pub fn Unit.default() -> Unit {
+    .Meter
+}
+
+pub fn Unit.parse(s: str) -> Unit fails { UnknownUnit } {
+    let t = s.trim()
+    let low = to_ascii_lower(t)
+    match low {
+        "m" | "meter" | "meters" | "metre" | "metres" => .Meter
+        "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => .Millimeter
+        "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" => .Centimeter
+        "um" | "micron" | "microns" | "micrometer" | "micrometers" | "micrometre" | "micrometres" => .Micrometer
+        "in" | "inch" | "inches" => .Inch
+        "ft" | "foot" | "feet" => .Foot
+        _ => fail UnknownUnit { raw: t.clone() }
+    }
+}
+
+pub fn Unit.meters_per_unit(u: Unit) -> f64 {
+    match u {
+        .Micrometer => 1e-6
+        .Millimeter => 1e-3
+        .Centimeter => 1e-2
+        .Meter => 1.0
+        .Inch => 0.0254
+        .Foot => 0.3048
+    }
+}
+
+pub fn Unit.symbol(u: Unit) -> str {
+    match u {
+        .Micrometer => "um"
+        .Millimeter => "mm"
+        .Centimeter => "cm"
+        .Meter => "m"
+        .Inch => "in"
+        .Foot => "ft"
+    }
+}
+
+pub fn Unit.threemf_name(u: Unit) -> str {
+    match u {
+        .Micrometer => "micron"
+        .Millimeter => "millimeter"
+        .Centimeter => "centimeter"
+        .Meter => "meter"
+        .Inch => "inch"
+        .Foot => "foot"
+    }
+}
+
+pub fn to_ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+test "unit parse aliases and scale" {
+    assert Unit.parse("MM")? == .Millimeter
+    assert Unit.parse("metres")? == .Meter
+    assert Unit.parse("inches")? == .Inch
+    assert Unit.parse("micron")? == .Micrometer
+    assert Unit.Millimeter.meters_per_unit() == 1e-3
+    assert Unit.Inch.symbol() == "in"
+    assert Unit.Meter.threemf_name() == "meter"
+    let bad = try Unit.parse("parsec")
+    assert bad.is_err()
+}

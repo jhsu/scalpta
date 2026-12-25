@@ -1,0 +1,537 @@
+namespace scalpta.mesh
+
+// Double-precision polyhedral B-Rep mesh with semantic face tags, PBR materials,
+// pivot/smoothing metadata, triangulation, welding, and transforms.
+
+@derive(Copy, Eq)
+pub enum Pivot {
+    Origin
+    Center
+    Base
+    Point { x_bits: u64, y_bits: u64, z_bits: u64 }
+}
+
+pub fn Pivot.point(p: scalpta.math.Vec3) -> Pivot {
+    .Point {
+        x_bits: std.f64.to_bits(p.x)
+        y_bits: std.f64.to_bits(p.y)
+        z_bits: std.f64.to_bits(p.z)
+    }
+}
+
+pub fn Pivot.resolve(p: Pivot, bb: scalpta.math.Aabb) -> scalpta.math.Vec3 {
+    match p {
+        .Origin => scalpta.math.Vec3.zero()
+        .Center => bb.center()
+        .Base => {
+            let c = bb.center()
+            scalpta.math.Vec3.new(c.x, c.y, bb.min.z)
+        }
+        .Point { x_bits, y_bits, z_bits } => scalpta.math.Vec3.new(
+            std.f64.from_bits(x_bits)
+            std.f64.from_bits(y_bits)
+            std.f64.from_bits(z_bits)
+        )
+    }
+}
+
+pub struct Material {
+    pub name: str
+    /// Display sRGB [r, g, b] + linear alpha in 0.0..=1.0
+    pub r: f64 = 0.78
+    pub g: f64 = 0.78
+    pub b: f64 = 0.80
+    pub alpha: f64 = 1.0
+    pub metallic: f64 = 0.0
+    pub roughness: f64 = 0.5
+    pub emissive_r: f64 = 0.0
+    pub emissive_g: f64 = 0.0
+    pub emissive_b: f64 = 0.0
+    pub emissive_strength: f64 = 1.0
+    pub transmission: f64 = 0.0
+    pub ior: f64 = 1.5
+    pub double_sided: bool = false
+}
+
+pub fn Material.default() -> Material {
+    Material { name: "default" }
+}
+
+pub fn Material.with_color(name: str, r: f64, g: f64, b: f64) -> Material {
+    Material { name: name.clone(), r, g, b }
+}
+
+pub struct Face {
+    pub verts: Vec<u64>
+    pub tags: Vec<str>
+    pub material_id: u64 = 0
+    pub op_id: u64 = 0
+    pub uvs: Vec<scalpta.math.Vec2> = []
+}
+
+pub fn Face.new(move verts: Vec<u64>, move tags: Vec<str>) -> Face {
+    Face { verts, tags, material_id: 0, op_id: 0, uvs: [] }
+}
+
+pub fn Face.tri(a: u64, b: u64, c: u64, tag: str) -> Face {
+    let vs: Vec<u64> = [a, b, c]
+    let ts: Vec<str> = if tag.is_empty() { [] } else { [tag.clone()] }
+    Face { verts: vs, tags: ts, material_id: 0, op_id: 0, uvs: [] }
+}
+
+pub fn Face.quad(a: u64, b: u64, c: u64, d: u64, tag: str) -> Face {
+    let vs: Vec<u64> = [a, b, c, d]
+    let ts: Vec<str> = if tag.is_empty() { [] } else { [tag.clone()] }
+    Face { verts: vs, tags: ts, material_id: 0, op_id: 0, uvs: [] }
+}
+
+pub fn Face.has_tag(f: Face, tag: str) -> bool {
+    for t in f.tags {
+        if t == tag { return true }
+    }
+    false
+}
+
+pub fn Face.add_tag(mut f: Face, tag: str) {
+    if !tag.is_empty() && !f.has_tag(tag) {
+        f.tags.push(tag.clone())
+    }
+}
+
+pub struct PolyMesh {
+    pub verts: Vec<scalpta.math.Vec3>
+    pub faces: Vec<Face>
+    pub materials: Vec<Material>
+    pub smooth_angle_deg: f64 = 35.0
+    pub smooth_explicit: bool = false
+    pub pivot: Option<Pivot> = .None
+    pub group: Option<str> = .None
+    pub expected_shells: u64 = 1
+    pub is_text3d: bool = false
+}
+
+pub fn PolyMesh.new() -> PolyMesh {
+    PolyMesh {
+        verts: []
+        faces: []
+        materials: [Material.default()]
+    }
+}
+
+pub fn PolyMesh.with_capacity(vcap: u64, fcap: u64) -> PolyMesh {
+    PolyMesh {
+        verts: Vec.with_capacity(vcap)
+        faces: Vec.with_capacity(fcap)
+        materials: [Material.default()]
+    }
+}
+
+pub fn PolyMesh.add_vert(mut m: PolyMesh, p: scalpta.math.Vec3) -> u64 {
+    let idx = m.verts.len()
+    m.verts.push(p)
+    idx
+}
+
+pub fn PolyMesh.add_face(mut m: PolyMesh, move f: Face) {
+    m.faces.push(move f)
+}
+
+pub fn PolyMesh.add_material(mut m: PolyMesh, move mat: Material) -> u64 {
+    let idx = m.materials.len()
+    m.materials.push(move mat)
+    idx
+}
+
+pub fn PolyMesh.aabb(m: PolyMesh) -> scalpta.math.Aabb {
+    let bb = scalpta.math.Aabb.empty()
+    for v in m.verts {
+        bb.include(v)
+    }
+    bb
+}
+
+/// Newell polygon normal (unit length, or zero for degenerate faces).
+pub fn PolyMesh.face_normal(m: PolyMesh, fi: u64) -> scalpta.math.Vec3 {
+    let f = m.faces[fi]
+    let n = f.verts.len()
+    if n < 3 { return scalpta.math.Vec3.zero() }
+    if n == 3 {
+        let a = m.verts[f.verts[0]]
+        let b = m.verts[f.verts[1]]
+        let c = m.verts[f.verts[2]]
+        return b.sub(a).cross(c.sub(a)).normalized()
+    }
+    let nx: f64 = 0.0
+    let ny: f64 = 0.0
+    let nz: f64 = 0.0
+    for i in 0..n {
+        let a = m.verts[f.verts[i]]
+        let b = m.verts[f.verts[(i + 1) % n]]
+        nx += (a.y - b.y) * (a.z + b.z)
+        ny += (a.z - b.z) * (a.x + b.x)
+        nz += (a.x - b.x) * (a.y + b.y)
+    }
+    scalpta.math.Vec3.new(nx, ny, nz).normalized()
+}
+
+pub fn PolyMesh.face_area(m: PolyMesh, fi: u64) -> f64 {
+    let f = m.faces[fi]
+    let n = f.verts.len()
+    if n < 3 { return 0.0 }
+    let v0 = m.verts[f.verts[0]]
+    let total: f64 = 0.0
+    for i in 1..(n - 1) {
+        let e1 = m.verts[f.verts[i]].sub(v0)
+        let e2 = m.verts[f.verts[i + 1]].sub(v0)
+        total += 0.5 * e1.cross(e2).len()
+    }
+    total
+}
+
+pub fn PolyMesh.face_centroid(m: PolyMesh, fi: u64) -> scalpta.math.Vec3 {
+    let f = m.faces[fi]
+    let n = f.verts.len()
+    if n == 0 { return scalpta.math.Vec3.zero() }
+    let sum = scalpta.math.Vec3.zero()
+    for vi in f.verts {
+        sum = sum.add(m.verts[vi])
+    }
+    sum.div(n.to_f64())
+}
+
+/// Fan-triangulate a single face into (a, b, c) vertex index triples.
+/// Uses ear-clipping in 2D projection for non-convex polygons (>4 verts).
+pub fn triangulate_face_indices(m: PolyMesh, fi: u64) -> Vec<(u64, u64, u64)> {
+    let f = m.faces[fi]
+    let n = f.verts.len()
+    let out: Vec<(u64, u64, u64)> = []
+    if n < 3 { return out }
+    if n == 3 {
+        out.push((f.verts[0], f.verts[1], f.verts[2]))
+        return out
+    }
+    if n == 4 {
+        // Choose diagonal with better triangle quality (avoid folded quad).
+        let p0 = m.verts[f.verts[0]]
+        let p1 = m.verts[f.verts[1]]
+        let p2 = m.verts[f.verts[2]]
+        let p3 = m.verts[f.verts[3]]
+        let n02a = p1.sub(p0).cross(p2.sub(p0))
+        let n02b = p2.sub(p0).cross(p3.sub(p0))
+        if n02a.dot(n02b) >= 0.0 {
+            out.push((f.verts[0], f.verts[1], f.verts[2]))
+            out.push((f.verts[0], f.verts[2], f.verts[3]))
+        } else {
+            out.push((f.verts[1], f.verts[2], f.verts[3]))
+            out.push((f.verts[1], f.verts[3], f.verts[0]))
+        }
+        return out
+    }
+    // General polygon ear-clipping projected onto the face normal plane.
+    let normal = m.face_normal(fi)
+    if normal.len_sq() < 1e-18 {
+        for i in 1..(n - 1) {
+            out.push((f.verts[0], f.verts[i], f.verts[i + 1]))
+        }
+        return out
+    }
+    let up = if scalpta.math.abs_f64(normal.z) < 0.9 {
+        scalpta.math.Vec3.unit_z()
+    } else {
+        scalpta.math.Vec3.unit_x()
+    }
+    let u_ax = up.cross(normal).normalized()
+    let v_ax = normal.cross(u_ax).normalized()
+    let p0 = m.verts[f.verts[0]]
+
+    let poly: Vec<u64> = []
+    let pts2: Vec<scalpta.math.Vec2> = []
+    for i in 0..n {
+        let vi = f.verts[i]
+        poly.push(vi)
+        let d = m.verts[vi].sub(p0)
+        pts2.push(scalpta.math.Vec2.new(d.dot(u_ax), d.dot(v_ax)))
+    }
+
+    let rem: Vec<u64> = []
+    for i in 0..n { rem.push(i) }
+
+    let guard: u64 = n * n + 4
+    while rem.len() > 3 && guard > 0 {
+        guard -= 1
+        let mlen = rem.len()
+        let clipped = false
+        for i in 0..mlen {
+            let ip = if i == 0 { mlen - 1 } else { i - 1 }
+            let inx = if i + 1 < mlen { i + 1 } else { 0 }
+            let a = pts2[rem[ip]]
+            let b = pts2[rem[i]]
+            let c = pts2[rem[inx]]
+            let area2 = b.sub(a).cross(c.sub(a))
+            if area2 <= 1e-12 { continue }
+            let ok = true
+            for j in 0..mlen {
+                if j == ip || j == i || j == inx { continue }
+                let p = pts2[rem[j]]
+                let c1 = b.sub(a).cross(p.sub(a))
+                let c2 = c.sub(b).cross(p.sub(b))
+                let c3 = a.sub(c).cross(p.sub(c))
+                if c1 >= -1e-12 && c2 >= -1e-12 && c3 >= -1e-12 {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                out.push((poly[rem[ip]], poly[rem[i]], poly[rem[inx]]))
+                let next_rem: Vec<u64> = []
+                for k in 0..mlen {
+                    if k != i { next_rem.push(rem[k]) }
+                }
+                rem = next_rem
+                clipped = true
+                break
+            }
+        }
+        if !clipped {
+            // Fallback fan for nearly collinear/degenerate polygon
+            for i in 1..(rem.len() - 1) {
+                out.push((poly[rem[0]], poly[rem[i]], poly[rem[i + 1]]))
+            }
+            return out
+        }
+    }
+    if rem.len() == 3 {
+        out.push((poly[rem[0]], poly[rem[1]], poly[rem[2]]))
+    }
+    out
+}
+
+/// Return a triangulated copy of the mesh preserving face tags, materials, and op_id.
+pub fn PolyMesh.triangulated(m: PolyMesh) -> PolyMesh {
+    let out = PolyMesh {
+        verts: m.verts.clone()
+        faces: Vec.with_capacity(m.faces.len() * 2)
+        materials: m.materials.clone()
+        smooth_angle_deg: m.smooth_angle_deg
+        smooth_explicit: m.smooth_explicit
+        pivot: m.pivot
+        group: m.group.clone()
+        expected_shells: m.expected_shells
+        is_text3d: m.is_text3d
+    }
+    for fi in 0..m.faces.len() {
+        let src = m.faces[fi]
+        let tris = triangulate_face_indices(m, fi)
+        for t in tris {
+            let (a, b, c) = t
+            let nf = Face {
+                verts: [a, b, c]
+                tags: src.tags.clone()
+                material_id: src.material_id
+                op_id: src.op_id
+                uvs: []
+            }
+            out.faces.push(move nf)
+        }
+    }
+    out
+}
+
+pub fn PolyMesh.translate(mut m: PolyMesh, dx: f64, dy: f64, dz: f64) {
+    let d = scalpta.math.Vec3.new(dx, dy, dz)
+    for i in 0..m.verts.len() {
+        m.verts[i] = m.verts[i].add(d)
+    }
+}
+
+pub fn PolyMesh.rotate_euler_deg(mut m: PolyMesh, rx: f64, ry: f64, rz: f64) {
+    let mat = scalpta.math.Mat3.euler_xyz_deg(rx, ry, rz)
+    for i in 0..m.verts.len() {
+        m.verts[i] = mat.mul_vec(m.verts[i])
+    }
+}
+
+pub fn PolyMesh.scale_xyz(mut m: PolyMesh, sx: f64, sy: f64, sz: f64) {
+    let flip = (sx * sy * sz) < 0.0
+    for i in 0..m.verts.len() {
+        let v = m.verts[i]
+        m.verts[i] = scalpta.math.Vec3.new(v.x * sx, v.y * sy, v.z * sz)
+    }
+    if flip {
+        m.flip_winding()
+    }
+}
+
+pub fn PolyMesh.flip_winding(mut m: PolyMesh) {
+    for fi in 0..m.faces.len() {
+        m.faces[fi].verts.reverse()
+        if !m.faces[fi].uvs.is_empty() {
+            m.faces[fi].uvs.reverse()
+        }
+    }
+}
+
+/// Merge another mesh into `m` (remapping vertex and material indices).
+pub fn PolyMesh.merge_from(mut m: PolyMesh, other: PolyMesh) {
+    let v_off = m.verts.len()
+    for v in other.verts {
+        m.verts.push(v)
+    }
+    let mat_map: Vec<u64> = []
+    for omat in other.materials {
+        let found: Option<u64> = .None
+        for mi in 0..m.materials.len() {
+            let em = m.materials[mi]
+            if em.name == omat.name && em.r == omat.r && em.g == omat.g && em.b == omat.b
+                && em.alpha == omat.alpha && em.metallic == omat.metallic && em.roughness == omat.roughness
+            {
+                found = .Some(mi)
+                break
+            }
+        }
+        if found is .Some(mi) {
+            mat_map.push(mi)
+        } else {
+            let ni = m.materials.len()
+            m.materials.push(omat.clone())
+            mat_map.push(ni)
+        }
+    }
+    for f in other.faces {
+        let nvs: Vec<u64> = Vec.with_capacity(f.verts.len())
+        for vi in f.verts {
+            nvs.push(vi + v_off)
+        }
+        let mid = if f.material_id < mat_map.len() { mat_map[f.material_id] } else { 0 }
+        let nf = Face {
+            verts: nvs
+            tags: f.tags.clone()
+            material_id: mid
+            op_id: f.op_id
+            uvs: f.uvs.clone()
+        }
+        m.faces.push(move nf)
+    }
+}
+
+/// Weld vertices within `tol` using spatial grid hashing, and compact unused vertices & degenerate faces.
+pub fn PolyMesh.weld(mut m: PolyMesh, tol: f64) {
+    let n = m.verts.len()
+    if n == 0 { return }
+    let eps = if tol > 0.0 { tol } else { 1e-7 }
+    let inv = 1.0 / eps
+
+    let new_verts: Vec<scalpta.math.Vec3> = []
+    let remap: Vec<u64> = Vec.with_capacity(n)
+    let buckets: Map<(i64, i64, i64), Vec<u64>> = Map.new()
+
+    for i in 0..n {
+        let p = m.verts[i]
+        let gx = std.f64.floor(p.x * inv).to_i64()
+        let gy = std.f64.floor(p.y * inv).to_i64()
+        let gz = std.f64.floor(p.z * inv).to_i64()
+        let found: Option<u64> = .None
+        for dx in -1i64..=1i64 {
+            if found.is_some() { break }
+            for dy in -1i64..=1i64 {
+                if found.is_some() { break }
+                for dz in -1i64..=1i64 {
+                    let key = (gx + dx, gy + dy, gz + dz)
+                    if buckets.get_view(key) is .Some(list) {
+                        for k in 0..list.len() {
+                            let cand = list[k]
+                            if new_verts[cand].dist(p) <= eps {
+                                found = .Some(cand)
+                                break
+                            }
+                        }
+                    }
+                    if found.is_some() { break }
+                }
+            }
+        }
+        if found is .Some(idx) {
+            remap.push(idx)
+        } else {
+            let idx = new_verts.len()
+            new_verts.push(p)
+            remap.push(idx)
+            let key = (gx, gy, gz)
+            if buckets.remove(key) is .Some(list) {
+                list.push(idx)
+                buckets.insert(key, move list)
+            } else {
+                let list: Vec<u64> = [idx]
+                buckets.insert(key, move list)
+            }
+        }
+    }
+
+    let kept_faces: Vec<Face> = []
+    for f in m.faces {
+        let cleaned: Vec<u64> = []
+        for vi in f.verts {
+            let nv = remap[vi]
+            if cleaned.is_empty() || cleaned[cleaned.len() - 1] != nv {
+                cleaned.push(nv)
+            }
+        }
+        while cleaned.len() > 1 && cleaned[0] == cleaned[cleaned.len() - 1] {
+            let _ = try cleaned.pop()
+        }
+        if cleaned.len() >= 3 {
+            let nf = Face {
+                verts: cleaned
+                tags: f.tags.clone()
+                material_id: f.material_id
+                op_id: f.op_id
+                uvs: []
+            }
+            kept_faces.push(move nf)
+        }
+    }
+
+    // Compact unreferenced vertices
+    let used: Vec<bool> = Vec.with_capacity(new_verts.len())
+    for _ in 0..new_verts.len() { used.push(false) }
+    for f in kept_faces {
+        for vi in f.verts { used[vi] = true }
+    }
+    let compact_verts: Vec<scalpta.math.Vec3> = []
+    let compact_map: Vec<u64> = Vec.with_capacity(new_verts.len())
+    for i in 0..new_verts.len() {
+        if used[i] {
+            compact_map.push(compact_verts.len())
+            compact_verts.push(new_verts[i])
+        } else {
+            compact_map.push(0)
+        }
+    }
+    for fi in 0..kept_faces.len() {
+        for j in 0..kept_faces[fi].verts.len() {
+            kept_faces[fi].verts[j] = compact_map[kept_faces[fi].verts[j]]
+        }
+    }
+    m.verts = compact_verts
+    m.faces = kept_faces
+}
+
+pub fn PolyMesh.set_op_id(mut m: PolyMesh, op_id: u64) {
+    for fi in 0..m.faces.len() {
+        m.faces[fi].op_id = op_id
+    }
+}
+
+test "mesh basic geometry and weld" {
+    let m = PolyMesh.new()
+    let v0 = m.add_vert(scalpta.math.Vec3.new(0.0, 0.0, 0.0))
+    let v1 = m.add_vert(scalpta.math.Vec3.new(2.0, 0.0, 0.0))
+    let v2 = m.add_vert(scalpta.math.Vec3.new(2.0, 2.0, 0.0))
+    let v3 = m.add_vert(scalpta.math.Vec3.new(0.0, 2.0, 0.0))
+    m.add_face(Face.quad(v0, v1, v2, v3, "top"))
+    assert scalpta.math.abs_f64(m.face_area(0) - 4.0) < 1e-12
+    let n = m.face_normal(0)
+    assert scalpta.math.abs_f64(n.z - 1.0) < 1e-12
+    let tri = m.triangulated()
+    assert tri.faces.len() == 2
+}

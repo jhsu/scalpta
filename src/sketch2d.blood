@@ -1,0 +1,742 @@
+namespace scalpta.sketch2d
+
+// 2D parametric sketches, 2D booleans, polygon offsetting/fillet/chamfer,
+// Bezier/NURBS curves, and watertight 2D-to-3D extrusion with hole bridging.
+
+pub struct Region2d {
+    /// Closed loops: positive signed area (CCW) = outer contour, negative (CW) = hole.
+    pub loops: Vec<Vec<scalpta.math.Vec2>>
+}
+
+pub fn Region2d.from_loop(move pts: Vec<scalpta.math.Vec2>) -> Region2d {
+    let clean = clean_loop(pts)
+    if signed_area_2d(clean) < 0.0 {
+        clean.reverse()
+    }
+    Region2d { loops: [move clean] }
+}
+
+pub fn signed_area_2d(pts: Vec<scalpta.math.Vec2>) -> f64 {
+    let n = pts.len()
+    if n < 3 { return 0.0 }
+    let s: f64 = 0.0
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        s += a.cross(b)
+    }
+    0.5 * s
+}
+
+pub fn clean_loop(pts: Vec<scalpta.math.Vec2>) -> Vec<scalpta.math.Vec2> {
+    let out: Vec<scalpta.math.Vec2> = []
+    for p in pts {
+        if out.is_empty() || out[out.len() - 1].sub(p).len() > 1e-9 {
+            out.push(p)
+        }
+    }
+    while out.len() > 1 && out[0].sub(out[out.len() - 1]).len() <= 1e-9 {
+        let _ = try out.pop()
+    }
+    out
+}
+
+pub fn point_in_loop_2d(p: scalpta.math.Vec2, poly: Vec<scalpta.math.Vec2>) -> bool {
+    let n = poly.len()
+    if n < 3 { return false }
+    let inside = false
+    for i in 0..n {
+        let a = poly[i]
+        let b = poly[(i + 1) % n]
+        let cond = (a.y > p.y) != (b.y > p.y)
+        if cond {
+            let x_int = a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y)
+            if p.x < x_int {
+                inside = !inside
+            }
+        }
+    }
+    inside
+}
+
+pub fn point_in_region_2d(p: scalpta.math.Vec2, reg: Region2d) -> bool {
+    let inside = false
+    for lp in reg.loops {
+        if point_in_loop_2d(p, lp) {
+            inside = !inside
+        }
+    }
+    inside
+}
+
+pub fn rect2d(w: f64, h: f64, cx: f64, cy: f64, r: f64, segs: u64) -> Region2d {
+    let hw = scalpta.math.abs_f64(w) * 0.5
+    let hh = scalpta.math.abs_f64(h) * 0.5
+    let rr = scalpta.math.clamp_f64(r, 0.0, scalpta.math.min_f64(hw, hh) * 0.999)
+    let pts: Vec<scalpta.math.Vec2> = []
+    if rr <= 1e-9 {
+        pts.push(scalpta.math.Vec2.new(cx - hw, cy - hh))
+        pts.push(scalpta.math.Vec2.new(cx + hw, cy - hh))
+        pts.push(scalpta.math.Vec2.new(cx + hw, cy + hh))
+        pts.push(scalpta.math.Vec2.new(cx - hw, cy + hh))
+    } else {
+        let arc_n = if segs < 2 { 4 } else { segs }
+        let corners = [
+            (cx + hw - rr, cy - hh + rr, -0.5 * scalpta.math.PI),
+            (cx + hw - rr, cy + hh - rr, 0.0),
+            (cx - hw + rr, cy + hh - rr, 0.5 * scalpta.math.PI),
+            (cx - hw + rr, cy - hh + rr, scalpta.math.PI)
+        ]
+        for ci in 0..4 {
+            let (ox, oy, a0) = corners[ci]
+            for k in 0..=arc_n {
+                let ang = a0 + (0.5 * scalpta.math.PI) * (k.to_f64() / arc_n.to_f64())
+                let (sn, cs) = std.f64.sin_cos(ang)
+                pts.push(scalpta.math.Vec2.new(ox + rr * cs, oy + rr * sn))
+            }
+        }
+    }
+    Region2d.from_loop(move pts)
+}
+
+pub fn circle2d(r: f64, cx: f64, cy: f64, segs: u64) -> Region2d {
+    let n = if segs < 3 { 32 } else { segs }
+    let rad = scalpta.math.abs_f64(r)
+    let pts: Vec<scalpta.math.Vec2> = Vec.with_capacity(n)
+    for i in 0..n {
+        let ang = scalpta.math.TAU * (i.to_f64() / n.to_f64())
+        let (sn, cs) = std.f64.sin_cos(ang)
+        pts.push(scalpta.math.Vec2.new(cx + rad * cs, cy + rad * sn))
+    }
+    Region2d.from_loop(move pts)
+}
+
+pub fn ellipse2d(rx: f64, ry: f64, cx: f64, cy: f64, segs: u64) -> Region2d {
+    let n = if segs < 3 { 32 } else { segs }
+    let pts: Vec<scalpta.math.Vec2> = Vec.with_capacity(n)
+    for i in 0..n {
+        let ang = scalpta.math.TAU * (i.to_f64() / n.to_f64())
+        let (sn, cs) = std.f64.sin_cos(ang)
+        pts.push(scalpta.math.Vec2.new(cx + rx * cs, cy + ry * sn))
+    }
+    Region2d.from_loop(move pts)
+}
+
+pub fn slot2d(length: f64, width: f64, cx: f64, cy: f64, segs: u64) -> Region2d {
+    let r = scalpta.math.abs_f64(width) * 0.5
+    let half_span = scalpta.math.max_f64(0.0, (scalpta.math.abs_f64(length) - scalpta.math.abs_f64(width)) * 0.5)
+    let half_n = if segs < 4 { 16 } else { segs / 2 }
+    let pts: Vec<scalpta.math.Vec2> = []
+    for k in 0..=half_n {
+        let ang = -0.5 * scalpta.math.PI + scalpta.math.PI * (k.to_f64() / half_n.to_f64())
+        let (sn, cs) = std.f64.sin_cos(ang)
+        pts.push(scalpta.math.Vec2.new(cx + half_span + r * cs, cy + r * sn))
+    }
+    for k in 0..=half_n {
+        let ang = 0.5 * scalpta.math.PI + scalpta.math.PI * (k.to_f64() / half_n.to_f64())
+        let (sn, cs) = std.f64.sin_cos(ang)
+        pts.push(scalpta.math.Vec2.new(cx - half_span + r * cs, cy + r * sn))
+    }
+    Region2d.from_loop(move pts)
+}
+
+pub fn regpoly2d(sides: u64, r: f64, cx: f64, cy: f64, rot_deg: f64) -> Region2d {
+    let n = if sides < 3 { 6 } else { sides }
+    let a0 = scalpta.math.deg_to_rad(rot_deg)
+    let pts: Vec<scalpta.math.Vec2> = Vec.with_capacity(n)
+    for i in 0..n {
+        let ang = a0 + scalpta.math.TAU * (i.to_f64() / n.to_f64())
+        let (sn, cs) = std.f64.sin_cos(ang)
+        pts.push(scalpta.math.Vec2.new(cx + r * cs, cy + r * sn))
+    }
+    Region2d.from_loop(move pts)
+}
+
+pub fn chamfer2d(reg: Region2d, d: f64) -> Region2d {
+    let dist = scalpta.math.abs_f64(d)
+    if dist <= 1e-9 { return reg.clone() }
+    let new_loops: Vec<Vec<scalpta.math.Vec2>> = []
+    for lp in reg.loops {
+        let n = lp.len()
+        if n < 3 { continue }
+        let out: Vec<scalpta.math.Vec2> = []
+        for i in 0..n {
+            let prev = lp[(i + n - 1) % n]
+            let curr = lp[i]
+            let next = lp[(i + 1) % n]
+            let e1 = prev.sub(curr)
+            let e2 = next.sub(curr)
+            let l1 = e1.len()
+            let l2 = e2.len()
+            let c1 = scalpta.math.min_f64(dist, l1 * 0.45)
+            let c2 = scalpta.math.min_f64(dist, l2 * 0.45)
+            if l1 > 1e-9 && l2 > 1e-9 {
+                out.push(curr.add(e1.scale(c1 / l1)))
+                out.push(curr.add(e2.scale(c2 / l2)))
+            } else {
+                out.push(curr)
+            }
+        }
+        new_loops.push(clean_loop(out))
+    }
+    Region2d { loops: new_loops }
+}
+
+pub fn fillet2d(reg: Region2d, r: f64, segs: u64) -> Region2d {
+    let rad = scalpta.math.abs_f64(r)
+    if rad <= 1e-9 { return reg.clone() }
+    let steps = if segs < 2 { 6 } else { segs }
+    let new_loops: Vec<Vec<scalpta.math.Vec2>> = []
+    for lp in reg.loops {
+        let n = lp.len()
+        if n < 3 { continue }
+        let out: Vec<scalpta.math.Vec2> = []
+        for i in 0..n {
+            let prev = lp[(i + n - 1) % n]
+            let curr = lp[i]
+            let next = lp[(i + 1) % n]
+            let e1 = prev.sub(curr)
+            let e2 = next.sub(curr)
+            let l1 = e1.len()
+            let l2 = e2.len()
+            if l1 <= 1e-9 || l2 <= 1e-9 {
+                out.push(curr)
+                continue
+            }
+            let u1 = e1.scale(1.0 / l1)
+            let u2 = e2.scale(1.0 / l2)
+            let cos_th = scalpta.math.clamp_f64(u1.dot(u2), -0.999999, 0.999999)
+            let half_th = 0.5 * std.f64.acos(cos_th)
+            let tan_h = std.f64.tan(half_th)
+            if scalpta.math.abs_f64(tan_h) < 1e-6 {
+                out.push(curr)
+                continue
+            }
+            let max_t = scalpta.math.min_f64(l1, l2) * 0.45
+            let t = scalpta.math.min_f64(rad / tan_h, max_t)
+            let eff_r = t * tan_h
+            let p_start = curr.add(u1.scale(t))
+            let p_end = curr.add(u2.scale(t))
+            let bis = u1.add(u2).normalized()
+            let center_dist = eff_r / std.f64.sin(half_th)
+            let center = curr.add(bis.scale(center_dist))
+            let a0 = std.f64.atan2(p_start.y - center.y, p_start.x - center.x)
+            let a1 = std.f64.atan2(p_end.y - center.y, p_end.x - center.x)
+            let da = a1 - a0
+            while da > scalpta.math.PI { da -= scalpta.math.TAU }
+            while da < -scalpta.math.PI { da += scalpta.math.TAU }
+            for k in 0..=steps {
+                let ang = a0 + da * (k.to_f64() / steps.to_f64())
+                let (sn, cs) = std.f64.sin_cos(ang)
+                out.push(scalpta.math.Vec2.new(center.x + eff_r * cs, center.y + eff_r * sn))
+            }
+        }
+        new_loops.push(clean_loop(out))
+    }
+    Region2d { loops: new_loops }
+}
+
+pub fn offset2d(reg: Region2d, d: f64, round_join: bool, segs: u64) -> Region2d {
+    if scalpta.math.abs_f64(d) <= 1e-12 { return reg.clone() }
+    let arc_steps = if segs < 2 { 6 } else { segs }
+    let new_loops: Vec<Vec<scalpta.math.Vec2>> = []
+    for lp in reg.loops {
+        let n = lp.len()
+        if n < 3 { continue }
+        let out: Vec<scalpta.math.Vec2> = []
+        for i in 0..n {
+            let p_prev = lp[(i + n - 1) % n]
+            let p_curr = lp[i]
+            let p_next = lp[(i + 1) % n]
+            let e1 = p_curr.sub(p_prev).normalized()
+            let e2 = p_next.sub(p_curr).normalized()
+            // Outward right-hand normal for CCW loop
+            let n1 = scalpta.math.Vec2.new(e1.y, -e1.x)
+            let n2 = scalpta.math.Vec2.new(e2.y, -e2.x)
+            if round_join && d > 0.0 && n1.cross(n2) > 1e-6 {
+                let a0 = std.f64.atan2(n1.y, n1.x)
+                let a1 = std.f64.atan2(n2.y, n2.x)
+                let da = a1 - a0
+                while da < 0.0 { da += scalpta.math.TAU }
+                for k in 0..=arc_steps {
+                    let ang = a0 + da * (k.to_f64() / arc_steps.to_f64())
+                    let (sn, cs) = std.f64.sin_cos(ang)
+                    out.push(scalpta.math.Vec2.new(p_curr.x + d * cs, p_curr.y + d * sn))
+                }
+            } else {
+                let bis = n1.add(n2)
+                let bl = bis.len()
+                if bl < 1e-9 {
+                    out.push(p_curr.add(n1.scale(d)))
+                } else {
+                    let bn = bis.scale(1.0 / bl)
+                    let cos_half = scalpta.math.max_f64(bn.dot(n1), 0.25)
+                    out.push(p_curr.add(bn.scale(d / cos_half)))
+                }
+            }
+        }
+        let cleaned = clean_loop(out)
+        if cleaned.len() >= 3 && scalpta.math.abs_f64(signed_area_2d(cleaned)) > 1e-12 {
+            new_loops.push(move cleaned)
+        }
+    }
+    Region2d { loops: new_loops }
+}
+
+@derive(Copy, Eq)
+pub enum BoolOp2d {
+    Union
+    Cut
+    Intersect
+}
+
+priv fn seg_intersect_2d(
+    a: scalpta.math.Vec2, b: scalpta.math.Vec2
+    c: scalpta.math.Vec2, d: scalpta.math.Vec2
+) -> Option<(f64, f64)> {
+    let r = b.sub(a)
+    let s = d.sub(c)
+    let denom = r.cross(s)
+    if scalpta.math.abs_f64(denom) < 1e-12 { return .None }
+    let qp = c.sub(a)
+    let t = qp.cross(s) / denom
+    let u = qp.cross(r) / denom
+    if t >= -1e-9 && t <= 1.0 + 1e-9 && u >= -1e-9 && u <= 1.0 + 1e-9 {
+        .Some((scalpta.math.clamp_f64(t, 0.0, 1.0), scalpta.math.clamp_f64(u, 0.0, 1.0)))
+    } else {
+        .None
+    }
+}
+
+priv fn split_region_edges(a: Region2d, b: Region2d) -> Vec<(scalpta.math.Vec2, scalpta.math.Vec2)> {
+    let segs: Vec<(scalpta.math.Vec2, scalpta.math.Vec2)> = []
+    for lp in a.loops {
+        let n = lp.len()
+        for i in 0..n {
+            let p0 = lp[i]
+            let p1 = lp[(i + 1) % n]
+            let ts: Vec<f64> = [0.0, 1.0]
+            for blp in b.loops {
+                let m = blp.len()
+                for j in 0..m {
+                    let q0 = blp[j]
+                    let q1 = blp[(j + 1) % m]
+                    if seg_intersect_2d(p0, p1, q0, q1) is .Some((t, _)) {
+                        if t > 1e-7 && t < 1.0 - 1e-7 {
+                            ts.push(t)
+                        }
+                    }
+                }
+            }
+            ts.sort_by { x, y => if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+            for k in 0..(ts.len() - 1) {
+                let t0 = ts[k]
+                let t1 = ts[k + 1]
+                if t1 - t0 < 1e-7 { continue }
+                let s0 = p0.add(p1.sub(p0).scale(t0))
+                let s1 = p0.add(p1.sub(p0).scale(t1))
+                if s1.sub(s0).len() > 1e-8 {
+                    segs.push((s0, s1))
+                }
+            }
+        }
+    }
+    segs
+}
+
+/// 2D polygon boolean via exact edge-splitting, point-in-region classification, and loop chaining.
+pub fn boolean_2d(a: Region2d, b: Region2d, op: BoolOp2d) -> Region2d {
+    let segs_a = split_region_edges(a, b)
+    let segs_b = split_region_edges(b, a)
+    let kept: Vec<(scalpta.math.Vec2, scalpta.math.Vec2)> = []
+
+    for seg in segs_a {
+        let (p0, p1) = seg
+        let mid = p0.add(p1).scale(0.5)
+        let in_b = point_in_region_2d(mid, b)
+        let keep = match op {
+            .Union => !in_b
+            .Cut => !in_b
+            .Intersect => in_b
+        }
+        if keep {
+            kept.push((p0, p1))
+        }
+    }
+    for seg in segs_b {
+        let (p0, p1) = seg
+        let mid = p0.add(p1).scale(0.5)
+        let in_a = point_in_region_2d(mid, a)
+        match op {
+            .Union => { if !in_a { kept.push((p0, p1)) } }
+            .Cut => { if in_a { kept.push((p1, p0)) } }
+            .Intersect => { if in_a { kept.push((p0, p1)) } }
+        }
+    }
+
+    // Chain directed segments into closed loops
+    let n = kept.len()
+    let used: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { used.push(false) }
+    let loops: Vec<Vec<scalpta.math.Vec2>> = []
+    let eps: f64 = 1e-5
+
+    for i in 0..n {
+        if used[i] { continue }
+        used[i] = true
+        let (s0, s1) = kept[i]
+        let pts: Vec<scalpta.math.Vec2> = [s0, s1]
+        let cur = s1
+        loop {
+            if cur.sub(s0).len() <= eps && pts.len() >= 3 {
+                let _ = try pts.pop()
+                break
+            }
+            let best_j: Option<u64> = .None
+            let best_d = eps
+            for j in 0..n {
+                if used[j] { continue }
+                let (ja, _) = kept[j]
+                let d = cur.sub(ja).len()
+                if d <= best_d {
+                    best_d = d
+                    best_j = .Some(j)
+                }
+            }
+            if best_j is .Some(j) {
+                used[j] = true
+                let (_, jb) = kept[j]
+                pts.push(jb)
+                cur = jb
+            } else {
+                break
+            }
+        }
+        let cleaned = clean_loop(pts)
+        if cleaned.len() >= 3 && scalpta.math.abs_f64(signed_area_2d(cleaned)) > 1e-10 {
+            loops.push(move cleaned)
+        }
+    }
+    Region2d { loops }
+}
+
+/// Evaluate a cubic/general Bezier curve over 3D control points.
+pub fn bezier_3d(pts: Vec<scalpta.math.Vec3>, segs: u64) -> Vec<scalpta.math.Vec3> {
+    if pts.len() < 2 { return pts.clone() }
+    let steps = if segs < 2 { 24 } else { segs }
+    let out: Vec<scalpta.math.Vec3> = Vec.with_capacity(steps + 1)
+    for s in 0..=steps {
+        let t = s.to_f64() / steps.to_f64()
+        let work = pts.clone()
+        let k = work.len()
+        while k > 1 {
+            for i in 0..(k - 1) {
+                work[i] = work[i].lerp(work[i + 1], t)
+            }
+            k -= 1
+        }
+        out.push(work[0])
+    }
+    out
+}
+
+/// Evaluate a clamped B-spline / NURBS curve over 3D control points (Cox-de Boor).
+pub fn nurbs_3d(pts: Vec<scalpta.math.Vec3>, degree_in: u64, segs: u64) -> Vec<scalpta.math.Vec3> {
+    let n = pts.len()
+    if n < 2 { return pts.clone() }
+    let p = if degree_in < 1 { 1 } else if degree_in >= n { n - 1 } else { degree_in }
+    let m = n + p + 1
+    let knots: Vec<f64> = Vec.with_capacity(m)
+    for i in 0..m {
+        if i <= p {
+            knots.push(0.0)
+        } else if i >= n {
+            knots.push(1.0)
+        } else {
+            knots.push((i - p).to_f64() / (n - p).to_f64())
+        }
+    }
+    let steps = if segs < 2 { 32 } else { segs }
+    let out: Vec<scalpta.math.Vec3> = Vec.with_capacity(steps + 1)
+    for s in 0..=steps {
+        let u = if s == steps { 1.0 - 1e-12 } else { s.to_f64() / steps.to_f64() }
+        // Find knot span
+        let span = p
+        for i in p..(n) {
+            if u >= knots[i] && u < knots[i + 1] {
+                span = i
+                break
+            }
+        }
+        if s == steps {
+            out.push(pts[n - 1])
+            continue
+        }
+        // de Boor evaluation
+        let d: Vec<scalpta.math.Vec3> = Vec.with_capacity(p + 1)
+        for j in 0..=p {
+            d.push(pts[span - p + j])
+        }
+        for r in 1..=p {
+            let j = p
+            while j >= r {
+                let idx = j + span - p
+                let denom = knots[idx + 1 + p - r] - knots[idx]
+                let alpha = if denom > 1e-14 { (u - knots[idx]) / denom } else { 0.0 }
+                d[j] = d[j - 1].lerp(d[j], alpha)
+                if j == r { break }
+                j -= 1
+            }
+        }
+        out.push(d[p])
+    }
+    out
+}
+
+/// Ear-clipping triangulation of a single simple CCW 2D polygon (with vertex IDs).
+priv fn ear_clip_2d(pts: Vec<scalpta.math.Vec2>, ids: Vec<u64>) -> Vec<(u64, u64, u64)> {
+    let n = pts.len()
+    let out: Vec<(u64, u64, u64)> = []
+    if n < 3 { return out }
+    if n == 3 {
+        out.push((ids[0], ids[1], ids[2]))
+        return out
+    }
+    let rem: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { rem.push(i) }
+    let guard = n * n + 8
+    while rem.len() > 3 && guard > 0 {
+        guard -= 1
+        let m = rem.len()
+        let clipped = false
+        for i in 0..m {
+            let ip = if i == 0 { m - 1 } else { i - 1 }
+            let inx = if i + 1 < m { i + 1 } else { 0 }
+            let a = pts[rem[ip]]
+            let b = pts[rem[i]]
+            let c = pts[rem[inx]]
+            if b.sub(a).cross(c.sub(a)) <= 1e-12 { continue }
+            let ok = true
+            for j in 0..m {
+                if j == ip || j == i || j == inx { continue }
+                let p = pts[rem[j]]
+                // Skip coinciding bridge vertices
+                if p.sub(a).len() < 1e-10 || p.sub(b).len() < 1e-10 || p.sub(c).len() < 1e-10 {
+                    continue
+                }
+                let c1 = b.sub(a).cross(p.sub(a))
+                let c2 = c.sub(b).cross(p.sub(b))
+                let c3 = a.sub(c).cross(p.sub(c))
+                if c1 >= -1e-12 && c2 >= -1e-12 && c3 >= -1e-12 {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                out.push((ids[rem[ip]], ids[rem[i]], ids[rem[inx]]))
+                let next_rem: Vec<u64> = Vec.with_capacity(m - 1)
+                for k in 0..m {
+                    if k != i { next_rem.push(rem[k]) }
+                }
+                rem = next_rem
+                clipped = true
+                break
+            }
+        }
+        if !clipped {
+            for i in 1..(rem.len() - 1) {
+                out.push((ids[rem[0]], ids[rem[i]], ids[rem[i + 1]]))
+            }
+            return out
+        }
+    }
+    if rem.len() == 3 {
+        out.push((ids[rem[0]], ids[rem[1]], ids[rem[2]]))
+    }
+    out
+}
+
+/// Bridge a CW hole loop into a CCW outer loop at the closest visible vertex pair (rightmost hole vertex).
+priv fn merge_hole_into_outer(
+    outer_pts: Vec<scalpta.math.Vec2>
+    outer_ids: Vec<u64>
+    hole_pts: Vec<scalpta.math.Vec2>
+    hole_ids: Vec<u64>
+) -> (Vec<scalpta.math.Vec2>, Vec<u64>) {
+    // Pick rightmost vertex of hole
+    let hi: u64 = 0
+    for i in 1..hole_pts.len() {
+        if hole_pts[i].x > hole_pts[hi].x {
+            hi = i
+        }
+    }
+    let hp = hole_pts[hi]
+    // Find nearest vertex in outer with x >= hp.x (or overall nearest if none)
+    let best_oi: u64 = 0
+    let best_d = std.f64.INFINITY
+    for i in 0..outer_pts.len() {
+        let op = outer_pts[i]
+        let d = op.sub(hp).len()
+        let penalty = if op.x >= hp.x - 1e-9 { 0.0 } else { 1e6 }
+        if d + penalty < best_d {
+            best_d = d + penalty
+            best_oi = i
+        }
+    }
+    let out_p: Vec<scalpta.math.Vec2> = []
+    let out_i: Vec<u64> = []
+    for i in 0..=best_oi {
+        out_p.push(outer_pts[i])
+        out_i.push(outer_ids[i])
+    }
+    let hn = hole_pts.len()
+    for k in 0..=hn {
+        let idx = (hi + k) % hn
+        out_p.push(hole_pts[idx])
+        out_i.push(hole_ids[idx])
+    }
+    for i in best_oi..outer_pts.len() {
+        out_p.push(outer_pts[i])
+        out_i.push(outer_ids[i])
+    }
+    (out_p, out_i)
+}
+
+/// Extrude a 2D Region (outer CCW loops + CW hole loops) from `z0` to `z1` into a watertight PolyMesh.
+pub fn extrude_region_2d(reg: Region2d, z0_in: f64, z1_in: f64) -> scalpta.mesh.PolyMesh {
+    let z0 = scalpta.math.min_f64(z0_in, z1_in)
+    let z1 = scalpta.math.max_f64(z0_in, z1_in)
+    let m = scalpta.mesh.PolyMesh.new()
+    if z1 - z0 <= 1e-12 || reg.loops.is_empty() { return m }
+
+    // Classify loops into outers (area > 0) and holes (area < 0)
+    let outers: Vec<Vec<scalpta.math.Vec2>> = []
+    let holes: Vec<Vec<scalpta.math.Vec2>> = []
+    for lp in reg.loops {
+        let cl = clean_loop(lp)
+        if cl.len() < 3 { continue }
+        let a = signed_area_2d(cl)
+        if a > 1e-12 {
+            outers.push(move cl)
+        } else if a < -1e-12 {
+            holes.push(move cl)
+        }
+    }
+
+    // Assign each hole to the smallest-area outer loop containing it
+    let hole_owner: Vec<Option<u64>> = []
+    for h in holes {
+        let hp = h[0]
+        let best: Option<u64> = .None
+        let best_area = std.f64.INFINITY
+        for oi in 0..outers.len() {
+            if point_in_loop_2d(hp, outers[oi]) {
+                let oa = signed_area_2d(outers[oi])
+                if oa < best_area {
+                    best_area = oa
+                    best = .Some(oi)
+                }
+            }
+        }
+        hole_owner.push(best)
+    }
+
+    for oi in 0..outers.len() {
+        let outer = outers[oi]
+        let on = outer.len()
+        let bot_outer_ids: Vec<u64> = Vec.with_capacity(on)
+        let top_outer_ids: Vec<u64> = Vec.with_capacity(on)
+        for p in outer {
+            bot_outer_ids.push(m.add_vert(scalpta.math.Vec3.new(p.x, p.y, z0)))
+            top_outer_ids.push(m.add_vert(scalpta.math.Vec3.new(p.x, p.y, z1)))
+        }
+        // Outer side walls (CCW outer => outward normals point right of edge)
+        for i in 0..on {
+            let inx = (i + 1) % on
+            m.add_face(scalpta.mesh.Face.quad(
+                bot_outer_ids[i]
+                bot_outer_ids[inx]
+                top_outer_ids[inx]
+                top_outer_ids[i]
+                "side"
+            ))
+        }
+
+        // Collect holes owned by this outer loop, sorted by descending rightmost X
+        let owned_holes: Vec<(f64, u64)> = []
+        for hi in 0..holes.len() {
+            if hole_owner[hi] is .Some(own) && own == oi {
+                let max_x = std.f64.NEG_INFINITY
+                for p in holes[hi] {
+                    if p.x > max_x { max_x = p.x }
+                }
+                owned_holes.push((max_x, hi))
+            }
+        }
+        owned_holes.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+
+        let merged_pts = outer.clone()
+        let merged_top_ids = top_outer_ids.clone()
+        let merged_bot_ids = bot_outer_ids.clone()
+
+        for entry in owned_holes {
+            let (_, hi) = entry
+            let h = holes[hi]
+            let hn = h.len()
+            let bot_h_ids: Vec<u64> = Vec.with_capacity(hn)
+            let top_h_ids: Vec<u64> = Vec.with_capacity(hn)
+            for p in h {
+                bot_h_ids.push(m.add_vert(scalpta.math.Vec3.new(p.x, p.y, z0)))
+                top_h_ids.push(m.add_vert(scalpta.math.Vec3.new(p.x, p.y, z1)))
+            }
+            // Inner hole walls (CW loop => outward normal points inward into hole)
+            for i in 0..hn {
+                let inx = (i + 1) % hn
+                let wf = scalpta.mesh.Face.quad(
+                    bot_h_ids[i]
+                    bot_h_ids[inx]
+                    top_h_ids[inx]
+                    top_h_ids[i]
+                    "inner"
+                )
+                wf.add_tag("side")
+                m.add_face(move wf)
+            }
+            let (np, nt) = merge_hole_into_outer(merged_pts, merged_top_ids, h, top_h_ids)
+            let (_, nb) = merge_hole_into_outer(merged_pts, merged_bot_ids, h, bot_h_ids)
+            merged_pts = np
+            merged_top_ids = nt
+            merged_bot_ids = nb
+        }
+
+        // Triangulate top and bottom caps using ear-clipping
+        let top_tris = ear_clip_2d(merged_pts, merged_top_ids)
+        for t in top_tris {
+            let (a, b, c) = t
+            m.add_face(scalpta.mesh.Face.tri(a, b, c, "top"))
+        }
+        let bot_tris = ear_clip_2d(merged_pts, merged_bot_ids)
+        for t in bot_tris {
+            let (a, b, c) = t
+            // Reverse winding for bottom cap (-Z normal)
+            m.add_face(scalpta.mesh.Face.tri(a, c, b, "bottom"))
+        }
+    }
+
+    m.expected_shells = outers.len()
+    m
+}
+
+test "2d sketch boolean and extrude with hole is watertight" {
+    let plate = rect2d(4.0, 2.0, 0.0, 0.0, 0.2, 4)
+    let hole = circle2d(0.4, 0.0, 0.0, 16)
+    let punched = boolean_2d(plate, hole, .Cut)
+    let mesh = extrude_region_2d(punched, 0.0, 0.5)
+    let inv = scalpta.invariants.compute(mesh)
+    assert inv.watertight
+    assert inv.consistent_winding
+    assert inv.non_manifold_edges == 0
+    assert inv.boundary_edges == 0
+    assert inv.genus == 1
+    assert inv.volume > 3.5 && inv.volume < 4.0
+}

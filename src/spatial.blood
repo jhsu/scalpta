@@ -1,0 +1,852 @@
+namespace scalpta.spatial
+
+// 3D spatial queries (clearance, grounded, connected, swing/slide sweeps),
+// 2D Z-plane cross-sections, geometric feature extraction, and Layer A craftsmanship lint.
+
+pub struct ClearanceReport {
+    pub distance: f64
+    pub intersects: bool
+    pub point_a: scalpta.math.Vec3
+    pub point_b: scalpta.math.Vec3
+}
+
+pub struct SweepClearanceReport {
+    pub clear: bool
+    pub min_clearance: f64
+    pub hit_step: Option<u64>
+}
+
+pub struct SectionLoop {
+    pub points: Vec<scalpta.math.Vec2>
+    pub area: f64
+    pub perimeter: f64
+}
+
+pub struct SectionReport {
+    pub z: f64
+    pub loops: Vec<SectionLoop>
+    pub total_area: f64
+    pub total_perimeter: f64
+    pub segment_count: u64
+}
+
+pub struct FeatureSummary {
+    pub planar_regions: u64
+    pub wall_thickness_est: f64
+    pub bbox_diag: f64
+    pub aspect_ratio: f64
+    pub is_sheet: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum LintProfile {
+    General
+    Mechanical
+    Print
+}
+
+@derive(Copy, Eq, Show)
+pub enum LintSeverity {
+    Info
+    Warn
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContactKind {
+    Intersecting
+    Contact
+    NearGap
+    Disjoint
+}
+
+pub struct LintFinding {
+    pub code: str
+    pub severity: LintSeverity
+    pub part: str
+    pub message: str
+}
+
+pub struct PartContact {
+    pub part_a: str
+    pub part_b: str
+    pub kind: ContactKind
+    pub distance: f64
+}
+
+pub struct LintReport {
+    pub findings: Vec<LintFinding>
+    pub contacts: Vec<PartContact>
+}
+
+pub fn parse_lint_profile(s: str) -> LintProfile {
+    match scalpta.units.to_ascii_lower(s.trim()) {
+        "mechanical" | "mech" => .Mechanical
+        "print" | "3dp" => .Print
+        _ => .General
+    }
+}
+
+/// Closest point on triangle (a, b, c) to point p (Ericson, Real-Time Collision Detection).
+pub fn closest_point_on_tri(
+    p: scalpta.math.Vec3
+    a: scalpta.math.Vec3
+    b: scalpta.math.Vec3
+    c: scalpta.math.Vec3
+) -> scalpta.math.Vec3 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return a }
+
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 { return b }
+
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3)
+        return a.add(ab.scale(v))
+    }
+
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 { return c }
+
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6)
+        return a.add(ac.scale(w))
+    }
+
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return b.add(c.sub(b).scale(w))
+    }
+
+    let denom = 1.0 / (va + vb + vc)
+    let v = vb * denom
+    let w = vc * denom
+    a.add(ab.scale(v)).add(ac.scale(w))
+}
+
+/// Closest pair of points between segment (p1, q1) and segment (p2, q2).
+pub fn closest_seg_seg(
+    p1: scalpta.math.Vec3
+    q1: scalpta.math.Vec3
+    p2: scalpta.math.Vec3
+    q2: scalpta.math.Vec3
+) -> (scalpta.math.Vec3, scalpta.math.Vec3) {
+    let d1 = q1.sub(p1)
+    let d2 = q2.sub(p2)
+    let r = p1.sub(p2)
+    let a = d1.dot(d1)
+    let e = d2.dot(d2)
+    let f = d2.dot(r)
+    let s: f64 = 0.0
+    let t: f64 = 0.0
+    if a <= 1e-18 && e <= 1e-18 {
+        return (p1, p2)
+    }
+    if a <= 1e-18 {
+        t = scalpta.math.clamp_f64(f / e, 0.0, 1.0)
+    } else {
+        let c = d1.dot(r)
+        if e <= 1e-18 {
+            s = scalpta.math.clamp_f64(-c / a, 0.0, 1.0)
+        } else {
+            let b = d1.dot(d2)
+            let denom = a * e - b * b
+            if denom != 0.0 {
+                s = scalpta.math.clamp_f64((b * f - c * e) / denom, 0.0, 1.0)
+            }
+            t = (b * s + f) / e
+            if t < 0.0 {
+                t = 0.0
+                s = scalpta.math.clamp_f64(-c / a, 0.0, 1.0)
+            } else if t > 1.0 {
+                t = 1.0
+                s = scalpta.math.clamp_f64((b - c) / a, 0.0, 1.0)
+            }
+        }
+    }
+    (p1.add(d1.scale(s)), p2.add(d2.scale(t)))
+}
+
+/// Möller-Trumbore ray-triangle intersection (returns t > 0 if hit).
+pub fn ray_tri_hit(
+    orig: scalpta.math.Vec3
+    dir: scalpta.math.Vec3
+    a: scalpta.math.Vec3
+    b: scalpta.math.Vec3
+    c: scalpta.math.Vec3
+) -> Option<f64> {
+    let e1 = b.sub(a)
+    let e2 = c.sub(a)
+    let h = dir.cross(e2)
+    let det = e1.dot(h)
+    if scalpta.math.abs_f64(det) < 1e-14 { return .None }
+    let inv = 1.0 / det
+    let s = orig.sub(a)
+    let u = inv * s.dot(h)
+    if u < -1e-12 || u > 1.0 + 1e-12 { return .None }
+    let q = s.cross(e1)
+    let v = inv * dir.dot(q)
+    if v < -1e-12 || u + v > 1.0 + 1e-12 { return .None }
+    let t = inv * e2.dot(q)
+    if t > 1e-12 { .Some(t) } else { .None }
+}
+
+/// Test if segment (p0, p1) strictly pierces triangle (a, b, c) interior.
+priv fn seg_pierces_tri(
+    p0: scalpta.math.Vec3
+    p1: scalpta.math.Vec3
+    a: scalpta.math.Vec3
+    b: scalpta.math.Vec3
+    c: scalpta.math.Vec3
+) -> bool {
+    let dir = p1.sub(p0)
+    let e1 = b.sub(a)
+    let e2 = c.sub(a)
+    let h = dir.cross(e2)
+    let det = e1.dot(h)
+    if scalpta.math.abs_f64(det) < 1e-14 { return false }
+    let inv = 1.0 / det
+    let s = p0.sub(a)
+    let u = inv * s.dot(h)
+    if u < 1e-7 || u > 1.0 - 1e-7 { return false }
+    let q = s.cross(e1)
+    let v = inv * dir.dot(q)
+    if v < 1e-7 || u + v > 1.0 - 1e-7 { return false }
+    let t = inv * e2.dot(q)
+    t > 1e-7 && t < 1.0 - 1e-7
+}
+
+/// Strictly test whether two triangles intersect in their interiors.
+pub fn tri_tri_strict_intersect(
+    a0: scalpta.math.Vec3, a1: scalpta.math.Vec3, a2: scalpta.math.Vec3
+    b0: scalpta.math.Vec3, b1: scalpta.math.Vec3, b2: scalpta.math.Vec3
+) -> bool {
+    if seg_pierces_tri(a0, a1, b0, b1, b2) { return true }
+    if seg_pierces_tri(a1, a2, b0, b1, b2) { return true }
+    if seg_pierces_tri(a2, a0, b0, b1, b2) { return true }
+    if seg_pierces_tri(b0, b1, a0, a1, a2) { return true }
+    if seg_pierces_tri(b1, b2, a0, a1, a2) { return true }
+    if seg_pierces_tri(b2, b0, a0, a1, a2) { return true }
+    false
+}
+
+/// Generalized solid angle point-in-mesh test (strict interior: winding number > 0.75).
+pub fn point_inside_mesh(p: scalpta.math.Vec3, tri_mesh: scalpta.mesh.PolyMesh) -> bool {
+    let omega: f64 = 0.0
+    for fi in 0..tri_mesh.faces.len() {
+        let f = tri_mesh.faces[fi]
+        if f.verts.len() < 3 { continue }
+        let a = tri_mesh.verts[f.verts[0]].sub(p)
+        let b = tri_mesh.verts[f.verts[1]].sub(p)
+        let c = tri_mesh.verts[f.verts[2]].sub(p)
+        let la = a.len()
+        let lb = b.len()
+        let lc = c.len()
+        if la < 1e-12 || lb < 1e-12 || lc < 1e-12 {
+            return false
+        }
+        let num = a.dot(b.cross(c))
+        let den = la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb
+        omega += 2.0 * std.f64.atan2(num, den)
+    }
+    let wn = omega / (4.0 * scalpta.math.PI)
+    wn > 0.75
+}
+
+/// Return an interior sample point slightly inside triangle 0 of `tri_mesh`.
+priv fn interior_sample_point(tri_mesh: scalpta.mesh.PolyMesh) -> scalpta.math.Vec3 {
+    let bb = tri_mesh.aabb()
+    let eps = scalpta.math.max_f64(bb.diag() * 1e-5, 1e-6)
+    let c = tri_mesh.face_centroid(0)
+    let n = tri_mesh.face_normal(0)
+    c.sub(n.scale(eps))
+}
+
+/// Exact distance and intersection check between two triangles.
+priv fn tri_tri_dist(
+    a0: scalpta.math.Vec3, a1: scalpta.math.Vec3, a2: scalpta.math.Vec3
+    b0: scalpta.math.Vec3, b1: scalpta.math.Vec3, b2: scalpta.math.Vec3
+) -> (f64, scalpta.math.Vec3, scalpta.math.Vec3, bool) {
+    if tri_tri_strict_intersect(a0, a1, a2, b0, b1, b2) {
+        let mid = a0.add(a1).add(a2).div(3.0)
+        return (0.0, mid, mid, true)
+    }
+    let best_sq = std.f64.INFINITY
+    let best_a = a0
+    let best_b = b0
+
+    // Check vertices of A against tri B
+    let va = [a0, a1, a2]
+    let vb = [b0, b1, b2]
+    for i in 0..3 {
+        let q = closest_point_on_tri(va[i], b0, b1, b2)
+        let d2 = va[i].sub(q).len_sq()
+        if d2 < best_sq {
+            best_sq = d2
+            best_a = va[i]
+            best_b = q
+        }
+        let r = closest_point_on_tri(vb[i], a0, a1, a2)
+        let d2b = r.sub(vb[i]).len_sq()
+        if d2b < best_sq {
+            best_sq = d2b
+            best_a = r
+            best_b = vb[i]
+        }
+    }
+    // Check 9 edge-edge pairs
+    for i in 0..3 {
+        let p1 = va[i]
+        let q1 = va[(i + 1) % 3]
+        for j in 0..3 {
+            let p2 = vb[j]
+            let q2 = vb[(j + 1) % 3]
+            let (ca, cb) = closest_seg_seg(p1, q1, p2, q2)
+            let d2 = ca.sub(cb).len_sq()
+            if d2 < best_sq {
+                best_sq = d2
+                best_a = ca
+                best_b = cb
+            }
+        }
+    }
+    (scalpta.math.sqrt_f64(best_sq), best_a, best_b, false)
+}
+
+/// Compute minimum 3D clearance between two meshes (negative or 0 with intersects=true when overlapping).
+pub fn clearance(a: scalpta.mesh.PolyMesh, b: scalpta.mesh.PolyMesh) -> ClearanceReport {
+    let ta = a.triangulated()
+    let tb = b.triangulated()
+    if ta.faces.is_empty() || tb.faces.is_empty() {
+        return ClearanceReport {
+            distance: 0.0
+            intersects: false
+            point_a: scalpta.math.Vec3.zero()
+            point_b: scalpta.math.Vec3.zero()
+        }
+    }
+
+    let bba = ta.aabb()
+    let bbb = tb.aabb()
+    let best_d = std.f64.INFINITY
+    let best_pa = bba.center()
+    let best_pb = bbb.center()
+    let intersects = false
+
+    // Precompute per-triangle AABBs for B
+    let b_bbs: Vec<scalpta.math.Aabb> = Vec.with_capacity(tb.faces.len())
+    for j in 0..tb.faces.len() {
+        let f = tb.faces[j]
+        let bb = scalpta.math.Aabb.empty()
+        bb.include(tb.verts[f.verts[0]])
+        bb.include(tb.verts[f.verts[1]])
+        bb.include(tb.verts[f.verts[2]])
+        b_bbs.push(bb)
+    }
+
+    for i in 0..ta.faces.len() {
+        let fa = ta.faces[i]
+        let a0 = ta.verts[fa.verts[0]]
+        let a1 = ta.verts[fa.verts[1]]
+        let a2 = ta.verts[fa.verts[2]]
+        let tba = scalpta.math.Aabb.empty()
+        tba.include(a0)
+        tba.include(a1)
+        tba.include(a2)
+        for j in 0..tb.faces.len() {
+            if !intersects && best_d < std.f64.INFINITY {
+                if !tba.overlaps(b_bbs[j], best_d) { continue }
+            }
+            let fb = tb.faces[j]
+            let b0 = tb.verts[fb.verts[0]]
+            let b1 = tb.verts[fb.verts[1]]
+            let b2 = tb.verts[fb.verts[2]]
+            let (d, pa, pb, hit) = tri_tri_dist(a0, a1, a2, b0, b1, b2)
+            if hit {
+                intersects = true
+                best_d = 0.0
+                best_pa = pa
+                best_pb = pb
+                break
+            }
+            if d < best_d {
+                best_d = d
+                best_pa = pa
+                best_pb = pb
+            }
+        }
+        if intersects { break }
+    }
+
+    // Also check containment (one solid wholly inside the other) using strict interior points
+    if !intersects && bba.overlaps(bbb, 1e-6) {
+        let sa = interior_sample_point(ta)
+        let sb = interior_sample_point(tb)
+        if point_inside_mesh(sa, tb) || point_inside_mesh(sb, ta) {
+            intersects = true
+            best_d = 0.0
+        }
+    }
+
+    ClearanceReport {
+        distance: if best_d == std.f64.INFINITY { 0.0 } else { best_d }
+        intersects
+        point_a: best_pa
+        point_b: best_pb
+    }
+}
+
+pub fn grounded(m: scalpta.mesh.PolyMesh, z: f64, tol: f64) -> bool {
+    let bb = m.aabb()
+    bb.is_valid() && scalpta.math.abs_f64(bb.min.z - z) <= tol
+}
+
+pub fn is_assembly_connected(meshes: Vec<scalpta.mesh.PolyMesh>, tol: f64) -> bool {
+    let n = meshes.len()
+    if n <= 1 { return true }
+    let visited: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { visited.push(false) }
+    let queue: Vec<u64> = [0]
+    visited[0] = true
+    let seen: u64 = 1
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let cur = queue[qi]
+        qi += 1
+        let bb_c = meshes[cur].aabb()
+        for j in 0..n {
+            if visited[j] { continue }
+            if !bb_c.overlaps(meshes[j].aabb(), tol + 1e-9) { continue }
+            let cl = clearance(meshes[cur], meshes[j])
+            if cl.intersects || cl.distance <= tol {
+                visited[j] = true
+                queue.push(j)
+                seen += 1
+            }
+        }
+    }
+    seen == n
+}
+
+pub fn swing_clearance(
+    moving: scalpta.mesh.PolyMesh
+    obstacle: scalpta.mesh.PolyMesh
+    origin: scalpta.math.Vec3
+    axis: scalpta.math.Vec3
+    deg: f64
+    steps: u64
+    tol: f64
+) -> SweepClearanceReport {
+    let n = if steps < 1 { 1 } else { steps }
+    let min_c = std.f64.INFINITY
+    let hit: Option<u64> = .None
+    for s in 0..=n {
+        let frac = s.to_f64() / n.to_f64()
+        let rad = scalpta.math.deg_to_rad(deg * frac)
+        let moved = moving.clone()
+        for vi in 0..moved.verts.len() {
+            let rel = moved.verts[vi].sub(origin)
+            moved.verts[vi] = rel.rotate_axis_angle(axis, rad).add(origin)
+        }
+        let cl = clearance(moved, obstacle)
+        if cl.intersects || cl.distance < tol {
+            if hit.is_none() { hit = .Some(s) }
+            min_c = 0.0
+            break
+        }
+        if cl.distance < min_c { min_c = cl.distance }
+    }
+    SweepClearanceReport {
+        clear: hit.is_none()
+        min_clearance: if min_c == std.f64.INFINITY { 0.0 } else { min_c }
+        hit_step: hit
+    }
+}
+
+pub fn slide_clearance(
+    moving: scalpta.mesh.PolyMesh
+    obstacle: scalpta.mesh.PolyMesh
+    dir: scalpta.math.Vec3
+    dist: f64
+    steps: u64
+    tol: f64
+) -> SweepClearanceReport {
+    let n = if steps < 1 { 1 } else { steps }
+    let d_unit = dir.normalized()
+    let min_c = std.f64.INFINITY
+    let hit: Option<u64> = .None
+    for s in 0..=n {
+        let frac = s.to_f64() / n.to_f64()
+        let delta = d_unit.scale(dist * frac)
+        let moved = moving.clone()
+        moved.translate(delta.x, delta.y, delta.z)
+        let cl = clearance(moved, obstacle)
+        if cl.intersects || cl.distance < tol {
+            if hit.is_none() { hit = .Some(s) }
+            min_c = 0.0
+            break
+        }
+        if cl.distance < min_c { min_c = cl.distance }
+    }
+    SweepClearanceReport {
+        clear: hit.is_none()
+        min_clearance: if min_c == std.f64.INFINITY { 0.0 } else { min_c }
+        hit_step: hit
+    }
+}
+
+/// Slice a mesh horizontally at plane `Z = z` and chain intersection segments into 2D loops.
+pub fn section_at_z(m: scalpta.mesh.PolyMesh, z: f64) -> SectionReport {
+    let tm = m.triangulated()
+    let segs: Vec<(scalpta.math.Vec2, scalpta.math.Vec2)> = []
+
+    for fi in 0..tm.faces.len() {
+        let f = tm.faces[fi]
+        let p = [tm.verts[f.verts[0]], tm.verts[f.verts[1]], tm.verts[f.verts[2]]]
+        let d = [p[0].z - z, p[1].z - z, p[2].z - z]
+        // Nudge exact-on-plane vertices slightly upward to avoid duplicate edges on coplanar vertices
+        for k in 0..3 {
+            if scalpta.math.abs_f64(d[k]) < 1e-11 {
+                d[k] = 1e-11
+            }
+        }
+        let hits: Vec<scalpta.math.Vec2> = []
+        for k in 0..3 {
+            let kn = (k + 1) % 3
+            if (d[k] < 0.0 && d[kn] > 0.0) || (d[k] > 0.0 && d[kn] < 0.0) {
+                let t = d[k] / (d[k] - d[kn])
+                let ix = p[k].x + (p[kn].x - p[k].x) * t
+                let iy = p[k].y + (p[kn].y - p[k].y) * t
+                hits.push(scalpta.math.Vec2.new(ix, iy))
+            }
+        }
+        if hits.len() == 2 {
+            let a = hits[0]
+            let b = hits[1]
+            if a.sub(b).len() > 1e-9 {
+                // Orient consistently using triangle normal so outer loops are CCW and holes CW
+                let fn_v = p[1].sub(p[0]).cross(p[2].sub(p[0]))
+                let dir2 = b.sub(a)
+                // Outward 2D normal is (dir2.y, -dir2.x); should align with (fn_v.x, fn_v.y)
+                if dir2.y * fn_v.x - dir2.x * fn_v.y >= 0.0 {
+                    segs.push((a, b))
+                } else {
+                    segs.push((b, a))
+                }
+            }
+        }
+    }
+
+    let seg_count = segs.len()
+    let used: Vec<bool> = Vec.with_capacity(seg_count)
+    for _ in 0..seg_count { used.push(false) }
+
+    let loops: Vec<SectionLoop> = []
+    let total_signed_area: f64 = 0.0
+    let total_perim: f64 = 0.0
+    let weld_eps: f64 = 1e-5
+
+    for i in 0..seg_count {
+        if used[i] { continue }
+        used[i] = true
+        let (s0, s1) = segs[i]
+        let pts: Vec<scalpta.math.Vec2> = [s0, s1]
+        let cur = s1
+        loop {
+            if cur.sub(s0).len() <= weld_eps && pts.len() >= 3 {
+                let _ = try pts.pop()
+                break
+            }
+            let best_j: Option<u64> = .None
+            let best_d = weld_eps
+            for j in 0..seg_count {
+                if used[j] { continue }
+                let (ja, _) = segs[j]
+                let d = cur.sub(ja).len()
+                if d <= best_d {
+                    best_d = d
+                    best_j = .Some(j)
+                }
+            }
+            if best_j is .Some(j) {
+                used[j] = true
+                let (_, jb) = segs[j]
+                pts.push(jb)
+                cur = jb
+            } else {
+                break
+            }
+        }
+        if pts.len() >= 3 {
+            let area2: f64 = 0.0
+            let perim: f64 = 0.0
+            let mlen = pts.len()
+            for k in 0..mlen {
+                let a = pts[k]
+                let b = pts[(k + 1) % mlen]
+                area2 += a.cross(b)
+                perim += b.sub(a).len()
+            }
+            let area = 0.5 * area2
+            total_signed_area += area
+            total_perim += perim
+            loops.push(SectionLoop { points: pts, area, perimeter: perim })
+        }
+    }
+
+    SectionReport {
+        z
+        loops
+        total_area: scalpta.math.abs_f64(total_signed_area)
+        total_perimeter: total_perim
+        segment_count: seg_count
+    }
+}
+
+pub fn extract_features(m: scalpta.mesh.PolyMesh, inv: scalpta.invariants.MeshInvariants) -> FeatureSummary {
+    // Group faces by quantized (normal, plane_d)
+    let planes: Set<(i64, i64, i64, i64)> = Set.new()
+    for fi in 0..m.faces.len() {
+        let n = m.face_normal(fi)
+        if n.len_sq() < 1e-12 { continue }
+        let c = m.face_centroid(fi)
+        let d = n.dot(c)
+        let key = (
+            std.f64.round(n.x * 100.0).to_i64(),
+            std.f64.round(n.y * 100.0).to_i64(),
+            std.f64.round(n.z * 100.0).to_i64(),
+            std.f64.round(d * 100.0).to_i64()
+        )
+        let _ = planes.insert(key)
+    }
+
+    let sz = inv.size
+    let dims = [sz.x, sz.y, sz.z]
+    // Sort 3 dims ascending
+    let d0 = scalpta.math.min_f64(dims[0], scalpta.math.min_f64(dims[1], dims[2]))
+    let d2 = scalpta.math.max_f64(dims[0], scalpta.math.max_f64(dims[1], dims[2]))
+    let d1 = dims[0] + dims[1] + dims[2] - d0 - d2
+    let aspect = if d0 > 1e-12 { d2 / d0 } else { 0.0 }
+    let is_sheet = d0 > 1e-12 && d1 >= 3.0 * d0
+    let wall_est = if inv.surface_area > 1e-15 { 2.0 * inv.volume / inv.surface_area } else { 0.0 }
+
+    FeatureSummary {
+        planar_regions: planes.len()
+        wall_thickness_est: wall_est
+        bbox_diag: sz.len()
+        aspect_ratio: aspect
+        is_sheet
+    }
+}
+
+/// Deterministic Layer A craftsmanship lint + pairwise assembly contact graph.
+pub fn lint_parts(
+    names: Vec<str>
+    meshes: Vec<scalpta.mesh.PolyMesh>
+    invs: Vec<scalpta.invariants.MeshInvariants>
+    profile: LintProfile
+    raw_box: bool
+    report_disjoint: bool
+) -> LintReport {
+    let findings: Vec<LintFinding> = []
+    let contacts: Vec<PartContact> = []
+    let n = names.len()
+
+    if n == 0 {
+        findings.push(LintFinding {
+            code: "EMPTY_SCENE"
+            severity: .Warn
+            part: "scene"
+            message: "scene has no parts to check"
+        })
+        return LintReport { findings, contacts }
+    }
+
+    let thin_ratio = match profile {
+        .General => 0.005
+        .Mechanical => 0.005
+        .Print => 0.01
+    }
+    let max_aspect = match profile {
+        .General => 45.0
+        .Mechanical => 25.0
+        .Print => 20.0
+    }
+    let max_sheet_aspect = match profile {
+        .General => 200.0
+        .Mechanical => 100.0
+        .Print => 80.0
+    }
+    let grazing_ratio = match profile {
+        .General => 0.0003
+        .Mechanical => 0.0005
+        .Print => 0.0005
+    }
+
+    for i in 0..n {
+        let name = names[i]
+        let m = meshes[i]
+        let inv = invs[i]
+        if inv.strict_failure() is .Some(reason) {
+            findings.push(LintFinding {
+                code: "INVALID_SOLID"
+                severity: .Warn
+                part: name.clone()
+                message: reason
+            })
+            continue
+        }
+        if !m.is_text3d && inv.components > m.expected_shells {
+            findings.push(LintFinding {
+                code: "FLOATING_SHELL"
+                severity: .Warn
+                part: name.clone()
+                message: "part has ${inv.components} disconnected bodies (expected <= ${m.expected_shells})"
+            })
+        }
+        if inv.faces > 0 && inv.degenerate_faces.to_f64() / inv.faces.to_f64() > 0.005 {
+            findings.push(LintFinding {
+                code: "DEGENERATE_FACES"
+                severity: .Warn
+                part: name.clone()
+                message: "${inv.degenerate_faces} sliver/degenerate faces out of ${inv.faces}"
+            })
+        }
+        let feat = extract_features(m, inv)
+        if feat.bbox_diag > 1e-12 && feat.wall_thickness_est < thin_ratio * feat.bbox_diag {
+            findings.push(LintFinding {
+                code: "THIN_WALL"
+                severity: .Warn
+                part: name.clone()
+                message: "estimated wall thickness ${scalpta.math.fmt_f64_trim(feat.wall_thickness_est, 4)} is thin relative to diag ${scalpta.math.fmt_f64_trim(feat.bbox_diag, 3)}"
+            })
+        }
+        let lim = if feat.is_sheet { max_sheet_aspect } else { max_aspect }
+        if feat.aspect_ratio > lim {
+            findings.push(LintFinding {
+                code: "EXTREME_ASPECT"
+                severity: .Warn
+                part: name.clone()
+                message: "aspect ratio ${scalpta.math.fmt_f64_trim(feat.aspect_ratio, 1)} exceeds limit ${scalpta.math.fmt_f64_trim(lim, 1)}"
+            })
+        }
+        if raw_box && n == 1 && inv.verts == 8 && inv.faces == 6 {
+            findings.push(LintFinding {
+                code: "RAW_BOX"
+                severity: .Info
+                part: name.clone()
+                message: "only object is an unmodified 8-vertex, 6-face box"
+            })
+        }
+    }
+
+    // Pairwise contact graph
+    for i in 0..n {
+        let bb_i = meshes[i].aabb()
+        for j in (i + 1)..n {
+            let bb_j = meshes[j].aabb()
+            let joint = bb_i
+            joint.include_aabb(bb_j)
+            let diag = joint.diag()
+            let near_tol = grazing_ratio * diag
+            let contact_tol = scalpta.math.max_f64(1e-5 * diag, 1e-6)
+            if !bb_i.overlaps(bb_j, near_tol + 1e-6) {
+                if report_disjoint {
+                    let cl = clearance(meshes[i], meshes[j])
+                    contacts.push(PartContact {
+                        part_a: names[i].clone()
+                        part_b: names[j].clone()
+                        kind: .Disjoint
+                        distance: cl.distance
+                    })
+                }
+                continue
+            }
+            let cl = clearance(meshes[i], meshes[j])
+            if cl.intersects {
+                contacts.push(PartContact {
+                    part_a: names[i].clone()
+                    part_b: names[j].clone()
+                    kind: .Intersecting
+                    distance: 0.0
+                })
+                findings.push(LintFinding {
+                    code: "PART_INTERSECTION"
+                    severity: .Warn
+                    part: "${names[i]}<->${names[j]}"
+                    message: "parts '${names[i]}' and '${names[j]}' interpenetrate"
+                })
+            } else if cl.distance <= contact_tol {
+                contacts.push(PartContact {
+                    part_a: names[i].clone()
+                    part_b: names[j].clone()
+                    kind: .Contact
+                    distance: cl.distance
+                })
+            } else if cl.distance <= near_tol {
+                contacts.push(PartContact {
+                    part_a: names[i].clone()
+                    part_b: names[j].clone()
+                    kind: .NearGap
+                    distance: cl.distance
+                })
+                findings.push(LintFinding {
+                    code: "GRAZING_GAP"
+                    severity: .Warn
+                    part: "${names[i]}<->${names[j]}"
+                    message: "near gap of ${scalpta.math.fmt_f64_trim(cl.distance, 5)} between '${names[i]}' and '${names[j]}'"
+                })
+            } else if report_disjoint {
+                contacts.push(PartContact {
+                    part_a: names[i].clone()
+                    part_b: names[j].clone()
+                    kind: .Disjoint
+                    distance: cl.distance
+                })
+            }
+        }
+    }
+
+    LintReport { findings, contacts }
+}
+
+priv fn make_test_cube(ox: f64) -> scalpta.mesh.PolyMesh {
+    let m = scalpta.mesh.PolyMesh.new()
+    let v0 = m.add_vert(scalpta.math.Vec3.new(ox, 0.0, 0.0))
+    let v1 = m.add_vert(scalpta.math.Vec3.new(ox + 1.0, 0.0, 0.0))
+    let v2 = m.add_vert(scalpta.math.Vec3.new(ox + 1.0, 1.0, 0.0))
+    let v3 = m.add_vert(scalpta.math.Vec3.new(ox, 1.0, 0.0))
+    let v4 = m.add_vert(scalpta.math.Vec3.new(ox, 0.0, 1.0))
+    let v5 = m.add_vert(scalpta.math.Vec3.new(ox + 1.0, 0.0, 1.0))
+    let v6 = m.add_vert(scalpta.math.Vec3.new(ox + 1.0, 1.0, 1.0))
+    let v7 = m.add_vert(scalpta.math.Vec3.new(ox, 1.0, 1.0))
+    m.add_face(scalpta.mesh.Face.quad(v0, v3, v2, v1, "bottom"))
+    m.add_face(scalpta.mesh.Face.quad(v4, v5, v6, v7, "top"))
+    m.add_face(scalpta.mesh.Face.quad(v0, v1, v5, v4, "front"))
+    m.add_face(scalpta.mesh.Face.quad(v2, v3, v7, v6, "back"))
+    m.add_face(scalpta.mesh.Face.quad(v3, v0, v4, v7, "left"))
+    m.add_face(scalpta.mesh.Face.quad(v1, v2, v6, v5, "right"))
+    m
+}
+
+test "spatial clearance and section on cubes" {
+    let a = make_test_cube(0.0)
+    let b = make_test_cube(2.0)
+    let cl = clearance(a, b)
+    assert !cl.intersects
+    assert scalpta.math.abs_f64(cl.distance - 1.0) < 1e-9
+    assert grounded(a, 0.0, 1e-6)
+    let sec = section_at_z(a, 0.5)
+    assert sec.loops.len() == 1
+    assert scalpta.math.abs_f64(sec.total_area - 1.0) < 1e-6
+}

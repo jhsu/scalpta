@@ -1,0 +1,1937 @@
+namespace scalpta.lang
+
+// Full recursive-descent parser & transactional evaluator for Scalpta-Pipe (Sculta-Pipe compatible):
+// Supports multi-line pipes, macros (`def`), list comprehensions, conditionals, arithmetic/trig/rand,
+// 2D sketches & booleans, all 3D primitives & modifiers, CSG & smooth SDF booleans, `assert` contracts,
+// spatial/section queries, units, checkpoints/rollback/undo, and `load(...)`.
+
+pub enum Value {
+    Num(f64)
+    Bool(bool)
+    Str(str)
+    List(Vec<Value>)
+    Mesh(scalpta.mesh.PolyMesh)
+    Region(scalpta.sketch2d.Region2d)
+    UnitVal
+}
+
+priv fn val_as_num(v: Value) -> f64 fails { LangError } {
+    match v {
+        .Num(x) => x
+        .Bool(b) => if b { 1.0 } else { 0.0 }
+        _ => fail LangError.msg("expected number")
+    }
+}
+
+priv fn val_as_bool(v: Value) -> bool {
+    match v {
+        .Bool(b) => b
+        .Num(x) => x != 0.0
+        .Str(s) => !s.is_empty()
+        .List(xs) => !xs.is_empty()
+        .UnitVal => false
+        _ => true
+    }
+}
+
+priv fn val_as_str(v: Value) -> str fails { LangError } {
+    match v {
+        .Str(s) => s.clone()
+        .Num(x) => scalpta.math.fmt_f64_trim(x, 6)
+        .Bool(b) => if b { "true" } else { "false" }
+        _ => fail LangError.msg("expected string")
+    }
+}
+
+priv fn val_as_vec3(v: Value) -> scalpta.math.Vec3 fails { LangError } {
+    match v {
+        .List(xs) => {
+            if xs.len() == 3 {
+                scalpta.math.Vec3.new(val_as_num(xs[0])?, val_as_num(xs[1])?, val_as_num(xs[2])?)
+            } else if xs.len() == 2 {
+                scalpta.math.Vec3.new(val_as_num(xs[0])?, val_as_num(xs[1])?, 0.0)
+            } else {
+                fail LangError.msg("expected 3-tuple (x, y, z)")
+            }
+        }
+        _ => fail LangError.msg("expected 3-tuple (x, y, z)")
+    }
+}
+
+priv fn val_as_vec2(v: Value) -> scalpta.math.Vec2 fails { LangError } {
+    match v {
+        .List(xs) => {
+            if xs.len() >= 2 {
+                scalpta.math.Vec2.new(val_as_num(xs[0])?, val_as_num(xs[1])?)
+            } else {
+                fail LangError.msg("expected 2-tuple (x, y)")
+            }
+        }
+        _ => fail LangError.msg("expected 2-tuple (x, y)")
+    }
+}
+
+priv fn val_as_mesh(v: Value) -> scalpta.mesh.PolyMesh fails { LangError } {
+    match v {
+        .Mesh(m) => m.clone()
+        _ => fail LangError.msg("expected 3D mesh value")
+    }
+}
+
+priv fn val_as_placements(v: Value) -> Vec<scalpta.math.Vec3> fails { LangError } {
+    match v {
+        .List(xs) => {
+            if xs.is_empty() { return [] }
+            if xs[0] is .Num(_) {
+                return [val_as_vec3(.List(xs.clone()))?]
+            }
+            let out: Vec<scalpta.math.Vec3> = Vec.with_capacity(xs.len())
+            for item in xs {
+                out.push(val_as_vec3(item)?)
+            }
+            out
+        }
+        _ => fail LangError.msg("at= expects (x,y,z) or [(x,y,z), ...]")
+    }
+}
+
+// --- Lexer ---
+
+@derive(Copy, Eq)
+priv enum TokKind {
+    Ident
+    Num
+    Str
+    Pipe
+    LParen
+    RParen
+    LBrack
+    RBrack
+    Comma
+    Eq
+    EqEq
+    NotEq
+    Lt
+    Le
+    Gt
+    Ge
+    Plus
+    Minus
+    Star
+    Slash
+    SlashSlash
+    Percent
+    Newline
+    Semi
+    Eof
+}
+
+priv struct Token {
+    pub kind: TokKind
+    pub text: str
+    pub line: u64
+}
+
+priv fn is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn is_ident_cont(c: u8) -> bool {
+    is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn lex(src: str) -> Vec<Token> fails { LangError } {
+    let toks: Vec<Token> = []
+    let n = src.len()
+    let i: u64 = 0
+    let line: u64 = 1
+    let bracket_depth: u64 = 0
+
+    while i < n {
+        let c = src.byte(i)
+        if c == ' ' || c == '\t' || c == '\r' {
+            i += 1
+            continue
+        }
+        if c == '#' {
+            while i < n && src.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if c == '\n' {
+            line += 1
+            i += 1
+            // Inside (...) or [...], newlines are whitespace; also if next non-ws token is `|`, continue pipeline!
+            if bracket_depth == 0 {
+                // Peek ahead past whitespace and comments to see if next token is `|`
+                let j = i
+                let continues_pipe = false
+                while j < n {
+                    let cj = src.byte(j)
+                    if cj == ' ' || cj == '\t' || cj == '\r' || cj == '\n' {
+                        j += 1
+                    } else if cj == '#' {
+                        while j < n && src.byte(j) != '\n' { j += 1 }
+                    } else {
+                        if cj == '|' { continues_pipe = true }
+                        break
+                    }
+                }
+                if !continues_pipe {
+                    toks.push(Token { kind: .Newline, text: "\n", line })
+                }
+            }
+            continue
+        }
+        if c == ';' {
+            toks.push(Token { kind: .Semi, text: ";", line })
+            i += 1
+            continue
+        }
+        if c == '|' {
+            toks.push(Token { kind: .Pipe, text: "|", line })
+            i += 1
+            continue
+        }
+        if c == '(' {
+            bracket_depth += 1
+            toks.push(Token { kind: .LParen, text: "(", line })
+            i += 1
+            continue
+        }
+        if c == ')' {
+            if bracket_depth > 0 { bracket_depth -= 1 }
+            toks.push(Token { kind: .RParen, text: ")", line })
+            i += 1
+            continue
+        }
+        if c == '[' {
+            bracket_depth += 1
+            toks.push(Token { kind: .LBrack, text: "[", line })
+            i += 1
+            continue
+        }
+        if c == ']' {
+            if bracket_depth > 0 { bracket_depth -= 1 }
+            toks.push(Token { kind: .RBrack, text: "]", line })
+            i += 1
+            continue
+        }
+        if c == ',' {
+            toks.push(Token { kind: .Comma, text: ",", line })
+            i += 1
+            continue
+        }
+        if c == '+' {
+            toks.push(Token { kind: .Plus, text: "+", line })
+            i += 1
+            continue
+        }
+        if c == '-' {
+            toks.push(Token { kind: .Minus, text: "-", line })
+            i += 1
+            continue
+        }
+        if c == '*' {
+            toks.push(Token { kind: .Star, text: "*", line })
+            i += 1
+            continue
+        }
+        if c == '%' {
+            toks.push(Token { kind: .Percent, text: "%", line })
+            i += 1
+            continue
+        }
+        if c == '/' {
+            if i + 1 < n && src.byte(i + 1) == '/' {
+                toks.push(Token { kind: .SlashSlash, text: "//", line })
+                i += 2
+            } else if i + 1 < n && src.byte(i + 1) == '*' {
+                fail LangError.msg("line $line: /* */ comments are not supported; use # comments")
+            } else {
+                toks.push(Token { kind: .Slash, text: "/", line })
+                i += 1
+            }
+            continue
+        }
+        if c == '=' {
+            if i + 1 < n && src.byte(i + 1) == '=' {
+                toks.push(Token { kind: .EqEq, text: "==", line })
+                i += 2
+            } else {
+                toks.push(Token { kind: .Eq, text: "=", line })
+                i += 1
+            }
+            continue
+        }
+        if c == '!' && i + 1 < n && src.byte(i + 1) == '=' {
+            toks.push(Token { kind: .NotEq, text: "!=", line })
+            i += 2
+            continue
+        }
+        if c == '<' {
+            if i + 1 < n && src.byte(i + 1) == '=' {
+                toks.push(Token { kind: .Le, text: "<=", line })
+                i += 2
+            } else {
+                toks.push(Token { kind: .Lt, text: "<", line })
+                i += 1
+            }
+            continue
+        }
+        if c == '>' {
+            if i + 1 < n && src.byte(i + 1) == '=' {
+                toks.push(Token { kind: .Ge, text: ">=", line })
+                i += 2
+            } else {
+                toks.push(Token { kind: .Gt, text: ">", line })
+                i += 1
+            }
+            continue
+        }
+        if c == '"' || c == '\'' {
+            let quote = c
+            i += 1
+            let buf = std.bytes.Bytes.new()
+            while i < n && src.byte(i) != quote {
+                if src.byte(i) == '\\' && i + 1 < n {
+                    i += 1
+                    let esc = src.byte(i)
+                    if esc == 'n' { buf.push_byte('\n') }
+                    else if esc == 't' { buf.push_byte('\t') }
+                    else { buf.push_byte(esc) }
+                } else {
+                    buf.push_byte(src.byte(i))
+                }
+                i += 1
+            }
+            if i >= n { fail LangError.msg("line $line: unterminated string literal") }
+            i += 1
+            toks.push(Token { kind: .Str, text: buf.to_str() ?? "", line })
+            continue
+        }
+        if is_digit(c) || (c == '.' && i + 1 < n && is_digit(src.byte(i + 1))) {
+            let start = i
+            while i < n && is_digit(src.byte(i)) { i += 1 }
+            if i < n && src.byte(i) == '.' {
+                i += 1
+                while i < n && is_digit(src.byte(i)) { i += 1 }
+            }
+            if i < n && (src.byte(i) == 'e' || src.byte(i) == 'E') {
+                i += 1
+                if i < n && (src.byte(i) == '+' || src.byte(i) == '-') { i += 1 }
+                while i < n && is_digit(src.byte(i)) { i += 1 }
+            }
+            toks.push(Token { kind: .Num, text: src[start..i].clone(), line })
+            continue
+        }
+        if is_ident_start(c) {
+            let start = i
+            while i < n && is_ident_cont(src.byte(i)) { i += 1 }
+            toks.push(Token { kind: .Ident, text: src[start..i].clone(), line })
+            continue
+        }
+        fail LangError.msg("line $line: unexpected character")
+    }
+    toks.push(Token { kind: .Eof, text: "", line })
+    toks
+}
+
+// --- Flat-arena AST ---
+
+priv struct ArgAst {
+    pub name: Option<str>
+    pub expr: u64
+}
+
+priv struct CompClause {
+    pub targets: Vec<str>
+    pub iter_expr: u64
+    pub conds: Vec<u64>
+}
+
+priv enum ExprNode {
+    NumLit(f64)
+    StrLit(str)
+    Var(str)
+    Unary { op: str, rhs: u64 }
+    Binary { op: str, lhs: u64, rhs: u64 }
+    Ternary { then_e: u64, cond: u64, else_e: u64 }
+    Index { base: u64, idx: u64 }
+    ListLit(Vec<u64>)
+    ListComp { body: u64, clauses: Vec<CompClause> }
+    Call { name: str, args: Vec<ArgAst> }
+    Pipe { lhs: u64, op_name: str, args: Vec<ArgAst> }
+}
+
+priv struct ParamDef {
+    pub name: str
+    pub default_expr: Option<u64>
+}
+
+priv enum Stmt {
+    DefMacro { name: str, params: Vec<ParamDef>, body: u64, line: u64 }
+    AssertStmt { cond: u64, msg: Option<u64>, line: u64 }
+    Assign { name: str, expr: u64, line: u64 }
+    ExprStmt { expr: u64, line: u64 }
+}
+
+priv struct Parser {
+    pub toks: Vec<Token>
+    pub pos: u64
+    pub nodes: Vec<ExprNode>
+}
+
+priv fn Parser.peek(p: Parser) -> Token {
+    if p.pos < p.toks.len() { p.toks[p.pos].clone() } else { Token { kind: .Eof, text: "", line: 0 } }
+}
+
+priv fn Parser.peek_at(p: Parser, off: u64) -> Token {
+    let idx = p.pos + off
+    if idx < p.toks.len() { p.toks[idx].clone() } else { Token { kind: .Eof, text: "", line: 0 } }
+}
+
+priv fn Parser.advance(mut p: Parser) -> Token {
+    let t = p.peek()
+    if p.pos + 1 < p.toks.len() { p.pos += 1 }
+    t
+}
+
+priv fn Parser.push(mut p: Parser, move node: ExprNode) -> u64 {
+    let id = p.nodes.len()
+    p.nodes.push(move node)
+    id
+}
+
+priv fn Parser.skip_seps(mut p: Parser) {
+    while p.peek().kind is .Newline | .Semi {
+        let _ = p.advance()
+    }
+}
+
+priv fn Parser.expect(mut p: Parser, want: TokKind, label: str) fails { LangError } {
+    let t = p.peek()
+    if t.kind != want {
+        fail LangError.msg("line ${t.line}: expected $label, got '${t.text}'")
+    }
+    let _ = p.advance()
+}
+
+priv fn parse_program(mut p: Parser) -> Vec<Stmt> fails { LangError } {
+    let stmts: Vec<Stmt> = []
+    p.skip_seps()
+    while !(p.peek().kind is .Eof) {
+        let t = p.peek()
+        if t.kind is .Ident && t.text == "def" {
+            let _ = p.advance()
+            let nt = p.advance()
+            if !(nt.kind is .Ident) { fail LangError.msg("line ${t.line}: expected macro name after def") }
+            p.expect(.LParen, "'('")?
+            let params: Vec<ParamDef> = []
+            while !(p.peek().kind is .RParen | .Eof) {
+                let pt = p.advance()
+                if !(pt.kind is .Ident) { fail LangError.msg("line ${pt.line}: expected parameter name") }
+                let def_e: Option<u64> = if p.peek().kind is .Eq {
+                    let _ = p.advance()
+                    .Some(parse_expr(mut p)?)
+                } else {
+                    .None
+                }
+                params.push(ParamDef { name: pt.text, default_expr: def_e })
+                if p.peek().kind is .Comma { let _ = p.advance() } else { break }
+            }
+            p.expect(.RParen, "')'")?
+            p.expect(.Eq, "'='")?
+            let body = parse_expr(mut p)?
+            stmts.push(.DefMacro { name: nt.text, params, body, line: t.line })
+        } else if t.kind is .Ident && t.text == "assert" {
+            let _ = p.advance()
+            let cond = parse_expr(mut p)?
+            let msg: Option<u64> = if p.peek().kind is .Comma {
+                let _ = p.advance()
+                .Some(parse_expr(mut p)?)
+            } else {
+                .None
+            }
+            stmts.push(.AssertStmt { cond, msg, line: t.line })
+        } else if t.kind is .Ident && p.peek_at(1).kind is .Eq {
+            let name = p.advance().text
+            let _ = p.advance() // '='
+            let ex = parse_expr(mut p)?
+            stmts.push(.Assign { name, expr: ex, line: t.line })
+        } else {
+            let ex = parse_expr(mut p)?
+            stmts.push(.ExprStmt { expr: ex, line: t.line })
+        }
+        p.skip_seps()
+    }
+    stmts
+}
+
+priv fn parse_expr(mut p: Parser) -> u64 fails { LangError } {
+    let base = parse_pipe(mut p)?
+    if p.peek().kind is .Ident && p.peek().text == "if" {
+        let _ = p.advance()
+        let cond = parse_or(mut p)?
+        let et = p.advance()
+        if !(et.kind is .Ident && et.text == "else") {
+            fail LangError.msg("line ${et.line}: expected 'else' in conditional expression")
+        }
+        let else_e = parse_expr(mut p)?
+        return p.push(.Ternary { then_e: base, cond, else_e })
+    }
+    base
+}
+
+priv fn parse_pipe(mut p: Parser) -> u64 fails { LangError } {
+    let lhs = parse_or(mut p)?
+    while p.peek().kind is .Pipe {
+        let _ = p.advance()
+        let op_tok = p.advance()
+        if !(op_tok.kind is .Ident) {
+            fail LangError.msg("line ${op_tok.line}: expected operator name after '|'")
+        }
+        p.expect(.LParen, "'('")?
+        let args = parse_arg_list(mut p)?
+        p.expect(.RParen, "')'")?
+        lhs = p.push(.Pipe { lhs, op_name: op_tok.text, args })
+    }
+    lhs
+}
+
+priv fn parse_or(mut p: Parser) -> u64 fails { LangError } {
+    let lhs = parse_and(mut p)?
+    while p.peek().kind is .Ident && p.peek().text == "or" {
+        let _ = p.advance()
+        let rhs = parse_and(mut p)?
+        lhs = p.push(.Binary { op: "or", lhs, rhs })
+    }
+    lhs
+}
+
+priv fn parse_and(mut p: Parser) -> u64 fails { LangError } {
+    let lhs = parse_not(mut p)?
+    while p.peek().kind is .Ident && p.peek().text == "and" {
+        let _ = p.advance()
+        let rhs = parse_not(mut p)?
+        lhs = p.push(.Binary { op: "and", lhs, rhs })
+    }
+    lhs
+}
+
+priv fn parse_not(mut p: Parser) -> u64 fails { LangError } {
+    if p.peek().kind is .Ident && p.peek().text == "not" {
+        let _ = p.advance()
+        let rhs = parse_not(mut p)?
+        return p.push(.Unary { op: "not", rhs })
+    }
+    parse_cmp(mut p)?
+}
+
+priv fn parse_cmp(mut p: Parser) -> u64 fails { LangError } {
+    let lhs = parse_add(mut p)?
+    while p.peek().kind is .EqEq | .NotEq | .Lt | .Le | .Gt | .Ge {
+        let op = p.advance().text
+        let rhs = parse_add(mut p)?
+        lhs = p.push(.Binary { op, lhs, rhs })
+    }
+    lhs
+}
+
+priv fn parse_add(mut p: Parser) -> u64 fails { LangError } {
+    let lhs = parse_mul(mut p)?
+    while p.peek().kind is .Plus | .Minus {
+        let op = p.advance().text
+        let rhs = parse_mul(mut p)?
+        lhs = p.push(.Binary { op, lhs, rhs })
+    }
+    lhs
+}
+
+priv fn parse_mul(mut p: Parser) -> u64 fails { LangError } {
+    let lhs = parse_unary(mut p)?
+    while p.peek().kind is .Star | .Slash | .SlashSlash | .Percent {
+        let op = p.advance().text
+        let rhs = parse_unary(mut p)?
+        lhs = p.push(.Binary { op, lhs, rhs })
+    }
+    lhs
+}
+
+priv fn parse_unary(mut p: Parser) -> u64 fails { LangError } {
+    if p.peek().kind is .Plus | .Minus {
+        let op = p.advance().text
+        let rhs = parse_unary(mut p)?
+        return p.push(.Unary { op, rhs })
+    }
+    parse_postfix(mut p)?
+}
+
+priv fn parse_postfix(mut p: Parser) -> u64 fails { LangError } {
+    let base = parse_atom(mut p)?
+    while p.peek().kind is .LBrack {
+        let _ = p.advance()
+        let idx = parse_expr(mut p)?
+        p.expect(.RBrack, "']'")?
+        base = p.push(.Index { base, idx })
+    }
+    base
+}
+
+priv fn parse_arg_list(mut p: Parser) -> Vec<ArgAst> fails { LangError } {
+    let args: Vec<ArgAst> = []
+    while !(p.peek().kind is .RParen | .Eof) {
+        if p.peek().kind is .Ident && p.peek_at(1).kind is .Eq {
+            let nm = p.advance().text
+            let _ = p.advance()
+            let ex = parse_expr(mut p)?
+            args.push(ArgAst { name: .Some(nm), expr: ex })
+        } else {
+            let ex = parse_expr(mut p)?
+            args.push(ArgAst { name: .None, expr: ex })
+        }
+        if p.peek().kind is .Comma { let _ = p.advance() } else { break }
+    }
+    args
+}
+
+priv fn parse_atom(mut p: Parser) -> u64 fails { LangError } {
+    let t = p.peek()
+    match t.kind {
+        .Num => {
+            let _ = p.advance()
+            let v = std.num.parse_f64(t.text) catch {
+                _ => fail LangError.msg("line ${t.line}: invalid number '${t.text}'")
+            }
+            p.push(.NumLit(v))
+        }
+        .Str => {
+            let _ = p.advance()
+            p.push(.StrLit(t.text))
+        }
+        .Ident => {
+            let _ = p.advance()
+            if p.peek().kind is .LParen {
+                let _ = p.advance()
+                let args = parse_arg_list(mut p)?
+                p.expect(.RParen, "')'")?
+                p.push(.Call { name: t.text, args })
+            } else {
+                p.push(.Var(t.text))
+            }
+        }
+        .LParen => {
+            let _ = p.advance()
+            if p.peek().kind is .RParen {
+                let _ = p.advance()
+                return p.push(.ListLit([]))
+            }
+            let first = parse_expr(mut p)?
+            if p.peek().kind is .Comma {
+                let items: Vec<u64> = [first]
+                while p.peek().kind is .Comma {
+                    let _ = p.advance()
+                    if p.peek().kind is .RParen { break }
+                    items.push(parse_expr(mut p)?)
+                }
+                p.expect(.RParen, "')'")?
+                p.push(.ListLit(items))
+            } else {
+                p.expect(.RParen, "')'")?
+                first
+            }
+        }
+        .LBrack => {
+            let _ = p.advance()
+            if p.peek().kind is .RBrack {
+                let _ = p.advance()
+                return p.push(.ListLit([]))
+            }
+            let first = parse_expr(mut p)?
+            if p.peek().kind is .Ident && p.peek().text == "for" {
+                let clauses: Vec<CompClause> = []
+                while p.peek().kind is .Ident && p.peek().text == "for" {
+                    let _ = p.advance()
+                    let targets: Vec<str> = []
+                    if p.peek().kind is .LParen {
+                        let _ = p.advance()
+                        while !(p.peek().kind is .RParen | .Eof) {
+                            let tt = p.advance()
+                            if !(tt.kind is .Ident) { fail LangError.msg("line ${tt.line}: expected loop var") }
+                            targets.push(tt.text)
+                            if p.peek().kind is .Comma { let _ = p.advance() } else { break }
+                        }
+                        p.expect(.RParen, "')'")?
+                    } else {
+                        let tt = p.advance()
+                        if !(tt.kind is .Ident) { fail LangError.msg("line ${tt.line}: expected loop var") }
+                        targets.push(tt.text)
+                        while p.peek().kind is .Comma {
+                            let _ = p.advance()
+                            let tt2 = p.advance()
+                            if !(tt2.kind is .Ident) { fail LangError.msg("line ${tt2.line}: expected loop var") }
+                            targets.push(tt2.text)
+                        }
+                    }
+                    let in_t = p.advance()
+                    if !(in_t.kind is .Ident && in_t.text == "in") {
+                        fail LangError.msg("line ${in_t.line}: expected 'in' in comprehension")
+                    }
+                    let iter_e = parse_pipe(mut p)?
+                    let conds: Vec<u64> = []
+                    while p.peek().kind is .Ident && p.peek().text == "if" {
+                        let _ = p.advance()
+                        conds.push(parse_or(mut p)?)
+                    }
+                    clauses.push(CompClause { targets, iter_expr: iter_e, conds })
+                }
+                p.expect(.RBrack, "']'")?
+                p.push(.ListComp { body: first, clauses })
+            } else {
+                let items: Vec<u64> = [first]
+                while p.peek().kind is .Comma {
+                    let _ = p.advance()
+                    if p.peek().kind is .RBrack { break }
+                    items.push(parse_expr(mut p)?)
+                }
+                p.expect(.RBrack, "']'")?
+                p.push(.ListLit(items))
+            }
+        }
+        _ => fail LangError.msg("line ${t.line}: unexpected token '${t.text}'")
+    }
+}
+
+// --- Evaluator ---
+
+priv struct MacroDef {
+    pub params: Vec<ParamDef>
+    pub body: u64
+}
+
+priv struct EvalCtx {
+    pub nodes: Vec<ExprNode>
+    pub locals: Map<str, Value>
+    pub macros: Map<str, MacroDef>
+    pub macro_depth: u64
+}
+
+priv struct EvalArgs {
+    pub pos: Vec<Value>
+    pub kw: Map<str, Value>
+}
+
+priv fn EvalArgs.get_pos(a: EvalArgs, idx: u64) -> Option<Value> {
+    if idx < a.pos.len() { .Some(a.pos[idx].clone()) } else { .None }
+}
+
+priv fn EvalArgs.get_kw(a: EvalArgs, key: str) -> Option<Value> {
+    if a.kw.get_view(key) is .Some(v) { .Some(v.to_owned()) } else { .None }
+}
+
+priv fn EvalArgs.arg(a: EvalArgs, idx: u64, key: str) -> Option<Value> {
+    if a.get_kw(key) is .Some(v) { return .Some(v) }
+    a.get_pos(idx)
+}
+
+priv fn EvalArgs.num_or(a: EvalArgs, idx: u64, key: str, fb: f64) -> f64 fails { LangError } {
+    if a.arg(idx, key) is .Some(v) { val_as_num(v)? } else { fb }
+}
+
+priv fn EvalArgs.u64_or(a: EvalArgs, idx: u64, key: str, fb: u64) -> u64 fails { LangError } {
+    if a.arg(idx, key) is .Some(v) {
+        let x = val_as_num(v)?
+        if x < 0.0 { 0 } else { std.f64.round(x).to_u64() }
+    } else {
+        fb
+    }
+}
+
+priv fn EvalArgs.bool_or(a: EvalArgs, idx: u64, key: str, fb: bool) -> bool {
+    if a.arg(idx, key) is .Some(v) { val_as_bool(v) } else { fb }
+}
+
+priv fn EvalArgs.str_or(a: EvalArgs, idx: u64, key: str, fb: str) -> str fails { LangError } {
+    if a.arg(idx, key) is .Some(v) { val_as_str(v)? } else { fb.clone() }
+}
+
+priv fn eval_args(mut sc: scalpta.scene.Scene, mut ctx: EvalCtx, raw: Vec<ArgAst>) -> EvalArgs fails { LangError } {
+    let pos: Vec<Value> = []
+    let kw: Map<str, Value> = Map.new()
+    for a in raw {
+        let v = eval_node(mut sc, mut ctx, a.expr)?
+        if a.name is .Some(nm) {
+            kw.insert(nm.clone(), move v)
+        } else {
+            pos.push(move v)
+        }
+    }
+    EvalArgs { pos, kw }
+}
+
+/// Apply optional `z0=` and `at=` keyword placements to a freshly constructed primitive.
+priv fn apply_prim_placement(
+    m: scalpta.mesh.PolyMesh
+    args: EvalArgs
+    op_id: u64
+) -> scalpta.mesh.PolyMesh fails { LangError } {
+    let base = m.clone()
+    base.set_op_id(op_id)
+    if args.get_kw("z0") is .Some(zv) {
+        scalpta.ops.align_z0(mut base, val_as_num(zv)?)
+    }
+    if args.get_kw("at") is .Some(atv) {
+        let pts = val_as_placements(atv)?
+        if pts.is_empty() {
+            return scalpta.mesh.PolyMesh.new()
+        }
+        if pts.len() == 1 {
+            base.translate(pts[0].x, pts[0].y, pts[0].z)
+            return base
+        }
+        let out = scalpta.mesh.PolyMesh.new()
+        out.materials = base.materials.clone()
+        out.expected_shells = 0
+        for p in pts {
+            let copy = base.clone()
+            copy.translate(p.x, p.y, p.z)
+            out.merge_from(copy)
+            out.expected_shells += base.expected_shells
+        }
+        return out
+    }
+    base
+}
+
+priv fn eval_node(mut sc: scalpta.scene.Scene, mut ctx: EvalCtx, id: u64) -> Value fails { LangError } {
+    let node = ctx.nodes[id].clone()
+    match node {
+        .NumLit(x) => .Num(x)
+        .StrLit(s) => .Str(s)
+        .Var(name) => {
+            if name == "true" || name == "True" { return .Bool(true) }
+            if name == "false" || name == "False" { return .Bool(false) }
+            if name == "pi" || name == "PI" { return .Num(scalpta.math.PI) }
+            if name == "tau" || name == "TAU" { return .Num(scalpta.math.TAU) }
+            if ctx.locals.get_view(name) is .Some(v) { return v.to_owned() }
+            if sc.parts.get_view(name) is .Some(m) { return .Mesh(m.to_owned()) }
+            if sc.scalars.lookup(name) is .Some(x) { return .Num(x) }
+            // Bare selector/axis/alignment keywords act as strings (x, y, z, min, max, center, top, vertical, ...)
+            let low = scalpta.units.to_ascii_lower(name)
+            match low {
+                "x" | "y" | "z" | "min" | "max" | "center" | "origin" | "base"
+                | "all" | "top" | "bottom" | "front" | "back" | "left" | "right" | "sides" | "side"
+                | "vertical" | "horizontal" | "top_rim" | "bottom_rim" | "outer_rim" | "sharp" | "seam" | "boundary"
+                | "miter" | "round" | "bend" | "twist" | "taper" | "shear" => .Str(name)
+                _ => fail LangError.msg("undefined variable '$name'")
+            }
+        }
+        .Unary { op, rhs } => {
+            let rv = eval_node(mut sc, mut ctx, rhs)?
+            if op == "-" { .Num(-val_as_num(rv)?) }
+            else if op == "+" { .Num(val_as_num(rv)?) }
+            else if op == "not" { .Bool(!val_as_bool(rv)) }
+            else { fail LangError.msg("unknown unary op '$op'") }
+        }
+        .Binary { op, lhs, rhs } => {
+            if op == "and" {
+                let lv = eval_node(mut sc, mut ctx, lhs)?
+                if !val_as_bool(lv) { return .Bool(false) }
+                return .Bool(val_as_bool(eval_node(mut sc, mut ctx, rhs)?))
+            }
+            if op == "or" {
+                let lv = eval_node(mut sc, mut ctx, lhs)?
+                if val_as_bool(lv) { return .Bool(true) }
+                return .Bool(val_as_bool(eval_node(mut sc, mut ctx, rhs)?))
+            }
+            let lv = eval_node(mut sc, mut ctx, lhs)?
+            let rv = eval_node(mut sc, mut ctx, rhs)?
+            if op == "+" {
+                if lv is .Str(ls) {
+                    let rs = val_as_str(rv)?
+                    return .Str("$ls$rs")
+                }
+                if rv is .Str(rs) {
+                    let ls = val_as_str(lv)?
+                    return .Str("$ls$rs")
+                }
+                if lv is .List(la) && rv is .List(lb) {
+                    let out = la.clone()
+                    for item in lb { out.push(item.clone()) }
+                    return .List(out)
+                }
+                return .Num(val_as_num(lv)? + val_as_num(rv)?)
+            }
+            if op == "==" || op == "!=" {
+                let eq = match (lv, rv) {
+                    (.Num(a), .Num(b)) => scalpta.math.abs_f64(a - b) < 1e-12
+                    (.Bool(a), .Bool(b)) => a == b
+                    (.Str(a), .Str(b)) => a == b
+                    _ => false
+                }
+                return .Bool(if op == "==" { eq } else { !eq })
+            }
+            let a = val_as_num(lv)?
+            let b = val_as_num(rv)?
+            match op {
+                "-" => .Num(a - b)
+                "*" => .Num(a * b)
+                "/" => {
+                    if b == 0.0 { fail LangError.msg("division by zero") }
+                    .Num(a / b)
+                }
+                "//" => {
+                    if b == 0.0 { fail LangError.msg("floor division by zero") }
+                    .Num(std.f64.floor(a / b))
+                }
+                "%" => {
+                    if b == 0.0 { fail LangError.msg("modulo by zero") }
+                    let rem = a - b * std.f64.floor(a / b)
+                    .Num(rem)
+                }
+                "<" => .Bool(a < b)
+                "<=" => .Bool(a <= b)
+                ">" => .Bool(a > b)
+                ">=" => .Bool(a >= b)
+                _ => fail LangError.msg("unknown binary op '$op'")
+            }
+        }
+        .Ternary { then_e, cond, else_e } => {
+            if val_as_bool(eval_node(mut sc, mut ctx, cond)?) {
+                eval_node(mut sc, mut ctx, then_e)?
+            } else {
+                eval_node(mut sc, mut ctx, else_e)?
+            }
+        }
+        .Index { base, idx } => {
+            let bv = eval_node(mut sc, mut ctx, base)?
+            let iv = val_as_num(eval_node(mut sc, mut ctx, idx)?)?
+            let ii = std.f64.round(iv).to_i64()
+            if bv is .List(xs) {
+                let len = xs.len().to_i64()
+                let resolved = if ii < 0 { len + ii } else { ii }
+                if resolved < 0 || resolved >= len {
+                    fail LangError.msg("list index $ii out of bounds (len=$len)")
+                }
+                return xs[resolved.to_u64()].clone()
+            }
+            fail LangError.msg("cannot index non-list value")
+        }
+        .ListLit(items) => {
+            let out: Vec<Value> = Vec.with_capacity(items.len())
+            for it in items {
+                out.push(eval_node(mut sc, mut ctx, it)?)
+            }
+            .List(out)
+        }
+        .ListComp { body, clauses } => {
+            let out: Vec<Value> = []
+            eval_comp_clauses(mut sc, mut ctx, body, clauses, 0, mut out)?
+            .List(out)
+        }
+        .Call { name, args } => {
+            let ea = eval_args(mut sc, mut ctx, args)?
+            eval_call(mut sc, mut ctx, name, ea)?
+        }
+        .Pipe { lhs, op_name, args } => {
+            let lv = eval_node(mut sc, mut ctx, lhs)?
+            let ea = eval_args(mut sc, mut ctx, args)?
+            eval_pipe_op(mut sc, mut ctx, lv, op_name, ea)?
+        }
+    }
+}
+
+priv fn eval_comp_clauses(
+    mut sc: scalpta.scene.Scene
+    mut ctx: EvalCtx
+    body: u64
+    clauses: Vec<CompClause>
+    depth: u64
+    mut out: Vec<Value>
+) fails { LangError } {
+    if depth >= clauses.len() {
+        out.push(eval_node(mut sc, mut ctx, body)?)
+        return
+    }
+    let cl = clauses[depth]
+    let iter_v = eval_node(mut sc, mut ctx, cl.iter_expr)?
+    let .List(items) = iter_v else {
+        fail LangError.msg("comprehension iterable must be a list or range(...)")
+    }
+    let saved_locals = ctx.locals.clone()
+    for item in items {
+        if out.len() > 8192 {
+            fail LangError.msg("comprehension exceeded 8192 step budget")
+        }
+        if cl.targets.len() == 1 {
+            ctx.locals.insert(cl.targets[0].clone(), item.clone())
+        } else if item is .List(tup) && tup.len() >= cl.targets.len() {
+            for k in 0..cl.targets.len() {
+                ctx.locals.insert(cl.targets[k].clone(), tup[k].clone())
+            }
+        } else {
+            ctx.locals = saved_locals
+            fail LangError.msg("cannot unpack comprehension item into ${cl.targets.len()} variables")
+        }
+        let pass_cond = true
+        for c_id in cl.conds {
+            if !val_as_bool(eval_node(mut sc, mut ctx, c_id)?) {
+                pass_cond = false
+                break
+            }
+        }
+        if pass_cond {
+            eval_comp_clauses(mut sc, mut ctx, body, clauses, depth + 1, mut out)?
+        }
+    }
+    ctx.locals = saved_locals
+}
+
+priv fn eval_call(
+    mut sc: scalpta.scene.Scene
+    mut ctx: EvalCtx
+    name: str
+    args: EvalArgs
+) -> Value fails { LangError } {
+    // User macro?
+    if ctx.macros.get_view(name) is .Some(mdef_v) {
+        if ctx.macro_depth >= 16 {
+            fail LangError.msg("macro recursion depth limit (16) exceeded in '$name'")
+        }
+        let params = mdef_v.params.clone()
+        let body = mdef_v.body
+        let saved = ctx.locals.clone()
+        ctx.macro_depth += 1
+        for i in 0..params.len() {
+            let pd = params[i]
+            if args.arg(i, pd.name) is .Some(v) {
+                ctx.locals.insert(pd.name.clone(), move v)
+            } else if pd.default_expr is .Some(de) {
+                let dv = eval_node(mut sc, mut ctx, de)?
+                ctx.locals.insert(pd.name.clone(), move dv)
+            } else {
+                ctx.locals = saved
+                ctx.macro_depth -= 1
+                fail LangError.msg("macro '$name' missing required argument '${pd.name}'")
+            }
+        }
+        let res = try eval_node(mut sc, mut ctx, body)
+        ctx.locals = saved
+        ctx.macro_depth -= 1
+        return res?
+    }
+
+    let low = scalpta.units.to_ascii_lower(name)
+    match low {
+        // --- Math & Utility ---
+        "range" => {
+            let (start, stop, step): (f64, f64, f64) = if args.pos.len() == 1 {
+                (0.0, val_as_num(args.pos[0])?, 1.0)
+            } else if args.pos.len() == 2 {
+                (val_as_num(args.pos[0])?, val_as_num(args.pos[1])?, 1.0)
+            } else if args.pos.len() >= 3 {
+                (val_as_num(args.pos[0])?, val_as_num(args.pos[1])?, val_as_num(args.pos[2])?)
+            } else {
+                fail LangError.msg("range() expects 1..3 arguments")
+            }
+            if step == 0.0 { fail LangError.msg("range() step cannot be 0") }
+            let out: Vec<Value> = []
+            let cur = start
+            while (step > 0.0 && cur < stop - 1e-12) || (step < 0.0 && cur > stop + 1e-12) {
+                if out.len() >= 512 { fail LangError.msg("range() exceeded 512 item limit") }
+                out.push(.Num(cur))
+                cur += step
+            }
+            .List(out)
+        }
+        "sqrt" => .Num(scalpta.math.sqrt_f64(args.num_or(0, "x", 0.0)?))
+        "abs" => .Num(scalpta.math.abs_f64(args.num_or(0, "x", 0.0)?))
+        "sin" => .Num(std.f64.sin(args.num_or(0, "x", 0.0)?))
+        "cos" => .Num(std.f64.cos(args.num_or(0, "x", 0.0)?))
+        "tan" => .Num(std.f64.tan(args.num_or(0, "x", 0.0)?))
+        "asin" => .Num(std.f64.asin(scalpta.math.clamp_f64(args.num_or(0, "x", 0.0)?, -1.0, 1.0)))
+        "acos" => .Num(std.f64.acos(scalpta.math.clamp_f64(args.num_or(0, "x", 0.0)?, -1.0, 1.0)))
+        "atan" => .Num(std.f64.atan(args.num_or(0, "x", 0.0)?))
+        "atan2" => .Num(std.f64.atan2(args.num_or(0, "y", 0.0)?, args.num_or(1, "x", 1.0)?))
+        "deg" => .Num(scalpta.math.rad_to_deg(args.num_or(0, "x", 0.0)?))
+        "rad" => .Num(scalpta.math.deg_to_rad(args.num_or(0, "x", 0.0)?))
+        "floor" => .Num(std.f64.floor(args.num_or(0, "x", 0.0)?))
+        "ceil" => .Num(std.f64.ceil(args.num_or(0, "x", 0.0)?))
+        "round" => .Num(std.f64.round(args.num_or(0, "x", 0.0)?))
+        "pow" => .Num(std.f64.pow(args.num_or(0, "base", 0.0)?, args.num_or(1, "exp", 1.0)?))
+        "clamp" => .Num(scalpta.math.clamp_f64(args.num_or(0, "x", 0.0)?, args.num_or(1, "lo", 0.0)?, args.num_or(2, "hi", 1.0)?))
+        "rand" => .Num(scalpta.math.rand_unit(args.num_or(0, "i", 0.0)?, args.num_or(1, "seed", 0.0)?))
+        "min" => {
+            if args.pos.len() < 2 { fail LangError.msg("min() expects >= 2 numbers") }
+            let best = val_as_num(args.pos[0])?
+            for i in 1..args.pos.len() {
+                best = scalpta.math.min_f64(best, val_as_num(args.pos[i])?)
+            }
+            .Num(best)
+        }
+        "max" => {
+            if args.pos.len() < 2 { fail LangError.msg("max() expects >= 2 numbers") }
+            let best = val_as_num(args.pos[0])?
+            for i in 1..args.pos.len() {
+                best = scalpta.math.max_f64(best, val_as_num(args.pos[i])?)
+            }
+            .Num(best)
+        }
+        "len" => {
+            let target = args.arg(0, "xs") ?? (args.get_kw("list") ?? .UnitVal)
+            match target {
+                .List(xs) => .Num(xs.len().to_f64())
+                .Str(s) => .Num(s.len().to_f64())
+                _ => fail LangError.msg("len() expects a list or string")
+            }
+        }
+        "sum" => {
+            let target = args.arg(0, "xs") ?? (args.get_kw("list") ?? .UnitVal)
+            let .List(xs) = target else { fail LangError.msg("sum() expects a list") }
+            let total: f64 = 0.0
+            for item in xs { total += val_as_num(item)? }
+            .Num(total)
+        }
+
+        // --- 2D Sketches & Curves ---
+        "rect2d" => {
+            let w = args.num_or(0, "w", 1.0)?
+            let h = args.num_or(1, "h", w)?
+            let at = if args.get_kw("at") is .Some(v) { val_as_vec2(v)? } else { scalpta.math.Vec2.zero() }
+            let r = args.num_or(2, "r", 0.0)?
+            let segs = args.u64_or(3, "segs", 6)?
+            .Region(scalpta.sketch2d.rect2d(w, h, at.x, at.y, r, segs))
+        }
+        "circle2d" => {
+            let r = args.num_or(0, "r", 1.0)?
+            let at = if args.get_kw("at") is .Some(v) { val_as_vec2(v)? } else { scalpta.math.Vec2.zero() }
+            let segs = args.u64_or(1, "segs", 32)?
+            .Region(scalpta.sketch2d.circle2d(r, at.x, at.y, segs))
+        }
+        "ellipse2d" => {
+            let rx = args.num_or(0, "rx", 1.0)?
+            let ry = args.num_or(1, "ry", 0.5)?
+            let at = if args.get_kw("at") is .Some(v) { val_as_vec2(v)? } else { scalpta.math.Vec2.zero() }
+            let segs = args.u64_or(2, "segs", 32)?
+            .Region(scalpta.sketch2d.ellipse2d(rx, ry, at.x, at.y, segs))
+        }
+        "slot2d" => {
+            let l = args.num_or(0, "length", 2.0)?
+            let w = args.num_or(1, "width", 1.0)?
+            let at = if args.get_kw("at") is .Some(v) { val_as_vec2(v)? } else { scalpta.math.Vec2.zero() }
+            let segs = args.u64_or(2, "segs", 24)?
+            .Region(scalpta.sketch2d.slot2d(l, w, at.x, at.y, segs))
+        }
+        "regpoly2d" => {
+            let n = args.u64_or(0, "n", 6)?
+            let r = args.num_or(1, "r", 1.0)?
+            let at = if args.get_kw("at") is .Some(v) { val_as_vec2(v)? } else { scalpta.math.Vec2.zero() }
+            let rot = args.num_or(2, "rot", 0.0)?
+            .Region(scalpta.sketch2d.regpoly2d(n, r, at.x, at.y, rot))
+        }
+        "bezier" => {
+            let pts_v = args.arg(0, "points") ?? .List([])
+            let pts = parse_vec3_list(pts_v)?
+            let segs = args.u64_or(1, "segs", 24)?
+            let curve = scalpta.sketch2d.bezier_3d(pts, segs)
+            .List(vec3_list_to_val(curve))
+        }
+        "nurbs" => {
+            let pts_v = args.arg(0, "points") ?? .List([])
+            let pts = parse_vec3_list(pts_v)?
+            let deg = args.u64_or(1, "degree", 3)?
+            let segs = args.u64_or(2, "segs", 32)?
+            let curve = scalpta.sketch2d.nurbs_3d(pts, deg, segs)
+            .List(vec3_list_to_val(curve))
+        }
+
+        // --- 3D Primitives ---
+        "box" => {
+            let sx = args.num_or(0, "sx", 1.0)?
+            let sy = args.num_or(1, "sy", sx)?
+            let sz = args.num_or(2, "sz", sx)?
+            let op_id = sc.next_op()
+            .Mesh(apply_prim_placement(scalpta.primitives.make_box(sx, sy, sz), args, op_id)?)
+        }
+        "cyl" | "cylinder" => {
+            let r = args.num_or(0, "r", 1.0)?
+            let h = args.num_or(1, "h", 1.0)?
+            let segs = args.u64_or(2, "segs", 32)?
+            let ax_s = args.str_or(3, "axis", "z")?
+            let ax = if ax_s.is_empty() { 'z' } else { scalpta.units.to_ascii_lower(ax_s).byte(0) }
+            let op_id = sc.next_op()
+            .Mesh(apply_prim_placement(scalpta.primitives.make_cyl(r, h, segs, ax), args, op_id)?)
+        }
+        "cone" => {
+            let r0 = args.num_or(0, "r0", 1.0)?
+            let r1 = args.num_or(1, "r1", 0.0)?
+            let h = args.num_or(2, "h", 1.0)?
+            let segs = args.u64_or(3, "segs", 32)?
+            let op_id = sc.next_op()
+            .Mesh(apply_prim_placement(scalpta.primitives.make_cone(r0, r1, h, segs), args, op_id)?)
+        }
+        "sphere" => {
+            let r = args.num_or(0, "r", 1.0)?
+            let segs = args.u64_or(1, "segs", 32)?
+            let rings = args.u64_or(2, "rings", 0)?
+            let op_id = sc.next_op()
+            .Mesh(apply_prim_placement(scalpta.primitives.make_sphere(r, segs, rings), args, op_id)?)
+        }
+        "icosphere" => {
+            let r = args.num_or(0, "r", 1.0)?
+            let sd_f = args.num_or(1, "subdiv", 1.0)?
+            if sd_f < 0.0 || sd_f > 5.0 || scalpta.math.abs_f64(sd_f - std.f64.round(sd_f)) > 1e-9 {
+                fail LangError.msg("icosphere subdiv must be an integer 0..=5")
+            }
+            let op_id = sc.next_op()
+            .Mesh(apply_prim_placement(scalpta.primitives.make_icosphere(r, std.f64.round(sd_f).to_u64()), args, op_id)?)
+        }
+        "torus" => {
+            let rm = args.num_or(0, "R", args.num_or(0, "major", 1.0)?)?
+            let rn = args.num_or(1, "r", args.num_or(1, "minor", 0.25)?)?
+            let segs = args.u64_or(2, "segs", 32)?
+            let rings = args.u64_or(3, "rings", 0)?
+            let op_id = sc.next_op()
+            .Mesh(apply_prim_placement(scalpta.primitives.make_torus(rm, rn, segs, rings), args, op_id)?)
+        }
+        "pipe" => {
+            let ro = args.num_or(0, "ro", 1.0)?
+            let ri = args.num_or(1, "ri", 0.5)?
+            let h = args.num_or(2, "h", 1.0)?
+            let segs = args.u64_or(3, "segs", 32)?
+            let op_id = sc.next_op()
+            .Mesh(apply_prim_placement(scalpta.primitives.make_pipe(ro, ri, h, segs), args, op_id)?)
+        }
+        "revolve" => {
+            let prof_v = args.arg(0, "profile") ?? .List([])
+            let prof = parse_vec2_list(prof_v)?
+            let segs = args.u64_or(1, "segs", 32)?
+            let op_id = sc.next_op()
+            .Mesh(apply_prim_placement(scalpta.primitives.make_revolve(prof, segs), args, op_id)?)
+        }
+        "extrude2d" => {
+            let src_v = args.arg(0, "profile") ?? .List([])
+            let z0 = args.num_or(1, "z0", 0.0)?
+            let z1 = args.num_or(2, "z1", 1.0)?
+            let op_id = sc.next_op()
+            let mesh = match src_v {
+                .Region(reg) => scalpta.sketch2d.extrude_region_2d(reg, z0, z1)
+                _ => {
+                    let outer = parse_vec2_list(src_v)?
+                    let holes: Vec<Vec<scalpta.math.Vec2>> = []
+                    if args.get_kw("holes") is .Some(.List(hs)) {
+                        for hv in hs { holes.push(parse_vec2_list(hv)?) }
+                    }
+                    scalpta.primitives.make_extrude2d(outer, z0, z1, holes)
+                }
+            }
+            .Mesh(apply_prim_placement(mesh, args, op_id)?)
+        }
+        "loft" => {
+            let secs_v = args.arg(0, "sections") ?? .List([])
+            let .List(items) = secs_v else { fail LangError.msg("loft expects list of (z, [(x,y),...])") }
+            let secs: Vec<(f64, Vec<scalpta.math.Vec2>)> = []
+            for it in items {
+                let .List(pair) = it else { fail LangError.msg("loft section must be (z, profile)") }
+                if pair.len() < 2 { fail LangError.msg("loft section must be (z, profile)") }
+                let z = val_as_num(pair[0])?
+                let pts = parse_vec2_list(pair[1])?
+                secs.push((z, pts))
+            }
+            let segs = args.u64_or(1, "segs", 24)?
+            let op_id = sc.next_op()
+            .Mesh(apply_prim_placement(scalpta.primitives.make_loft(secs, segs), args, op_id)?)
+        }
+        "sweep" => {
+            let prof_v = args.arg(0, "profile") ?? .List([])
+            let path_v = args.arg(1, "path") ?? .List([])
+            let prof = match prof_v {
+                .Region(reg) => if reg.loops.is_empty() { [] } else { reg.loops[0].clone() }
+                _ => parse_vec2_list(prof_v)?
+            }
+            let path = parse_vec3_list(path_v)?
+            let sc_end = args.num_or(2, "scale_end", 1.0)?
+            let twist = args.num_or(3, "twist", 0.0)?
+            let closed = args.bool_or(4, "closed", false)
+            let op_id = sc.next_op()
+            .Mesh(apply_prim_placement(scalpta.primitives.make_sweep(prof, path, sc_end, twist, closed), args, op_id)?)
+        }
+        "tube" => {
+            let path_v = args.arg(0, "path") ?? .List([])
+            let path = parse_vec3_list(path_v)?
+            let r = args.num_or(1, "r", 0.08)?
+            let segs = args.u64_or(2, "segs", 16)?
+            let op_id = sc.next_op()
+            .Mesh(apply_prim_placement(scalpta.primitives.make_tube(path, r, segs), args, op_id)?)
+        }
+        "arc_tube" => {
+            let center = if args.get_kw("center") is .Some(cv) { val_as_vec3(cv)? } else { scalpta.math.Vec3.zero() }
+            let rx = args.num_or(0, "rx", 1.0)?
+            let rz = args.num_or(1, "rz", rx)?
+            let start = args.num_or(2, "start", -90.0)?
+            let end_a = args.num_or(3, "end", 90.0)?
+            let r = args.num_or(4, "r", 0.08)?
+            let segs = args.u64_or(5, "segs", 24)?
+            let op_id = sc.next_op()
+            .Mesh(apply_prim_placement(scalpta.primitives.make_arc_tube(center, rx, rz, start, end_a, r, segs), args, op_id)?)
+        }
+        "gear" => {
+            let teeth = args.u64_or(0, "teeth", 12)?
+            let module = args.num_or(1, "module", 1.0)?
+            let h = args.num_or(2, "h", 1.0)?
+            let pa = args.num_or(3, "pressure_angle", 20.0)?
+            let bore = args.num_or(4, "bore", 0.0)?
+            let op_id = sc.next_op()
+            .Mesh(apply_prim_placement(scalpta.primitives.make_gear(teeth, module, h, pa, bore), args, op_id)?)
+        }
+        "thread" => {
+            let r0 = args.num_or(0, "r0", args.num_or(0, "r_minor", 0.4)?)?
+            let r1 = args.num_or(1, "r1", args.num_or(1, "r_major", 0.5)?)?
+            let pitch = args.num_or(2, "pitch", 0.2)?
+            let turns = args.num_or(3, "turns", 3.0)?
+            let segs = args.u64_or(4, "segs", 24)?
+            let op_id = sc.next_op()
+            .Mesh(apply_prim_placement(scalpta.primitives.make_thread(r0, r1, pitch, turns, segs), args, op_id)?)
+        }
+        "text3d" => {
+            let txt = args.str_or(0, "text", "")?
+            let h = args.num_or(1, "height", args.num_or(1, "size", 0.5)?)?
+            let d = args.num_or(2, "depth", 0.1)?
+            let op_id = sc.next_op()
+            .Mesh(apply_prim_placement(scalpta.primitives.make_text3d(txt, h, d), args, op_id)?)
+        }
+        "facets" => {
+            let pts = parse_vec3_list(args.arg(0, "points") ?? .List([]))?
+            let f_val = args.arg(1, "faces") ?? .List([])
+            let faces: Vec<Vec<u64>> = []
+            if f_val is .List(flist) {
+                for fv in flist {
+                    if fv is .List(idxs) {
+                        let ring: Vec<u64> = []
+                        for iv in idxs { ring.push(std.f64.round(val_as_num(iv)?).to_u64()) }
+                        faces.push(move ring)
+                    }
+                }
+            }
+            let tags: Vec<str> = []
+            if args.get_kw("tags") is .Some(.List(tlist)) {
+                for tv in tlist { tags.push(val_as_str(tv)?) }
+            }
+            let op_id = sc.next_op()
+            .Mesh(apply_prim_placement(scalpta.primitives.make_facets(pts, faces, tags), args, op_id)?)
+        }
+
+        // --- Spatial & Geometric Queries ---
+        "volume" => {
+            let m = val_as_mesh(args.arg(0, "part") ?? .UnitVal)?
+            .Num(scalpta.invariants.compute(m).volume)
+        }
+        "size_x" => {
+            let m = val_as_mesh(args.arg(0, "part") ?? .UnitVal)?
+            .Num(m.aabb().size().x)
+        }
+        "size_y" => {
+            let m = val_as_mesh(args.arg(0, "part") ?? .UnitVal)?
+            .Num(m.aabb().size().y)
+        }
+        "size_z" => {
+            let m = val_as_mesh(args.arg(0, "part") ?? .UnitVal)?
+            .Num(m.aabb().size().z)
+        }
+        "clearance" => {
+            let a = val_as_mesh(args.arg(0, "a") ?? .UnitVal)?
+            let b = val_as_mesh(args.arg(1, "b") ?? .UnitVal)?
+            let cl = scalpta.spatial.clearance(a, b)
+            .Num(if cl.intersects { -0.001 } else { cl.distance })
+        }
+        "grounded" => {
+            let m = val_as_mesh(args.arg(0, "part") ?? .UnitVal)?
+            let z = args.num_or(1, "z", 0.0)?
+            let tol = args.num_or(2, "tol", 1e-4)?
+            .Bool(scalpta.spatial.grounded(m, z, tol))
+        }
+        "connected" => {
+            let tol = args.num_or(1, "tol", 1e-4)?
+            let meshes: Vec<scalpta.mesh.PolyMesh> = []
+            if args.arg(0, "parts") is .Some(.List(xs)) {
+                for item in xs { meshes.push(val_as_mesh(item)?) }
+            } else {
+                let (_, all_m) = sc.all_parts()
+                meshes = all_m
+            }
+            .Bool(scalpta.spatial.is_assembly_connected(meshes, tol))
+        }
+        "swing_clear" => {
+            let moving = val_as_mesh(args.arg(0, "moving") ?? .UnitVal)?
+            let obs = val_as_mesh(args.arg(1, "obstacle") ?? .UnitVal)?
+            let origin = if args.get_kw("origin") is .Some(v) { val_as_vec3(v)? } else { scalpta.math.Vec3.zero() }
+            let axis = if args.get_kw("axis") is .Some(v) { val_as_vec3(v)? } else { scalpta.math.Vec3.unit_z() }
+            let deg = args.num_or(2, "deg", 90.0)?
+            let steps = args.u64_or(3, "steps", 24)?
+            let tol = args.num_or(4, "tol", 0.0)?
+            .Bool(scalpta.spatial.swing_clearance(moving, obs, origin, axis, deg, steps, tol).clear)
+        }
+        "slide_clear" => {
+            let moving = val_as_mesh(args.arg(0, "moving") ?? .UnitVal)?
+            let obs = val_as_mesh(args.arg(1, "obstacle") ?? .UnitVal)?
+            let dir = if args.get_kw("dir") is .Some(v) { val_as_vec3(v)? } else { scalpta.math.Vec3.unit_x() }
+            let dist = args.num_or(2, "dist", 1.0)?
+            let steps = args.u64_or(3, "steps", 24)?
+            let tol = args.num_or(4, "tol", 0.0)?
+            .Bool(scalpta.spatial.slide_clearance(moving, obs, dir, dist, steps, tol).clear)
+        }
+        "section" => {
+            let m = val_as_mesh(args.arg(0, "part") ?? .UnitVal)?
+            let zv = args.arg(1, "z") ?? .Num(0.0)
+            let pname = sc.last_modified.clone() ?? "part"
+            if zv is .List(zs) {
+                for z_item in zs {
+                    let z = val_as_num(z_item)?
+                    let rep = scalpta.spatial.section_at_z(m, z)
+                    sc.sections.push(scalpta.scene.SectionObs {
+                        part: pname.clone(), z, loops: rep.loops.len(), area: rep.total_area, perimeter: rep.total_perimeter
+                    })
+                }
+            } else {
+                let z = val_as_num(zv)?
+                let rep = scalpta.spatial.section_at_z(m, z)
+                sc.sections.push(scalpta.scene.SectionObs {
+                    part: pname, z, loops: rep.loops.len(), area: rep.total_area, perimeter: rep.total_perimeter
+                })
+            }
+            .UnitVal
+        }
+        "section_loops" => {
+            let m = val_as_mesh(args.arg(0, "part") ?? .UnitVal)?
+            let z = args.num_or(1, "z", 0.0)?
+            .Num(scalpta.spatial.section_at_z(m, z).loops.len().to_f64())
+        }
+        "section_area" => {
+            let m = val_as_mesh(args.arg(0, "part") ?? .UnitVal)?
+            let z = args.num_or(1, "z", 0.0)?
+            .Num(scalpta.spatial.section_at_z(m, z).total_area)
+        }
+
+        // --- Scene & State Commands ---
+        "units" | "unit" => {
+            let s = args.str_or(0, "unit", "m")?
+            sc.unit = scalpta.units.Unit.parse(s) catch {
+                e => fail LangError.msg("unknown unit '${e.raw}'")
+            }
+            .UnitVal
+        }
+        "pivot" => {
+            if args.arg(0, "mode") is .Some(v) {
+                sc.pivot_default = parse_pivot_val(v)?
+            }
+            .UnitVal
+        }
+        "smooth" => {
+            sc.smooth_default = args.num_or(0, "angle", 35.0)?
+            .UnitVal
+        }
+        "flat" => {
+            sc.smooth_default = 0.0
+            .UnitVal
+        }
+        "checkpoint" => {
+            let tag = args.str_or(0, "tag", "default")?
+            sc.checkpoint(tag)
+            .UnitVal
+        }
+        "rollback" => {
+            let tag = args.str_or(0, "tag", "default")?
+            sc.rollback(tag) catch { e => fail LangError.from_scene(e) }
+            .UnitVal
+        }
+        "undo" => {
+            sc.undo() catch { e => fail LangError.from_scene(e) }
+            .UnitVal
+        }
+        "del" => {
+            let nm = args.str_or(0, "name", "")?
+            sc.delete_part(nm)
+            .UnitVal
+        }
+        "between" => {
+            let a = args.str_or(0, "a", "top")?
+            let b = args.str_or(1, "b", "sides")?
+            .Str("between($a,$b)")
+        }
+        "on" => {
+            let a = args.str_or(0, "face", "top")?
+            .Str("on($a)")
+        }
+        "slope" => {
+            let lo = args.num_or(0, "min_deg", 0.0)?
+            let hi = args.num_or(1, "max_deg", 90.0)?
+            .Str("slope(${scalpta.math.fmt_f64_trim(lo, 3)},${scalpta.math.fmt_f64_trim(hi, 3)})")
+        }
+        "load" => {
+            fail LangError.msg("load() requires filesystem host context; use `scalpta convert` or pass imported mesh")
+        }
+        _ => fail LangError.msg("unknown function '$name'")
+    }
+}
+
+priv fn eval_pipe_op(
+    mut sc: scalpta.scene.Scene
+    mut _ctx: EvalCtx
+    lhs: Value
+    op_name: str
+    args: EvalArgs
+) -> Value fails { LangError } {
+    let low = scalpta.units.to_ascii_lower(op_name)
+
+    // 2D region pipe operators
+    if lhs is .Region(reg) {
+        return match low {
+            "fillet2d" => .Region(scalpta.sketch2d.fillet2d(reg, args.num_or(0, "r", 0.1)?, args.u64_or(1, "segs", 6)?))
+            "chamfer2d" => .Region(scalpta.sketch2d.chamfer2d(reg, args.num_or(0, "d", 0.1)?))
+            "offset2d" => {
+                let d = args.num_or(0, "d", 0.1)?
+                let join = scalpta.units.to_ascii_lower(args.str_or(1, "join", "miter")?)
+                let segs = args.u64_or(2, "segs", 6)?
+                .Region(scalpta.sketch2d.offset2d(reg, d, join == "round", segs))
+            }
+            "union2d" => {
+                let .Some(.Region(b)) = args.arg(0, "b") else { fail LangError.msg("union2d expects a 2D region") }
+                .Region(scalpta.sketch2d.boolean_2d(reg, b, .Union))
+            }
+            "cut2d" => {
+                let .Some(.Region(b)) = args.arg(0, "b") else { fail LangError.msg("cut2d expects a 2D region") }
+                .Region(scalpta.sketch2d.boolean_2d(reg, b, .Cut))
+            }
+            "intersect2d" => {
+                let .Some(.Region(b)) = args.arg(0, "b") else { fail LangError.msg("intersect2d expects a 2D region") }
+                .Region(scalpta.sketch2d.boolean_2d(reg, b, .Intersect))
+            }
+            "extrude2d" => {
+                let z0 = args.num_or(0, "z0", 0.0)?
+                let z1 = args.num_or(1, "z1", 1.0)?
+                let op_id = sc.next_op()
+                let m = scalpta.sketch2d.extrude_region_2d(reg, z0, z1)
+                m.set_op_id(op_id)
+                .Mesh(m)
+            }
+            _ => fail LangError.msg("unknown 2D pipe operator '$op_name'")
+        }
+    }
+
+    let m = val_as_mesh(lhs)?
+    match low {
+        "add" | "union" | "cut" | "sub" | "diff" | "intersect" => {
+            let tool = val_as_mesh(args.arg(0, "b") ?? .UnitVal)?
+            let op: scalpta.boolean.BoolOp = match low {
+                "add" | "union" => .Union
+                "cut" | "sub" | "diff" => .Difference
+                _ => .Intersection
+            }
+            let op_id = sc.next_op()
+            let cur = m
+            if args.get_kw("at") is .Some(atv) {
+                let pts = val_as_placements(atv)?
+                for p in pts {
+                    let tcopy = tool.clone()
+                    tcopy.translate(p.x, p.y, p.z)
+                    let res = scalpta.boolean.boolean_op(cur, tcopy, op, op_id)
+                    if res.approximate {
+                        sc.boolean_approximate = true
+                        if res.max_shift > sc.max_boolean_shift { sc.max_boolean_shift = res.max_shift }
+                    }
+                    cur = res.mesh
+                }
+            } else {
+                let res = scalpta.boolean.boolean_op(cur, tool, op, op_id)
+                if res.approximate {
+                    sc.boolean_approximate = true
+                    if res.max_shift > sc.max_boolean_shift { sc.max_boolean_shift = res.max_shift }
+                }
+                cur = res.mesh
+            }
+            .Mesh(cur)
+        }
+        "smooth_add" | "sadd" | "smooth_cut" | "scut" | "smooth_intersect" | "sintersect" => {
+            let tool = val_as_mesh(args.arg(0, "b") ?? .UnitVal)?
+            let r = args.num_or(1, "r", 0.1)?
+            let sop: scalpta.boolean.SmoothBoolOp = match low {
+                "smooth_add" | "sadd" => .Add
+                "smooth_cut" | "scut" => .Cut
+                _ => .Intersect
+            }
+            .Mesh(scalpta.boolean.smooth_boolean(m, tool, sop, r))
+        }
+        "move" | "translate" => {
+            let dx = args.num_or(0, "x", 0.0)?
+            let dy = args.num_or(1, "y", 0.0)?
+            let dz = args.num_or(2, "z", 0.0)?
+            m.translate(dx, dy, dz)
+            .Mesh(m)
+        }
+        "rot" | "rotate" => {
+            let rx = args.num_or(0, "rx", 0.0)?
+            let ry = args.num_or(1, "ry", 0.0)?
+            let rz = args.num_or(2, "rz", 0.0)?
+            m.rotate_euler_deg(rx, ry, rz)
+            .Mesh(m)
+        }
+        "scale" => {
+            let sx = args.num_or(0, "sx", 1.0)?
+            let sy = args.num_or(1, "sy", sx)?
+            let sz = args.num_or(2, "sz", sx)?
+            m.scale_xyz(sx, sy, sz)
+            .Mesh(m)
+        }
+        "align_z0" => {
+            let z = args.num_or(0, "z", 0.0)?
+            scalpta.ops.align_z0(mut m, z)
+            .Mesh(m)
+        }
+        "align" => {
+            let ax_s = args.str_or(0, "axis", "z")?
+            let ax = if ax_s.is_empty() { 'z' } else { scalpta.units.to_ascii_lower(ax_s).byte(0) }
+            let mode = args.str_or(1, "mode", "center")?
+            let val = args.num_or(2, "val", 0.0)?
+            scalpta.ops.align_axis(mut m, ax, mode, val)
+            .Mesh(m)
+        }
+        "on" | "place_on" => {
+            let base = val_as_mesh(args.arg(0, "base") ?? .UnitVal)?
+            let gap = args.num_or(1, "gap", 0.0)?
+            scalpta.ops.place_on(mut m, base, gap)
+            .Mesh(m)
+        }
+        "mirror" => {
+            let ax_s = args.str_or(0, "axis", "x")?
+            let ax = if ax_s.is_empty() { 'x' } else { scalpta.units.to_ascii_lower(ax_s).byte(0) }
+            let merge = args.bool_or(1, "merge", true)
+            let union_f = args.bool_or(2, "union", false)
+            let op_id = sc.next_op()
+            .Mesh(scalpta.ops.mirror_mesh(m, ax, merge, union_f, op_id))
+        }
+        "array" | "pattern_linear" => {
+            let n = args.u64_or(0, "n", 2)?
+            let step = if args.arg(1, "step") is .Some(v) { val_as_vec3(v)? } else { scalpta.math.Vec3.unit_x() }
+            let union_f = args.bool_or(2, "union", false)
+            let op_id = sc.next_op()
+            .Mesh(scalpta.ops.pattern_linear(m, n, step, union_f, op_id))
+        }
+        "radial" | "pattern_radial" => {
+            let n = args.u64_or(0, "n", 4)?
+            let r = args.num_or(1, "r", 0.0)?
+            let ax_s = args.str_or(2, "axis", "z")?
+            let ax = if ax_s.is_empty() { 'z' } else { scalpta.units.to_ascii_lower(ax_s).byte(0) }
+            let union_f = args.bool_or(3, "union", false)
+            let op_id = sc.next_op()
+            .Mesh(scalpta.ops.pattern_radial(m, n, r, ax, union_f, op_id))
+        }
+        "bevel" => {
+            let sel_s = args.str_or(0, "edges", "all")?
+            let sel = scalpta.selector.parse_edge_selector(sel_s) catch { e => fail LangError.msg(e.message) }
+            let w = args.num_or(1, "w", 0.05)?
+            let segs = args.u64_or(2, "segs", 1)?
+            let op_id = sc.next_op()
+            .Mesh(scalpta.ops.bevel_edges(m, sel, w, segs, op_id))
+        }
+        "shell" | "solidify" => {
+            let t = args.num_or(0, "t", 0.1)?
+            let def_open = low == "shell"
+            let open_top = args.bool_or(1, "open_top", def_open)
+            let op_id = sc.next_op()
+            .Mesh(scalpta.ops.shell_mesh(m, t, open_top, op_id))
+        }
+        "extrude" => {
+            let sel_s = args.str_or(0, "faces", "top")?
+            let sel = scalpta.selector.parse_face_selector(sel_s) catch { e => fail LangError.msg(e.message) }
+            let d = args.num_or(1, "d", 0.5)?
+            let op_id = sc.next_op()
+            .Mesh(scalpta.ops.extrude_faces(m, sel, d, op_id))
+        }
+        "inset" => {
+            let sel_s = args.str_or(0, "faces", "top")?
+            let sel = scalpta.selector.parse_face_selector(sel_s) catch { e => fail LangError.msg(e.message) }
+            let amt = args.num_or(1, "amt", 0.1)?
+            let depth = args.num_or(2, "depth", 0.0)?
+            let op_id = sc.next_op()
+            .Mesh(scalpta.ops.inset_faces(m, sel, amt, depth, op_id))
+        }
+        "subsurf" | "subdiv" => {
+            let lvls = args.u64_or(0, "levels", 1)?
+            let crease = args.bool_or(1, "crease", false)
+            let op_id = sc.next_op()
+            .Mesh(scalpta.ops.subsurf_catmull_clark(m, lvls, crease, op_id))
+        }
+        "deform" => {
+            let kind = args.str_or(0, "kind", "twist")?
+            let ax_s = args.str_or(1, "axis", "z")?
+            let ax = if ax_s.is_empty() { 'z' } else { scalpta.units.to_ascii_lower(ax_s).byte(0) }
+            let angle = args.num_or(2, "angle", 45.0)?
+            let factor = args.num_or(3, "factor", 0.5)?
+            let subdivs = args.u64_or(4, "subdivs", 1)?
+            .Mesh(scalpta.ops.deform_mesh(m, kind, ax, angle, factor, subdivs))
+        }
+        "bisect" => {
+            let n = if args.arg(0, "normal") is .Some(v) { val_as_vec3(v)? } else { scalpta.math.Vec3.unit_z() }
+            let off = args.num_or(1, "offset", 0.0)?
+            let clear_in = args.bool_or(2, "clear_inner", false)
+            let op_id = sc.next_op()
+            .Mesh(scalpta.ops.bisect_mesh(m, n, off, clear_in, op_id))
+        }
+        "repair" => {
+            let wt = args.num_or(0, "weld_tol", 0.0)?
+            let fh = args.bool_or(1, "fill_holes", true)
+            let fw = args.bool_or(2, "fix_winding", true)
+            scalpta.ops.repair_mesh(mut m, wt, fh, fw)
+            .Mesh(m)
+        }
+        "decimate" | "lod" => {
+            let ratio = args.num_or(0, "ratio", 0.5)?
+            .Mesh(scalpta.ops.decimate_mesh(m, ratio))
+        }
+        "remesh" => {
+            let vs = args.num_or(0, "voxel_size", 0.0)?
+            .Mesh(scalpta.boolean.sdf_remesh(m, vs))
+        }
+        "mat" | "material" => {
+            let mname = args.str_or(0, "name", "material")?
+            let mat = scalpta.mesh.Material { name: mname }
+            if args.get_kw("color") is .Some(.List(cs)) && cs.len() >= 3 {
+                mat.r = val_as_num(cs[0])?
+                mat.g = val_as_num(cs[1])?
+                mat.b = val_as_num(cs[2])?
+                if cs.len() >= 4 { mat.alpha = val_as_num(cs[3])? }
+            }
+            mat.metallic = args.num_or(99, "metallic", 0.0)?
+            mat.roughness = args.num_or(99, "roughness", 0.5)?
+            if args.get_kw("alpha") is .Some(av) { mat.alpha = val_as_num(av)? }
+            if args.get_kw("emissive") is .Some(.List(es)) && es.len() >= 3 {
+                mat.emissive_r = val_as_num(es[0])?
+                mat.emissive_g = val_as_num(es[1])?
+                mat.emissive_b = val_as_num(es[2])?
+            }
+            mat.double_sided = args.bool_or(99, "double_sided", false)
+            let fsel: Option<scalpta.selector.FaceSelector> = if args.get_kw("faces") is .Some(fv) {
+                let s = val_as_str(fv)?
+                .Some(scalpta.selector.parse_face_selector(s) catch { e => fail LangError.msg(e.message) })
+            } else {
+                .None
+            }
+            scalpta.ops.apply_material(mut m, move mat, fsel)
+            .Mesh(m)
+        }
+        "color" => {
+            let r = args.num_or(0, "r", 0.8)?
+            let g = args.num_or(1, "g", 0.8)?
+            let b = args.num_or(2, "b", 0.8)?
+            let a = args.num_or(3, "alpha", 1.0)?
+            let mat = scalpta.mesh.Material { name: "color", r, g, b, alpha: a }
+            scalpta.ops.apply_material(mut m, move mat, .None)
+            .Mesh(m)
+        }
+        "smooth" => {
+            m.smooth_angle_deg = args.num_or(0, "angle", 35.0)?
+            m.smooth_explicit = true
+            .Mesh(m)
+        }
+        "flat" => {
+            m.smooth_angle_deg = 0.0
+            m.smooth_explicit = true
+            .Mesh(m)
+        }
+        "pivot" => {
+            if args.arg(0, "mode") is .Some(v) {
+                m.pivot = .Some(parse_pivot_val(v)?)
+            }
+            .Mesh(m)
+        }
+        "group" => {
+            let gname = args.str_or(0, "path", "")?
+            if !gname.is_empty() { m.group = .Some(gname) }
+            .Mesh(m)
+        }
+        "unwrap" | "uv" => {
+            scalpta.ops.unwrap_uvs(mut m)
+            .Mesh(m)
+        }
+        _ => fail LangError.msg("unknown pipe operator '$op_name'")
+    }
+}
+
+priv fn parse_pivot_val(v: Value) -> scalpta.mesh.Pivot fails { LangError } {
+    match v {
+        .Str(s) => match scalpta.units.to_ascii_lower(s.trim()) {
+            "origin" => .Origin
+            "center" => .Center
+            "base" => .Base
+            _ => fail LangError.msg("unknown pivot '$s' (use origin|center|base|(x,y,z))")
+        }
+        .List(_) => scalpta.mesh.Pivot.point(val_as_vec3(v)?)
+        _ => fail LangError.msg("pivot expects origin|center|base|(x,y,z)")
+    }
+}
+
+priv fn parse_vec2_list(v: Value) -> Vec<scalpta.math.Vec2> fails { LangError } {
+    let .List(xs) = v else { fail LangError.msg("expected list of 2D points [(x, y), ...]") }
+    let out: Vec<scalpta.math.Vec2> = Vec.with_capacity(xs.len())
+    for item in xs { out.push(val_as_vec2(item)?) }
+    out
+}
+
+priv fn parse_vec3_list(v: Value) -> Vec<scalpta.math.Vec3> fails { LangError } {
+    let .List(xs) = v else { fail LangError.msg("expected list of 3D points [(x, y, z), ...]") }
+    let out: Vec<scalpta.math.Vec3> = Vec.with_capacity(xs.len())
+    for item in xs { out.push(val_as_vec3(item)?) }
+    out
+}
+
+priv fn vec3_list_to_val(pts: Vec<scalpta.math.Vec3>) -> Vec<Value> {
+    let out: Vec<Value> = Vec.with_capacity(pts.len())
+    for p in pts {
+        out.push(.List([.Num(p.x), .Num(p.y), .Num(p.z)]))
+    }
+    out
+}
+
+/// Evaluate Scalpta-Pipe statements directly against `sc`.
+pub fn eval_pipe_inner(mut sc: scalpta.scene.Scene, src: str) fails { LangError } {
+    let toks = lex(src)?
+    let parser = Parser { toks, pos: 0, nodes: [] }
+    let stmts = parse_program(mut parser)?
+    let ctx = EvalCtx {
+        nodes: parser.nodes
+        locals: Map.new()
+        macros: Map.new()
+        macro_depth: 0
+    }
+    for st in stmts {
+        match st {
+            .DefMacro { name, params, body, line: _ } => {
+                ctx.macros.insert(name.clone(), MacroDef { params: params.clone(), body })
+            }
+            .AssertStmt { cond, msg, line } => {
+                let cv = eval_node(mut sc, mut ctx, cond)?
+                if !val_as_bool(cv) {
+                    let custom = if msg is .Some(mid) {
+                        val_as_str(eval_node(mut sc, mut ctx, mid)?)?
+                    } else {
+                        "assertion failed at line $line"
+                    }
+                    fail LangError { is_invariant: true, part: "assert", message: "assert failed (line $line): $custom" }
+                }
+            }
+            .Assign { name, expr, line: _ } => {
+                let v = eval_node(mut sc, mut ctx, expr)?
+                match v {
+                    .Mesh(m) => {
+                        if name.starts_with("_") {
+                            ctx.locals.insert(name.clone(), .Mesh(m))
+                        } else {
+                            sc.set_part(name, move m)
+                        }
+                    }
+                    .Num(x) => {
+                        ctx.locals.insert(name.clone(), .Num(x))
+                        if !name.starts_with("_") {
+                            sc.scalars.insert(name.clone(), x)
+                        }
+                    }
+                    other => {
+                        ctx.locals.insert(name.clone(), move other)
+                    }
+                }
+            }
+            .ExprStmt { expr, line: _ } => {
+                let _ = eval_node(mut sc, mut ctx, expr)?
+            }
+        }
+    }
+}
+
+/// Transactional script evaluation: auto-rolls back `sc` on any error or strict invariant violation!
+pub fn eval_script(
+    mut sc: scalpta.scene.Scene
+    dialect: Dialect
+    src: str
+    unit_override: Option<scalpta.units.Unit>
+) -> scalpta.scene.Observation fails { LangError } {
+    let pre = sc.snapshot()
+    sc.warnings = []
+    sc.notes = []
+    sc.sections = []
+
+    if unit_override is .Some(u) {
+        sc.unit = u
+    }
+
+    let run_res = try {
+        match dialect {
+            .Pipe => eval_pipe_inner(mut sc, src)?
+            .Compact => eval_compact_inner(mut sc, src)?
+        }
+        sc.verify_strict() catch { e => fail LangError.from_scene(e) }
+    }
+
+    match run_res {
+        .Ok(_) => {
+            sc.undo_stack.push(move pre)
+            sc.observe()
+        }
+        .Err(err) => {
+            sc.restore_snapshot(pre)
+            fail err
+        }
+    }
+}
+
+test "scalpta-pipe readme flange script, macros, comprehensions, and assertions" {
+    let sc = scalpta.scene.Scene.new()
+    let script = """
+    flange = box(4, 2, 0.4)
+      | mat("brushed_steel", color=(0.55, 0.68, 0.85), metallic=0.9, roughness=0.25)
+      | cut(cyl(0.5, 1, segs=16))
+      | cut(cyl(0.25, 1, segs=12), at=[(-1.4,-0.5,0), (-1.4,0.5,0), (1.4,-0.5,0), (1.4,0.5,0)])
+    section(flange, 0.0)
+    assert section_loops(flange, 0.0) == 6, "flange should have outer boundary + 5 bolt/center holes"
+    assert volume(flange) > 2.4 and volume(flange) < 3.0
+    """
+    let obs = eval_script(mut sc, .Pipe, script, .None)?
+    assert obs.ok
+    assert obs.parts.len() == 1
+    assert obs.parts[0].inv.watertight
+    assert obs.parts[0].inv.genus == 5
+    assert obs.sections.len() == 1
+    assert obs.sections[0].loops == 6
+}
+
+test "scalpta-pipe macro, comprehension, 2d sketch, and rollback on failed assert" {
+    let sc = scalpta.scene.Scene.new()
+    let script = """
+    units("mm")
+    def post(h=10) = cyl(2, h, segs=12) | align_z0(0)
+    base = rect2d(30, 20, r=2) | cut2d(circle2d(4, segs=16)) | extrude2d(0, 3)
+    posts = post(12) | move(10, 0, 3) | radial(4, axis=z)
+    assert grounded(base, z=0)
+    """
+    let obs = eval_script(mut sc, .Pipe, script, .None)?
+    assert obs.ok && obs.parts.len() == 2 && obs.unit == .Millimeter
+
+    // Failing assertion must auto-roll back the scene cleanly
+    let bad = try eval_script(mut sc, .Pipe, "extra = box(5, 5, 5)\nassert volume(extra) > 9999", .None)
+    assert bad.is_err()
+    assert sc.parts.len() == 2
+}
+
+test "scalpta-dsl compact dialect" {
+    let sc = scalpta.scene.Scene.new()
+    let dsl = """
+    units mm
+    new plate box 20 10 4
+    bev plate vertical 1.0
+    sub plate cyl 3 10 16
+    """
+    let obs = eval_script(mut sc, .Compact, dsl, .None)?
+    assert obs.ok && obs.parts.len() == 1 && obs.parts[0].inv.genus == 1
+}

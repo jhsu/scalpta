@@ -1,0 +1,1026 @@
+namespace scalpta.export
+
+// Pure-Blood 3D/2D format exporters:
+// GLB (glTF 2.0 binary), GLTF (embedded JSON), STL (binary & ASCII), OBJ,
+// 3MF (OPC ZIP), PLY (binary LE & ASCII), OFF/COFF, STEP AP214, USDA, DXF, SVG 2D section.
+
+pub struct ExportError {
+    pub message: str
+}
+
+priv fn push_f32_le(mut b: std.bytes.Bytes, v: f64) {
+    let f = v.to_f32()
+    b.push_u32_le(std.f32.to_bits(f))
+}
+
+/// Convert Z-up model point to Y-up glTF point scaled to meters.
+priv fn to_gltf_pos(p: scalpta.math.Vec3, pivot: scalpta.math.Vec3, scale: f64) -> scalpta.math.Vec3 {
+    let r = p.sub(pivot).scale(scale)
+    scalpta.math.Vec3.new(r.x, r.z, -r.y)
+}
+
+priv fn to_gltf_norm(n: scalpta.math.Vec3) -> scalpta.math.Vec3 {
+    scalpta.math.Vec3.new(n.x, n.z, -n.y).normalized()
+}
+
+/// Compute per-corner vertex normals honoring `smooth_angle_deg` (0 = flat).
+priv fn build_shaded_tri_verts(
+    m: scalpta.mesh.PolyMesh
+    smooth_deg: f64
+) -> (Vec<scalpta.math.Vec3>, Vec<scalpta.math.Vec3>, Vec<u64>, Vec<u64>) {
+    // Returns (positions, normals, tri_indices, tri_material_ids)
+    let tm = m.triangulated()
+    let fcount = tm.faces.len()
+    let fnorms: Vec<scalpta.math.Vec3> = Vec.with_capacity(fcount)
+    for fi in 0..fcount {
+        fnorms.push(tm.face_normal(fi))
+    }
+
+    let cos_thresh = if smooth_deg <= 0.01 { 2.0 } else { std.f64.cos(scalpta.math.deg_to_rad(smooth_deg)) }
+
+    // Map vertex -> list of incident face indices
+    let v_faces: Vec<Vec<u64>> = Vec.with_capacity(tm.verts.len())
+    for _ in 0..tm.verts.len() { v_faces.push([]) }
+    for fi in 0..fcount {
+        for vi in tm.faces[fi].verts {
+            v_faces[vi].push(fi)
+        }
+    }
+
+    let out_pos: Vec<scalpta.math.Vec3> = Vec.with_capacity(fcount * 3)
+    let out_norm: Vec<scalpta.math.Vec3> = Vec.with_capacity(fcount * 3)
+    let out_idx: Vec<u64> = Vec.with_capacity(fcount * 3)
+    let out_mat: Vec<u64> = Vec.with_capacity(fcount)
+
+    for fi in 0..fcount {
+        let f = tm.faces[fi]
+        let fn_cur = fnorms[fi]
+        out_mat.push(f.material_id)
+        for k in 0..3 {
+            let vi = f.verts[k]
+            let n_acc = fn_cur
+            if cos_thresh <= 1.0 {
+                for ofi in v_faces[vi] {
+                    if ofi != fi && fnorms[ofi].dot(fn_cur) >= cos_thresh {
+                        n_acc = n_acc.add(fnorms[ofi])
+                    }
+                }
+            }
+            let idx = out_pos.len()
+            out_pos.push(tm.verts[vi])
+            out_norm.push(n_acc.normalized())
+            out_idx.push(idx)
+        }
+    }
+    (out_pos, out_norm, out_idx, out_mat)
+}
+
+/// Build glTF 2.0 JSON string and raw binary buffer for a multi-part scene.
+priv fn build_gltf_parts(
+    names: Vec<str>
+    meshes: Vec<scalpta.mesh.PolyMesh>
+    unit: scalpta.units.Unit
+    pivot_default: scalpta.mesh.Pivot
+    smooth_default: f64
+    embed_data_uri: bool
+) -> (str, Vec<u8>) {
+    let scale = unit.meters_per_unit()
+    let bin = std.bytes.Bytes.new()
+
+    // Collect global unique materials across all meshes
+    let all_mats: Vec<scalpta.mesh.Material> = []
+    let mesh_mat_offsets: Vec<u64> = []
+    for m in meshes {
+        mesh_mat_offsets.push(all_mats.len())
+        if m.materials.is_empty() {
+            all_mats.push(scalpta.mesh.Material.default())
+        } else {
+            for mat in m.materials {
+                all_mats.push(mat.clone())
+            }
+        }
+    }
+
+    let bv_json = std.bytes.Bytes.new()
+    let acc_json = std.bytes.Bytes.new()
+    let mesh_json = std.bytes.Bytes.new()
+    let node_json = std.bytes.Bytes.new()
+
+    let bv_count: u64 = 0
+    let acc_count: u64 = 0
+
+    for pi in 0..meshes.len() {
+        let m = meshes[pi]
+        let pname = names[pi]
+        let smooth_ang = if m.smooth_explicit { m.smooth_angle_deg } else { smooth_default }
+        let piv = m.pivot ?? pivot_default
+        let piv_pt = piv.resolve(m.aabb())
+
+        let (raw_pos, raw_norm, raw_idx, raw_mat) = build_shaded_tri_verts(m, smooth_ang)
+        let tri_count = raw_mat.len()
+        let mat_off = mesh_mat_offsets[pi]
+
+        // Group triangles by material_id
+        let mat_groups: Map<u64, Vec<u64>> = Map.new()
+        for ti in 0..tri_count {
+            let mid = raw_mat[ti]
+            if mat_groups.remove(mid) is .Some(list) {
+                list.push(ti)
+                mat_groups.insert(mid, move list)
+            } else {
+                mat_groups.insert(mid, [ti])
+            }
+        }
+
+        if pi > 0 { mesh_json.push_byte(',') }
+        mesh_json.push_str("{\"name\":")
+        mesh_json.push_str(scalpta.scene.json_escape(pname))
+        mesh_json.push_str(",\"primitives\":[")
+
+        let prim_idx: u64 = 0
+        let mkeys = mat_groups.keys_view()
+        for ki in 0..mkeys.len() {
+            let local_mid = mkeys[ki]
+            let global_mid = mat_off + local_mid
+            let tlist = mat_groups.lookup(local_mid) ?? []
+            if tlist.is_empty() { continue }
+
+            // Align binary buffer to 4 bytes
+            while bin.len() % 4 != 0 { bin.push_byte(0) }
+            let pos_off = bin.len()
+            let min_p = scalpta.math.Vec3.new(std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY)
+            let max_p = scalpta.math.Vec3.new(std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY)
+            let vcount = tlist.len() * 3
+
+            for ti in tlist {
+                for k in 0..3 {
+                    let gp = to_gltf_pos(raw_pos[raw_idx[ti * 3 + k]], piv_pt, scale)
+                    min_p = min_p.min_comp(gp)
+                    max_p = max_p.max_comp(gp)
+                    push_f32_le(mut bin, gp.x)
+                    push_f32_le(mut bin, gp.y)
+                    push_f32_le(mut bin, gp.z)
+                }
+            }
+            let pos_len = bin.len() - pos_off
+            let pos_bv = bv_count
+            bv_count += 1
+            if pos_bv > 0 { bv_json.push_byte(',') }
+            bv_json.push_str("{\"buffer\":0,\"byteOffset\":")
+            bv_json.push_u64(pos_off)
+            bv_json.push_str(",\"byteLength\":")
+            bv_json.push_u64(pos_len)
+            bv_json.push_str(",\"target\":34962}")
+
+            let pos_acc = acc_count
+            acc_count += 1
+            if pos_acc > 0 { acc_json.push_byte(',') }
+            acc_json.push_str("{\"bufferView\":")
+            acc_json.push_u64(pos_bv)
+            acc_json.push_str(",\"componentType\":5126,\"count\":")
+            acc_json.push_u64(vcount)
+            acc_json.push_str(",\"type\":\"VEC3\",\"min\":[")
+            scalpta.math.push_f64_trim(mut acc_json, min_p.x, 6)
+            acc_json.push_byte(',')
+            scalpta.math.push_f64_trim(mut acc_json, min_p.y, 6)
+            acc_json.push_byte(',')
+            scalpta.math.push_f64_trim(mut acc_json, min_p.z, 6)
+            acc_json.push_str("],\"max\":[")
+            scalpta.math.push_f64_trim(mut acc_json, max_p.x, 6)
+            acc_json.push_byte(',')
+            scalpta.math.push_f64_trim(mut acc_json, max_p.y, 6)
+            acc_json.push_byte(',')
+            scalpta.math.push_f64_trim(mut acc_json, max_p.z, 6)
+            acc_json.push_str("]}")
+
+            // Normals
+            let norm_off = bin.len()
+            for ti in tlist {
+                for k in 0..3 {
+                    let gn = to_gltf_norm(raw_norm[raw_idx[ti * 3 + k]])
+                    push_f32_le(mut bin, gn.x)
+                    push_f32_le(mut bin, gn.y)
+                    push_f32_le(mut bin, gn.z)
+                }
+            }
+            let norm_len = bin.len() - norm_off
+            let norm_bv = bv_count
+            bv_count += 1
+            bv_json.push_str(",{\"buffer\":0,\"byteOffset\":")
+            bv_json.push_u64(norm_off)
+            bv_json.push_str(",\"byteLength\":")
+            bv_json.push_u64(norm_len)
+            bv_json.push_str(",\"target\":34962}")
+
+            let norm_acc = acc_count
+            acc_count += 1
+            acc_json.push_str(",{\"bufferView\":")
+            acc_json.push_u64(norm_bv)
+            acc_json.push_str(",\"componentType\":5126,\"count\":")
+            acc_json.push_u64(vcount)
+            acc_json.push_str(",\"type\":\"VEC3\"}")
+
+            // Indices (uint32)
+            let idx_off = bin.len()
+            for idx_v in 0..vcount {
+                bin.push_u32_le(idx_v.to_u32())
+            }
+            let idx_len = bin.len() - idx_off
+            let idx_bv = bv_count
+            bv_count += 1
+            bv_json.push_str(",{\"buffer\":0,\"byteOffset\":")
+            bv_json.push_u64(idx_off)
+            bv_json.push_str(",\"byteLength\":")
+            bv_json.push_u64(idx_len)
+            bv_json.push_str(",\"target\":34963}")
+
+            let idx_acc = acc_count
+            acc_count += 1
+            acc_json.push_str(",{\"bufferView\":")
+            acc_json.push_u64(idx_bv)
+            acc_json.push_str(",\"componentType\":5125,\"count\":")
+            acc_json.push_u64(vcount)
+            acc_json.push_str(",\"type\":\"SCALAR\"}")
+
+            if prim_idx > 0 { mesh_json.push_byte(',') }
+            prim_idx += 1
+            mesh_json.push_str("{\"attributes\":{\"POSITION\":")
+            mesh_json.push_u64(pos_acc)
+            mesh_json.push_str(",\"NORMAL\":")
+            mesh_json.push_u64(norm_acc)
+            mesh_json.push_str("},\"indices\":")
+            mesh_json.push_u64(idx_acc)
+            mesh_json.push_str(",\"material\":")
+            mesh_json.push_u64(global_mid)
+            mesh_json.push_byte('}')
+        }
+        mesh_json.push_str("]}")
+
+        // Node
+        if pi > 0 { node_json.push_byte(',') }
+        node_json.push_str("{\"name\":")
+        node_json.push_str(scalpta.scene.json_escape(pname))
+        node_json.push_str(",\"mesh\":")
+        node_json.push_u64(pi)
+        let gpiv = to_gltf_pos(piv_pt, scalpta.math.Vec3.zero(), scale)
+        if gpiv.len() > 1e-12 {
+            node_json.push_str(",\"translation\":[")
+            scalpta.math.push_f64_trim(mut node_json, gpiv.x, 6)
+            node_json.push_byte(',')
+            scalpta.math.push_f64_trim(mut node_json, gpiv.y, 6)
+            node_json.push_byte(',')
+            scalpta.math.push_f64_trim(mut node_json, gpiv.z, 6)
+            node_json.push_byte(']')
+        }
+        node_json.push_byte('}')
+    }
+
+    // Pad binary buffer to 4-byte boundary
+    while bin.len() % 4 != 0 { bin.push_byte(0) }
+    let bin_bytes = bin.into_vec()
+
+    let j = std.bytes.Bytes.new()
+    j.push_str("{\"asset\":{\"version\":\"2.0\",\"generator\":\"scalpta 0.1.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[")
+    for i in 0..meshes.len() {
+        if i > 0 { j.push_byte(',') }
+        j.push_u64(i)
+    }
+    j.push_str("]}],\"nodes\":[")
+    j.push_bytes(node_json.view_of())
+    j.push_str("],\"meshes\":[")
+    j.push_bytes(mesh_json.view_of())
+    j.push_str("],\"materials\":[")
+    for mi in 0..all_mats.len() {
+        if mi > 0 { j.push_byte(',') }
+        let mat = all_mats[mi]
+        j.push_str("{\"name\":")
+        j.push_str(scalpta.scene.json_escape(mat.name))
+        j.push_str(",\"pbrMetallicRoughness\":{\"baseColorFactor\":[")
+        scalpta.math.push_f64_trim(mut j, scalpta.math.srgb_to_linear(mat.r), 5)
+        j.push_byte(',')
+        scalpta.math.push_f64_trim(mut j, scalpta.math.srgb_to_linear(mat.g), 5)
+        j.push_byte(',')
+        scalpta.math.push_f64_trim(mut j, scalpta.math.srgb_to_linear(mat.b), 5)
+        j.push_byte(',')
+        scalpta.math.push_f64_trim(mut j, scalpta.math.clamp_f64(mat.alpha, 0.0, 1.0), 5)
+        j.push_str("],\"metallicFactor\":")
+        scalpta.math.push_f64_trim(mut j, scalpta.math.clamp_f64(mat.metallic, 0.0, 1.0), 5)
+        j.push_str(",\"roughnessFactor\":")
+        scalpta.math.push_f64_trim(mut j, scalpta.math.clamp_f64(mat.roughness, 0.0, 1.0), 5)
+        j.push_byte('}')
+        if mat.alpha < 0.999 {
+            j.push_str(",\"alphaMode\":\"BLEND\"")
+        }
+        if mat.double_sided {
+            j.push_str(",\"doubleSided\":true")
+        }
+        if mat.emissive_r > 0.0 || mat.emissive_g > 0.0 || mat.emissive_b > 0.0 {
+            j.push_str(",\"emissiveFactor\":[")
+            scalpta.math.push_f64_trim(mut j, scalpta.math.srgb_to_linear(mat.emissive_r), 5)
+            j.push_byte(',')
+            scalpta.math.push_f64_trim(mut j, scalpta.math.srgb_to_linear(mat.emissive_g), 5)
+            j.push_byte(',')
+            scalpta.math.push_f64_trim(mut j, scalpta.math.srgb_to_linear(mat.emissive_b), 5)
+            j.push_byte(']')
+        }
+        j.push_byte('}')
+    }
+    j.push_str("],\"accessors\":[")
+    j.push_bytes(acc_json.view_of())
+    j.push_str("],\"bufferViews\":[")
+    j.push_bytes(bv_json.view_of())
+    j.push_str("],\"buffers\":[{\"byteLength\":")
+    j.push_u64(bin_bytes.len())
+    if embed_data_uri {
+        j.push_str(",\"uri\":\"data:application/octet-stream;base64,")
+        j.push_str(std.enc.base64_str(bin_bytes.view_of(), .Standard))
+        j.push_byte('"')
+    }
+    j.push_str("}]}")
+
+    (j.to_str() ?? "{}", bin_bytes)
+}
+
+/// Export multi-part scene to binary glTF 2.0 (`.glb`).
+pub fn write_glb_bytes(
+    names: Vec<str>
+    meshes: Vec<scalpta.mesh.PolyMesh>
+    unit: scalpta.units.Unit
+    pivot_default: scalpta.mesh.Pivot
+    smooth_default: f64
+) -> Vec<u8> {
+    let (json_str, bin_bytes) = build_gltf_parts(names, meshes, unit, pivot_default, smooth_default, false)
+    let jbytes = std.bytes.Bytes.new()
+    jbytes.push_str(json_str)
+    while jbytes.len() % 4 != 0 { jbytes.push_byte(' ') }
+
+    let total_len: u64 = 12 + 8 + jbytes.len() + 8 + bin_bytes.len()
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    // Header: magic "glTF" (0x46546C67), version 2, length
+    out.push_u32_le(0x46546C67u32)
+    out.push_u32_le(2u32)
+    out.push_u32_le(total_len.to_u32())
+    // JSON chunk (0x4E4F534A)
+    out.push_u32_le(jbytes.len().to_u32())
+    out.push_u32_le(0x4E4F534Au32)
+    out.push_bytes(jbytes.view_of())
+    // BIN chunk (0x004E4942)
+    out.push_u32_le(bin_bytes.len().to_u32())
+    out.push_u32_le(0x004E4942u32)
+    out.push_bytes(bin_bytes.view_of())
+    out.into_vec()
+}
+
+/// Export multi-part scene to self-contained JSON glTF 2.0 (`.gltf`).
+pub fn write_gltf_bytes(
+    names: Vec<str>
+    meshes: Vec<scalpta.mesh.PolyMesh>
+    unit: scalpta.units.Unit
+    pivot_default: scalpta.mesh.Pivot
+    smooth_default: f64
+) -> Vec<u8> {
+    let (json_str, _) = build_gltf_parts(names, meshes, unit, pivot_default, smooth_default, true)
+    let b = std.bytes.Bytes.new()
+    b.push_str(json_str)
+    b.push_byte('\n')
+    b.into_vec()
+}
+
+/// Export combined meshes to binary STL.
+pub fn write_stl_binary(meshes: Vec<scalpta.mesh.PolyMesh>) -> Vec<u8> {
+    let tri_total: u64 = 0
+    let tms: Vec<scalpta.mesh.PolyMesh> = []
+    for m in meshes {
+        let tm = m.triangulated()
+        tri_total += tm.faces.len()
+        tms.push(move tm)
+    }
+    let out = std.bytes.Bytes.with_capacity(84 + tri_total * 50)
+    out.push_str("scalpta binary stl")
+    while out.len() < 80 { out.push_byte(0) }
+    out.push_u32_le(tri_total.to_u32())
+    for tm in tms {
+        for fi in 0..tm.faces.len() {
+            let f = tm.faces[fi]
+            let n = tm.face_normal(fi)
+            let a = tm.verts[f.verts[0]]
+            let b = tm.verts[f.verts[1]]
+            let c = tm.verts[f.verts[2]]
+            push_f32_le(mut out, n.x)
+            push_f32_le(mut out, n.y)
+            push_f32_le(mut out, n.z)
+            push_f32_le(mut out, a.x)
+            push_f32_le(mut out, a.y)
+            push_f32_le(mut out, a.z)
+            push_f32_le(mut out, b.x)
+            push_f32_le(mut out, b.y)
+            push_f32_le(mut out, b.z)
+            push_f32_le(mut out, c.x)
+            push_f32_le(mut out, c.y)
+            push_f32_le(mut out, c.z)
+            out.push_u16_le(0u16)
+        }
+    }
+    out.into_vec()
+}
+
+/// Export combined meshes to ASCII STL.
+pub fn write_stl_ascii(name: str, meshes: Vec<scalpta.mesh.PolyMesh>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("solid $name\n")
+    for m in meshes {
+        let tm = m.triangulated()
+        for fi in 0..tm.faces.len() {
+            let f = tm.faces[fi]
+            let n = tm.face_normal(fi)
+            let a = tm.verts[f.verts[0]]
+            let b = tm.verts[f.verts[1]]
+            let c = tm.verts[f.verts[2]]
+            out.push_str("  facet normal ")
+            scalpta.math.push_f64_trim(mut out, n.x, 6)
+            out.push_byte(' ')
+            scalpta.math.push_f64_trim(mut out, n.y, 6)
+            out.push_byte(' ')
+            scalpta.math.push_f64_trim(mut out, n.z, 6)
+            out.push_str("\n    outer loop\n")
+            let pts = [a, b, c]
+            for p in pts {
+                out.push_str("      vertex ")
+                scalpta.math.push_f64_trim(mut out, p.x, 6)
+                out.push_byte(' ')
+                scalpta.math.push_f64_trim(mut out, p.y, 6)
+                out.push_byte(' ')
+                scalpta.math.push_f64_trim(mut out, p.z, 6)
+                out.push_byte('\n')
+            }
+            out.push_str("    endloop\n  endfacet\n")
+        }
+    }
+    out.push_str("endsolid $name\n")
+    out.into_vec()
+}
+
+/// Export multi-part Wavefront OBJ with `# up: Z`, `o <name>`, vertices and normals.
+pub fn write_obj_bytes(names: Vec<str>, meshes: Vec<scalpta.mesh.PolyMesh>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# scalpta Wavefront OBJ\n# up: Z\n")
+    let v_base: u64 = 1
+    let vn_base: u64 = 1
+    for i in 0..meshes.len() {
+        let m = meshes[i]
+        out.push_str("o ${names[i]}\n")
+        for v in m.verts {
+            out.push_str("v ")
+            scalpta.math.push_f64_trim(mut out, v.x, 6)
+            out.push_byte(' ')
+            scalpta.math.push_f64_trim(mut out, v.y, 6)
+            out.push_byte(' ')
+            scalpta.math.push_f64_trim(mut out, v.z, 6)
+            out.push_byte('\n')
+        }
+        for fi in 0..m.faces.len() {
+            let n = m.face_normal(fi)
+            out.push_str("vn ")
+            scalpta.math.push_f64_trim(mut out, n.x, 6)
+            out.push_byte(' ')
+            scalpta.math.push_f64_trim(mut out, n.y, 6)
+            out.push_byte(' ')
+            scalpta.math.push_f64_trim(mut out, n.z, 6)
+            out.push_byte('\n')
+        }
+        for fi in 0..m.faces.len() {
+            out.push_byte('f')
+            let ni = vn_base + fi
+            for vi in m.faces[fi].verts {
+                out.push_byte(' ')
+                out.push_u64(v_base + vi)
+                out.push_str("//")
+                out.push_u64(ni)
+            }
+            out.push_byte('\n')
+        }
+        v_base += m.verts.len()
+        vn_base += m.faces.len()
+    }
+    out.into_vec()
+}
+
+/// Export Stanford PLY (binary little-endian or ASCII).
+pub fn write_ply_bytes(meshes: Vec<scalpta.mesh.PolyMesh>, ascii: bool) -> Vec<u8> {
+    let merged = scalpta.mesh.PolyMesh.new()
+    for m in meshes { merged.merge_from(m.triangulated()) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("ply\n")
+    if ascii {
+        out.push_str("format ascii 1.0\n")
+    } else {
+        out.push_str("format binary_little_endian 1.0\n")
+    }
+    out.push_str("comment generated by scalpta\n")
+    out.push_str("element vertex ${merged.verts.len()}\n")
+    out.push_str("property float x\nproperty float y\nproperty float z\n")
+    out.push_str("element face ${merged.faces.len()}\n")
+    out.push_str("property list uchar int vertex_indices\n")
+    out.push_str("end_header\n")
+    if ascii {
+        for v in merged.verts {
+            scalpta.math.push_f64_trim(mut out, v.x, 6)
+            out.push_byte(' ')
+            scalpta.math.push_f64_trim(mut out, v.y, 6)
+            out.push_byte(' ')
+            scalpta.math.push_f64_trim(mut out, v.z, 6)
+            out.push_byte('\n')
+        }
+        for f in merged.faces {
+            out.push_u64(f.verts.len())
+            for vi in f.verts {
+                out.push_byte(' ')
+                out.push_u64(vi)
+            }
+            out.push_byte('\n')
+        }
+    } else {
+        for v in merged.verts {
+            push_f32_le(mut out, v.x)
+            push_f32_le(mut out, v.y)
+            push_f32_le(mut out, v.z)
+        }
+        for f in merged.faces {
+            out.push_byte(f.verts.len().to_u8())
+            for vi in f.verts {
+                out.push_u32_le(vi.to_u32())
+            }
+        }
+    }
+    out.into_vec()
+}
+
+/// Export Geomview OFF.
+pub fn write_off_bytes(meshes: Vec<scalpta.mesh.PolyMesh>) -> Vec<u8> {
+    let merged = scalpta.mesh.PolyMesh.new()
+    for m in meshes { merged.merge_from(m) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("OFF\n${merged.verts.len()} ${merged.faces.len()} 0\n")
+    for v in merged.verts {
+        scalpta.math.push_f64_trim(mut out, v.x, 6)
+        out.push_byte(' ')
+        scalpta.math.push_f64_trim(mut out, v.y, 6)
+        out.push_byte(' ')
+        scalpta.math.push_f64_trim(mut out, v.z, 6)
+        out.push_byte('\n')
+    }
+    for f in merged.faces {
+        out.push_u64(f.verts.len())
+        for vi in f.verts {
+            out.push_byte(' ')
+            out.push_u64(vi)
+        }
+        out.push_byte('\n')
+    }
+    out.into_vec()
+}
+
+/// Pure-Blood minimal ZIP writer (DEFLATE method 8 + CRC32) for `.3mf` OPC packages.
+priv struct ZipEntry {
+    pub path: str
+    pub data: Vec<u8>
+}
+
+priv fn write_zip_bytes(entries: Vec<ZipEntry>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let cd = std.bytes.Bytes.new()
+    for e in entries {
+        let lfh_off = out.len().to_u32()
+        let crc = std.hash.crc32(e.data.view_of())
+        let comp = std.compress.deflate.deflate(e.data.view_of())
+        let use_deflate = comp.len() < e.data.len()
+        let method: u16 = if use_deflate { 8u16 } else { 0u16 }
+        let payload = if use_deflate { comp } else { e.data.clone() }
+        let name_len = e.path.len().to_u16()
+        let comp_len = payload.len().to_u32()
+        let uncomp_len = e.data.len().to_u32()
+
+        // Local file header
+        out.push_u32_le(0x04034B50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(method)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crc)
+        out.push_u32_le(comp_len)
+        out.push_u32_le(uncomp_len)
+        out.push_u16_le(name_len)
+        out.push_u16_le(0u16)
+        out.push_str(e.path)
+        out.push_bytes(payload.view_of())
+
+        // Central directory header
+        cd.push_u32_le(0x02014B50u32)
+        cd.push_u16_le(20u16)
+        cd.push_u16_le(20u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(method)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u32_le(crc)
+        cd.push_u32_le(comp_len)
+        cd.push_u32_le(uncomp_len)
+        cd.push_u16_le(name_len)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u32_le(0u32)
+        cd.push_u32_le(lfh_off)
+        cd.push_str(e.path)
+    }
+
+    let cd_off = out.len().to_u32()
+    let cd_len = cd.len().to_u32()
+    out.push_bytes(cd.view_of())
+
+    // End of central directory
+    out.push_u32_le(0x06054B50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(entries.len().to_u16())
+    out.push_u16_le(entries.len().to_u16())
+    out.push_u32_le(cd_len)
+    out.push_u32_le(cd_off)
+    out.push_u16_le(0u16)
+    out.into_vec()
+}
+
+/// Export multi-part scene to 3MF (OPC ZIP archive with unit declaration and triangulated meshes).
+pub fn write_3mf_bytes(
+    names: Vec<str>
+    meshes: Vec<scalpta.mesh.PolyMesh>
+    unit: scalpta.units.Unit
+) -> Vec<u8> {
+    let ct = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n  <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n  <Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/>\n</Types>\n"
+    let rels = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n  <Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/>\n</Relationships>\n"
+
+    let xml = std.bytes.Bytes.new()
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<model unit=\"${unit.threemf_name()}\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n  <resources>\n")
+    for i in 0..meshes.len() {
+        let tm = meshes[i].triangulated()
+        let obj_id = i + 1
+        xml.push_str("    <object id=\"$obj_id\" name=\"${names[i]}\" type=\"model\">\n      <mesh>\n        <vertices>\n")
+        for v in tm.verts {
+            xml.push_str("          <vertex x=\"")
+            scalpta.math.push_f64_trim(mut xml, v.x, 6)
+            xml.push_str("\" y=\"")
+            scalpta.math.push_f64_trim(mut xml, v.y, 6)
+            xml.push_str("\" z=\"")
+            scalpta.math.push_f64_trim(mut xml, v.z, 6)
+            xml.push_str("\"/>\n")
+        }
+        xml.push_str("        </vertices>\n        <triangles>\n")
+        for f in tm.faces {
+            xml.push_str("          <triangle v1=\"${f.verts[0]}\" v2=\"${f.verts[1]}\" v3=\"${f.verts[2]}\"/>\n")
+        }
+        xml.push_str("        </triangles>\n      </mesh>\n    </object>\n")
+    }
+    xml.push_str("  </resources>\n  <build>\n")
+    for i in 0..meshes.len() {
+        xml.push_str("    <item objectid=\"${i + 1}\"/>\n")
+    }
+    xml.push_str("  </build>\n</model>\n")
+
+    let entries: Vec<ZipEntry> = [
+        ZipEntry { path: "[Content_Types].xml", data: std.bytes.of_str(ct) },
+        ZipEntry { path: "_rels/.rels", data: std.bytes.of_str(rels) },
+        ZipEntry { path: "3D/3dmodel.model", data: xml.into_vec() }
+    ]
+    write_zip_bytes(entries)
+}
+
+/// Export multi-part scene to ISO-10303-21 STEP AP214 faceted B-Rep (`MANIFOLD_SOLID_BREP`).
+pub fn write_step_bytes(
+    names: Vec<str>
+    meshes: Vec<scalpta.mesh.PolyMesh>
+    unit: scalpta.units.Unit
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("ISO-10303-21;\nHEADER;\n")
+    out.push_str("FILE_DESCRIPTION(('Scalpta B-Rep export'),'2;1');\n")
+    out.push_str("FILE_NAME('scalpta.step','2026-01-01T00:00:00',('scalpta'),('scalpta'),'scalpta 0.1.0','scalpta','');\n")
+    out.push_str("FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n")
+
+    let id: u64 = 1
+    let len_unit = match unit {
+        .Millimeter => "(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.))"
+        .Centimeter => "(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.CENTI.,.METRE.))"
+        .Micrometer => "(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MICRO.,.METRE.))"
+        _ => "(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT($,.METRE.))"
+    }
+    let scale = match unit {
+        .Inch => 0.0254
+        .Foot => 0.3048
+        _ => 1.0
+    }
+    out.push_str("#1=APPLICATION_CONTEXT('automotive design');\n")
+    out.push_str("#2=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#1);\n")
+    out.push_str("#3=$len_unit;\n")
+    out.push_str("#4=(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.));\n")
+    out.push_str("#5=(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT());\n")
+    out.push_str("#6=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-6),#3,'distance_accuracy_value','confusion accuracy');\n")
+    out.push_str("#7=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#6)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#3,#4,#5)) REPRESENTATION_CONTEXT('Context #1','3D Context'));\n")
+    id = 8
+
+    let solid_ids: Vec<u64> = []
+    for mi in 0..meshes.len() {
+        let m = meshes[mi]
+        let cp_ids: Vec<u64> = Vec.with_capacity(m.verts.len())
+        let vp_ids: Vec<u64> = Vec.with_capacity(m.verts.len())
+        for v in m.verts {
+            let cid = id
+            id += 1
+            out.push_str("#$cid=CARTESIAN_POINT('',(")
+            scalpta.math.push_f64_trim(mut out, v.x * scale, 6)
+            out.push_byte(',')
+            scalpta.math.push_f64_trim(mut out, v.y * scale, 6)
+            out.push_byte(',')
+            scalpta.math.push_f64_trim(mut out, v.z * scale, 6)
+            out.push_str("));\n")
+            cp_ids.push(cid)
+            let vid = id
+            id += 1
+            out.push_str("#$vid=VERTEX_POINT('',#$cid);\n")
+            vp_ids.push(vid)
+        }
+
+        let face_ids: Vec<u64> = []
+        for fi in 0..m.faces.len() {
+            let f = m.faces[fi]
+            let n = f.verts.len()
+            if n < 3 { continue }
+            let fn_v = m.face_normal(fi)
+            if fn_v.len_sq() < 1e-12 { continue }
+            let p0 = m.verts[f.verts[0]]
+            let p1 = m.verts[f.verts[1]]
+            let ref_d = p1.sub(p0).normalized()
+
+            let o_edges: Vec<u64> = []
+            for k in 0..n {
+                let u = f.verts[k]
+                let v = f.verts[(k + 1) % n]
+                let dv = m.verts[v].sub(m.verts[u])
+                let dl = dv.len()
+                if dl < 1e-12 { continue }
+                let du = dv.div(dl)
+                let did = id
+                id += 1
+                out.push_str("#$did=DIRECTION('',(")
+                scalpta.math.push_f64_trim(mut out, du.x, 6)
+                out.push_byte(',')
+                scalpta.math.push_f64_trim(mut out, du.y, 6)
+                out.push_byte(',')
+                scalpta.math.push_f64_trim(mut out, du.z, 6)
+                out.push_str("));\n")
+                let vec_id = id
+                id += 1
+                out.push_str("#$vec_id=VECTOR('',#$did,1.);\n")
+                let ln_id = id
+                id += 1
+                out.push_str("#$ln_id=LINE('',#${cp_ids[u]},#$vec_id);\n")
+                let ec_id = id
+                id += 1
+                out.push_str("#$ec_id=EDGE_CURVE('',#${vp_ids[u]},#${vp_ids[v]},#$ln_id,.T.);\n")
+                let oe_id = id
+                id += 1
+                out.push_str("#$oe_id=ORIENTED_EDGE('',*,*,#$ec_id,.T.);\n")
+                o_edges.push(oe_id)
+            }
+            if o_edges.len() < 3 { continue }
+            let el_id = id
+            id += 1
+            out.push_str("#$el_id=EDGE_LOOP('',(")
+            for k in 0..o_edges.len() {
+                if k > 0 { out.push_byte(',') }
+                out.push_str("#${o_edges[k]}")
+            }
+            out.push_str("));\n")
+            let fb_id = id
+            id += 1
+            out.push_str("#$fb_id=FACE_OUTER_BOUND('',#$el_id,.T.);\n")
+            let nd_id = id
+            id += 1
+            out.push_str("#$nd_id=DIRECTION('',(")
+            scalpta.math.push_f64_trim(mut out, fn_v.x, 6)
+            out.push_byte(',')
+            scalpta.math.push_f64_trim(mut out, fn_v.y, 6)
+            out.push_byte(',')
+            scalpta.math.push_f64_trim(mut out, fn_v.z, 6)
+            out.push_str("));\n")
+            let rd_id = id
+            id += 1
+            out.push_str("#$rd_id=DIRECTION('',(")
+            scalpta.math.push_f64_trim(mut out, ref_d.x, 6)
+            out.push_byte(',')
+            scalpta.math.push_f64_trim(mut out, ref_d.y, 6)
+            out.push_byte(',')
+            scalpta.math.push_f64_trim(mut out, ref_d.z, 6)
+            out.push_str("));\n")
+            let ax_id = id
+            id += 1
+            out.push_str("#$ax_id=AXIS2_PLACEMENT_3D('',#${cp_ids[f.verts[0]]},#$nd_id,#$rd_id);\n")
+            let pl_id = id
+            id += 1
+            out.push_str("#$pl_id=PLANE('',#$ax_id);\n")
+            let af_id = id
+            id += 1
+            out.push_str("#$af_id=ADVANCED_FACE('',(#$fb_id),#$pl_id,.T.);\n")
+            face_ids.push(af_id)
+        }
+
+        let sh_id = id
+        id += 1
+        out.push_str("#$sh_id=CLOSED_SHELL('',(")
+        for k in 0..face_ids.len() {
+            if k > 0 { out.push_byte(',') }
+            out.push_str("#${face_ids[k]}")
+        }
+        out.push_str("));\n")
+        let sol_id = id
+        id += 1
+        out.push_str("#$sol_id=MANIFOLD_SOLID_BREP('${names[mi]}',#$sh_id);\n")
+        solid_ids.push(sol_id)
+    }
+
+    let rep_id = id
+    out.push_str("#$rep_id=ADVANCED_BREP_SHAPE_REPRESENTATION('scalpta',(")
+    for k in 0..solid_ids.len() {
+        if k > 0 { out.push_byte(',') }
+        out.push_str("#${solid_ids[k]}")
+    }
+    out.push_str("),#7);\nENDSEC;\nEND-ISO-10303-21;\n")
+    out.into_vec()
+}
+
+/// Export multi-part scene to OpenUSD ASCII (`.usda`).
+pub fn write_usda_bytes(
+    names: Vec<str>
+    meshes: Vec<scalpta.mesh.PolyMesh>
+    unit: scalpta.units.Unit
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("#usda 1.0\n(\n    defaultPrim = \"Scene\"\n    metersPerUnit = ")
+    scalpta.math.push_f64_trim(mut out, unit.meters_per_unit(), 6)
+    out.push_str("\n    upAxis = \"Z\"\n)\n\ndef Xform \"Scene\"\n{\n")
+    for i in 0..meshes.len() {
+        let m = meshes[i]
+        out.push_str("    def Mesh \"${names[i]}\"\n    {\n")
+        out.push_str("        int[] faceVertexCounts = [")
+        for fi in 0..m.faces.len() {
+            if fi > 0 { out.push_str(", ") }
+            out.push_u64(m.faces[fi].verts.len())
+        }
+        out.push_str("]\n        int[] faceVertexIndices = [")
+        let first_idx = true
+        for f in m.faces {
+            for vi in f.verts {
+                if !first_idx { out.push_str(", ") }
+                first_idx = false
+                out.push_u64(vi)
+            }
+        }
+        out.push_str("]\n        point3f[] points = [")
+        for vi in 0..m.verts.len() {
+            if vi > 0 { out.push_str(", ") }
+            let v = m.verts[vi]
+            out.push_byte('(')
+            scalpta.math.push_f64_trim(mut out, v.x, 6)
+            out.push_str(", ")
+            scalpta.math.push_f64_trim(mut out, v.y, 6)
+            out.push_str(", ")
+            scalpta.math.push_f64_trim(mut out, v.z, 6)
+            out.push_byte(')')
+        }
+        out.push_str("]\n    }\n")
+    }
+    out.push_str("}\n")
+    out.into_vec()
+}
+
+/// Export 3D mesh to DXF `3DFACE` entities.
+pub fn write_dxf_3d(meshes: Vec<scalpta.mesh.PolyMesh>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("0\nSECTION\n2\nENTITIES\n")
+    for m in meshes {
+        let tm = m.triangulated()
+        for f in tm.faces {
+            let a = tm.verts[f.verts[0]]
+            let b = tm.verts[f.verts[1]]
+            let c = tm.verts[f.verts[2]]
+            out.push_str("0\n3DFACE\n8\n0\n")
+            let pts = [a, b, c, c]
+            for k in 0..4u64 {
+                out.push_u64(10 + k)
+                out.push_byte('\n')
+                scalpta.math.push_f64_trim(mut out, pts[k].x, 6)
+                out.push_byte('\n')
+                out.push_u64(20 + k)
+                out.push_byte('\n')
+                scalpta.math.push_f64_trim(mut out, pts[k].y, 6)
+                out.push_byte('\n')
+                out.push_u64(30 + k)
+                out.push_byte('\n')
+                scalpta.math.push_f64_trim(mut out, pts[k].z, 6)
+                out.push_byte('\n')
+            }
+        }
+    }
+    out.push_str("0\nENDSEC\n0\nEOF\n")
+    out.into_vec()
+}
+
+/// Export 2D cross-section loops to DXF `LWPOLYLINE`.
+pub fn write_dxf_section(sec: scalpta.spatial.SectionReport) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("0\nSECTION\n2\nENTITIES\n")
+    for lp in sec.loops {
+        out.push_str("0\nLWPOLYLINE\n8\n0\n90\n${lp.points.len()}\n70\n1\n")
+        for p in lp.points {
+            out.push_str("10\n")
+            scalpta.math.push_f64_trim(mut out, p.x, 6)
+            out.push_str("\n20\n")
+            scalpta.math.push_f64_trim(mut out, p.y, 6)
+            out.push_byte('\n')
+        }
+    }
+    out.push_str("0\nENDSEC\n0\nEOF\n")
+    out.into_vec()
+}
+
+/// Export 2D cross-section loops to an SVG cut path.
+pub fn write_svg_section(sec: scalpta.spatial.SectionReport) -> Vec<u8> {
+    let min_x = std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let max_x = std.f64.NEG_INFINITY
+    let max_y = std.f64.NEG_INFINITY
+    for lp in sec.loops {
+        for p in lp.points {
+            min_x = scalpta.math.min_f64(min_x, p.x)
+            min_y = scalpta.math.min_f64(min_y, p.y)
+            max_x = scalpta.math.max_f64(max_x, p.x)
+            max_y = scalpta.math.max_f64(max_y, p.y)
+        }
+    }
+    if min_x > max_x {
+        min_x = -1.0
+        min_y = -1.0
+        max_x = 1.0
+        max_y = 1.0
+    }
+    let pad = scalpta.math.max_f64(max_x - min_x, max_y - min_y) * 0.1
+    let vx = min_x - pad
+    let vy = min_y - pad
+    let vw = (max_x - min_x) + 2.0 * pad
+    let vh = (max_y - min_y) + 2.0 * pad
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"")
+    scalpta.math.push_f64_trim(mut out, vx, 4)
+    out.push_byte(' ')
+    scalpta.math.push_f64_trim(mut out, vy, 4)
+    out.push_byte(' ')
+    scalpta.math.push_f64_trim(mut out, vw, 4)
+    out.push_byte(' ')
+    scalpta.math.push_f64_trim(mut out, vh, 4)
+    out.push_str("\">\n  <path fill=\"none\" stroke=\"#111\" stroke-width=\"")
+    scalpta.math.push_f64_trim(mut out, vw * 0.004, 5)
+    out.push_str("\" d=\"")
+    for lp in sec.loops {
+        for i in 0..lp.points.len() {
+            let p = lp.points[i]
+            out.push_str(if i == 0 { "M " } else { " L " })
+            scalpta.math.push_f64_trim(mut out, p.x, 5)
+            out.push_byte(' ')
+            scalpta.math.push_f64_trim(mut out, p.y, 5)
+        }
+        out.push_str(" Z ")
+    }
+    out.push_str("\"/>\n</svg>\n")
+    out.into_vec()
+}
+
+test "export formats produce valid headers" {
+    let b = scalpta.primitives.make_box(2.0, 2.0, 2.0)
+    let glb = write_glb_bytes(["cube"], [b.clone()], .Meter, .Origin, 35.0)
+    assert glb.len() > 100
+    assert glb[0] == 'g' && glb[1] == 'l' && glb[2] == 'T' && glb[3] == 'F'
+
+    let stl = write_stl_binary([b.clone()])
+    assert stl.len() == 84 + 12 * 50
+
+    let obj = write_obj_bytes(["cube"], [b.clone()])
+    assert (std.text.from_utf8(obj) ?? "").contains("o cube")
+
+    let mf3 = write_3mf_bytes(["cube"], [b.clone()], .Millimeter)
+    assert mf3.len() > 100 && mf3[0] == 'P' && mf3[1] == 'K'
+
+    let stp = write_step_bytes(["cube"], [b.clone()], .Millimeter)
+    assert (std.text.from_utf8(stp) ?? "").contains("ISO-10303-21;")
+}

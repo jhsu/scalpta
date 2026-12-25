@@ -1,0 +1,380 @@
+namespace scalpta.selector
+
+// Semantic and geometric selectors for faces and edges (solves the topological naming problem).
+
+pub struct SelectorError {
+    pub message: str
+}
+
+pub enum FaceSelector {
+    All
+    Top
+    Bottom
+    Front
+    Back
+    Left
+    Right
+    Sides
+    Slope { min_deg: f64, max_deg: f64 }
+    Tag(str)
+    Op(u64)
+    MaxZ
+    MinZ
+    MaxX
+    MinX
+    MaxY
+    MinY
+    CoordGt { axis: u8, val: f64 }
+    CoordLt { axis: u8, val: f64 }
+}
+
+pub enum EdgeSelector {
+    All
+    Vertical
+    Horizontal
+    TopRim
+    BottomRim
+    OuterRim
+    Sharp { min_deg: f64 }
+    Seam
+    Boundary
+    OnFaces(FaceSelector)
+    Between(FaceSelector, FaceSelector)
+}
+
+priv fn axis_tol(span: f64, max_ext: f64) -> f64 {
+    scalpta.math.max_f64(
+        scalpta.math.max_f64(span * 1e-5, max_ext * 1e-9)
+        1e-12
+    )
+}
+
+pub fn parse_face_selector(raw: str) -> FaceSelector fails { SelectorError } {
+    let s = raw.trim()
+    let low = scalpta.units.to_ascii_lower(s)
+    match low {
+        "all" | "*" => .All
+        "top" | "+z" => .Top
+        "bottom" | "bot" | "-z" => .Bottom
+        "front" | "-y" => .Front
+        "back" | "+y" => .Back
+        "left" | "-x" => .Left
+        "right" | "+x" => .Right
+        "sides" | "side" => .Sides
+        "max_z" => .MaxZ
+        "min_z" => .MinZ
+        "max_x" => .MaxX
+        "min_x" => .MinX
+        "max_y" => .MaxY
+        "min_y" => .MinY
+        _ => {
+            if low.starts_with("tag:") {
+                let tail: view str = s[4..]
+                return .Tag(tail.to_owned())
+            }
+            if low.starts_with("op:") {
+                let tail: view str = s[3..]
+                let id = std.num.parse_u64(tail.trim()) catch {
+                    _ => fail SelectorError { message: "invalid op selector '$s'" }
+                }
+                return .Op(id)
+            }
+            if low.len() > 2 && (low.byte(0) == 'x' || low.byte(0) == 'y' || low.byte(0) == 'z')
+                && (low.byte(1) == '>' || low.byte(1) == '<')
+            {
+                let ax = low.byte(0)
+                let gt = low.byte(1) == '>'
+                let rest: view str = low[2..]
+                let val = std.num.parse_f64(rest.trim()) catch {
+                    _ => fail SelectorError { message: "invalid coordinate threshold in '$s'" }
+                }
+                if gt {
+                    return .CoordGt { axis: ax, val }
+                } else {
+                    return .CoordLt { axis: ax, val }
+                }
+            }
+            if low.starts_with("slope(") && low.ends_with(")") {
+                let inner: str = low[6..(low.len() - 1)].clone()
+                let parts = inner.split(",")
+                if parts.len() != 2 {
+                    fail SelectorError { message: "slope expects slope(min_deg, max_deg), got '$s'" }
+                }
+                let lo = std.num.parse_f64(parts[0].trim()) catch {
+                    _ => fail SelectorError { message: "invalid slope min in '$s'" }
+                }
+                let hi = std.num.parse_f64(parts[1].trim()) catch {
+                    _ => fail SelectorError { message: "invalid slope max in '$s'" }
+                }
+                return .Slope { min_deg: lo, max_deg: hi }
+            }
+            .Tag(s.clone())
+        }
+    }
+}
+
+pub fn face_matches(sel: FaceSelector, m: scalpta.mesh.PolyMesh, fi: u64, bb: scalpta.math.Aabb) -> bool {
+    let ext = bb.size()
+    let max_ext = scalpta.math.max_f64(scalpta.math.max_f64(ext.x, ext.y), ext.z)
+    match sel {
+        .All => true
+        .Top => m.face_normal(fi).z > 0.7
+        .Bottom => m.face_normal(fi).z < -0.7
+        .Front => m.face_normal(fi).y < -0.7
+        .Back => m.face_normal(fi).y > 0.7
+        .Left => m.face_normal(fi).x < -0.7
+        .Right => m.face_normal(fi).x > 0.7
+        .Sides => scalpta.math.abs_f64(m.face_normal(fi).z) < 0.3
+        .Slope { min_deg, max_deg } => {
+            let n = m.face_normal(fi)
+            if n.len_sq() <= 1e-18 { return false }
+            let deg = scalpta.math.rad_to_deg(std.f64.acos(scalpta.math.clamp_f64(n.z, -1.0, 1.0)))
+            deg >= min_deg - 1e-9 && deg <= max_deg + 1e-9
+        }
+        .Tag(t) => m.faces[fi].has_tag(t)
+        .Op(id) => m.faces[fi].op_id == id
+        .MaxZ => scalpta.math.abs_f64(m.face_centroid(fi).z - bb.max.z) < axis_tol(ext.z, max_ext)
+        .MinZ => scalpta.math.abs_f64(m.face_centroid(fi).z - bb.min.z) < axis_tol(ext.z, max_ext)
+        .MaxX => scalpta.math.abs_f64(m.face_centroid(fi).x - bb.max.x) < axis_tol(ext.x, max_ext)
+        .MinX => scalpta.math.abs_f64(m.face_centroid(fi).x - bb.min.x) < axis_tol(ext.x, max_ext)
+        .MaxY => scalpta.math.abs_f64(m.face_centroid(fi).y - bb.max.y) < axis_tol(ext.y, max_ext)
+        .MinY => scalpta.math.abs_f64(m.face_centroid(fi).y - bb.min.y) < axis_tol(ext.y, max_ext)
+        .CoordGt { axis, val } => {
+            let c = m.face_centroid(fi)
+            if axis == 'x' { c.x > val } else if axis == 'y' { c.y > val } else { c.z > val }
+        }
+        .CoordLt { axis, val } => {
+            let c = m.face_centroid(fi)
+            if axis == 'x' { c.x < val } else if axis == 'y' { c.y < val } else { c.z < val }
+        }
+    }
+}
+
+pub fn select_faces(sel: FaceSelector, m: scalpta.mesh.PolyMesh) -> Vec<u64> {
+    let bb = m.aabb()
+    let out: Vec<u64> = []
+    for fi in 0..m.faces.len() {
+        if face_matches(sel, m, fi, bb) {
+            out.push(fi)
+        }
+    }
+    out
+}
+
+pub fn parse_edge_selector(raw: str) -> EdgeSelector fails { SelectorError } {
+    let s = raw.trim()
+    let low = scalpta.units.to_ascii_lower(s)
+    match low {
+        "all" | "*" => .All
+        "vertical" | "vert" => .Vertical
+        "horizontal" | "horiz" => .Horizontal
+        "top_rim" | "top" | "top_edges" => .TopRim
+        "bottom_rim" | "bottom" | "bot_rim" => .BottomRim
+        "outer_rim" | "rim" | "rims" | "top_and_bottom" => .OuterRim
+        "sharp" => .Sharp { min_deg: 35.0 }
+        "seam" | "cut_rim" | "boolean_seam" | "last_op" => .Seam
+        "boundary" => .Boundary
+        _ => {
+            if low.starts_with("sharp:") {
+                let tail: view str = low[6..]
+                let d = std.num.parse_f64(tail.trim()) catch {
+                    _ => fail SelectorError { message: "invalid sharp angle in '$s'" }
+                }
+                return .Sharp { min_deg: d }
+            }
+            if low.starts_with("between(") && low.ends_with(")") {
+                let inner: str = low[8..(low.len() - 1)].clone()
+                let parts = inner.split(",")
+                if parts.len() != 2 {
+                    fail SelectorError { message: "between(a,b) requires 2 face selectors, got '$s'" }
+                }
+                let fa = parse_face_selector(parts[0])?
+                let fb = parse_face_selector(parts[1])?
+                return .Between(move fa, move fb)
+            }
+            if low.starts_with("between:") {
+                let inner: str = low[8..].clone()
+                let parts = inner.split(",")
+                if parts.len() != 2 {
+                    fail SelectorError { message: "between:a,b requires 2 face selectors, got '$s'" }
+                }
+                let fa = parse_face_selector(parts[0])?
+                let fb = parse_face_selector(parts[1])?
+                return .Between(move fa, move fb)
+            }
+            if low.starts_with("on(") && low.ends_with(")") {
+                let inner: str = low[3..(low.len() - 1)].clone()
+                let fa = parse_face_selector(inner)?
+                return .OnFaces(move fa)
+            }
+            if low.starts_with("on:") {
+                let inner: str = low[3..].clone()
+                let fa = parse_face_selector(inner)?
+                return .OnFaces(move fa)
+            }
+            fail SelectorError { message: "unknown edge selector '$s'" }
+        }
+    }
+}
+
+/// Select canonical undirected edges (min_v, max_v) matching `sel`.
+pub fn select_edges(sel: EdgeSelector, m: scalpta.mesh.PolyMesh) -> Vec<(u64, u64)> {
+    let bb = m.aabb()
+    let ext = bb.size()
+    let max_ext = scalpta.math.max_f64(scalpta.math.max_f64(ext.x, ext.y), ext.z)
+    let ztol = axis_tol(ext.z, max_ext)
+
+    // Precompute face normals and max op_id
+    let normals: Vec<scalpta.math.Vec3> = Vec.with_capacity(m.faces.len())
+    let max_op: u64 = 0
+    for fi in 0..m.faces.len() {
+        normals.push(m.face_normal(fi))
+        if m.faces[fi].op_id > max_op {
+            max_op = m.faces[fi].op_id
+        }
+    }
+
+    // Map undirected edge -> adjacent face indices
+    let adj: Map<(u64, u64), Vec<u64>> = Map.new()
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let n = f.verts.len()
+        for i in 0..n {
+            let u = f.verts[i]
+            let v = f.verts[(i + 1) % n]
+            if u == v { continue }
+            let key = if u < v { (u, v) } else { (v, u) }
+            if adj.remove(key) is .Some(list) {
+                list.push(fi)
+                adj.insert(key, move list)
+            } else {
+                adj.insert(key, [fi])
+            }
+        }
+    }
+
+    let out: Vec<(u64, u64)> = []
+    let keys = adj.keys_view()
+    for ki in 0..keys.len() {
+        let edge = keys[ki]
+        let (u, v) = edge
+        let flist = adj.get_view(edge)
+        let fcount = if flist is .Some(fl) { fl.len() } else { 0 }
+        if fcount == 0 { continue }
+
+        let p0 = m.verts[u]
+        let p1 = m.verts[v]
+        let dir = p1.sub(p0).normalized()
+
+        // Dihedral angle between first two adjacent faces
+        let dihedral_deg: f64 = 0.0
+        if flist is .Some(fl) && fl.len() >= 2 {
+            let n0 = normals[fl[0]]
+            let n1 = normals[fl[1]]
+            let d = scalpta.math.clamp_f64(n0.dot(n1), -1.0, 1.0)
+            dihedral_deg = scalpta.math.rad_to_deg(std.f64.acos(d))
+        }
+
+        let matched = match sel {
+            .All => dihedral_deg > 1.0 || fcount == 1
+            .Boundary => fcount == 1
+            .Vertical => scalpta.math.abs_f64(dir.z) > 0.7 && (dihedral_deg > 1.0 || fcount == 1)
+            .Horizontal => scalpta.math.abs_f64(dir.z) < 0.3 && (dihedral_deg > 1.0 || fcount == 1)
+            .TopRim => {
+                let near_top = scalpta.math.abs_f64(p0.z - bb.max.z) < ztol * 100.0
+                    && scalpta.math.abs_f64(p1.z - bb.max.z) < ztol * 100.0
+                if near_top && dihedral_deg > 1.0 {
+                    true
+                } else if flist is .Some(fl) && fl.len() >= 2 {
+                    let has_top = normals[fl[0]].z > 0.7 || normals[fl[1]].z > 0.7
+                    let has_side = scalpta.math.abs_f64(normals[fl[0]].z) < 0.3 || scalpta.math.abs_f64(normals[fl[1]].z) < 0.3
+                    has_top && has_side
+                } else {
+                    false
+                }
+            }
+            .BottomRim => {
+                if flist is .Some(fl) && fl.len() >= 2 {
+                    let has_bot = normals[fl[0]].z < -0.7 || normals[fl[1]].z < -0.7
+                    let has_side = scalpta.math.abs_f64(normals[fl[0]].z) < 0.3 || scalpta.math.abs_f64(normals[fl[1]].z) < 0.3
+                    has_bot && has_side
+                } else {
+                    false
+                }
+            }
+            .OuterRim => {
+                if flist is .Some(fl) && fl.len() >= 2 {
+                    let has_cap = scalpta.math.abs_f64(normals[fl[0]].z) > 0.7 || scalpta.math.abs_f64(normals[fl[1]].z) > 0.7
+                    let has_side = scalpta.math.abs_f64(normals[fl[0]].z) < 0.3 || scalpta.math.abs_f64(normals[fl[1]].z) < 0.3
+                    has_cap && has_side
+                } else {
+                    false
+                }
+            }
+            .Sharp { min_deg } => dihedral_deg >= min_deg
+            .Seam => {
+                if flist is .Some(fl) && fl.len() >= 2 {
+                    let op0 = m.faces[fl[0]].op_id
+                    let op1 = m.faces[fl[1]].op_id
+                    op0 != op1 && (op0 == max_op || op1 == max_op)
+                } else {
+                    false
+                }
+            }
+            .OnFaces(fsel) => {
+                let ok = false
+                if flist is .Some(fl) {
+                    for j in 0..fl.len() {
+                        if face_matches(fsel, m, fl[j], bb) {
+                            ok = true
+                            break
+                        }
+                    }
+                }
+                ok && (dihedral_deg > 1.0 || fcount == 1)
+            }
+            .Between(fa, fb) => {
+                if flist is .Some(fl) && fl.len() >= 2 {
+                    let a0 = face_matches(fa, m, fl[0], bb)
+                    let b0 = face_matches(fb, m, fl[0], bb)
+                    let a1 = face_matches(fa, m, fl[1], bb)
+                    let b1 = face_matches(fb, m, fl[1], bb)
+                    (a0 && b1) || (b0 && a1)
+                } else {
+                    false
+                }
+            }
+        }
+        if matched {
+            out.push(edge)
+        }
+    }
+    out
+}
+
+test "face and edge selectors on cube" {
+    let m = scalpta.mesh.PolyMesh.new()
+    let v0 = m.add_vert(scalpta.math.Vec3.new(-1.0, -1.0, 0.0))
+    let v1 = m.add_vert(scalpta.math.Vec3.new(1.0, -1.0, 0.0))
+    let v2 = m.add_vert(scalpta.math.Vec3.new(1.0, 1.0, 0.0))
+    let v3 = m.add_vert(scalpta.math.Vec3.new(-1.0, 1.0, 0.0))
+    let v4 = m.add_vert(scalpta.math.Vec3.new(-1.0, -1.0, 2.0))
+    let v5 = m.add_vert(scalpta.math.Vec3.new(1.0, -1.0, 2.0))
+    let v6 = m.add_vert(scalpta.math.Vec3.new(1.0, 1.0, 2.0))
+    let v7 = m.add_vert(scalpta.math.Vec3.new(-1.0, 1.0, 2.0))
+    m.add_face(scalpta.mesh.Face.quad(v0, v3, v2, v1, "bottom"))
+    m.add_face(scalpta.mesh.Face.quad(v4, v5, v6, v7, "top"))
+    m.add_face(scalpta.mesh.Face.quad(v0, v1, v5, v4, "front"))
+    m.add_face(scalpta.mesh.Face.quad(v2, v3, v7, v6, "back"))
+    m.add_face(scalpta.mesh.Face.quad(v3, v0, v4, v7, "left"))
+    m.add_face(scalpta.mesh.Face.quad(v1, v2, v6, v5, "right"))
+
+    let top_fs = select_faces(parse_face_selector("top")?, m)
+    assert top_fs.len() == 1
+    let side_fs = select_faces(parse_face_selector("sides")?, m)
+    assert side_fs.len() == 4
+    let vert_es = select_edges(parse_edge_selector("vertical")?, m)
+    assert vert_es.len() == 4
+    let rim_es = select_edges(parse_edge_selector("top_rim")?, m)
+    assert rim_es.len() == 4
+}

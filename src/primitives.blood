@@ -1,0 +1,937 @@
+namespace scalpta.primitives
+
+// Strictly watertight double-precision 3D solid primitives with semantic face tags.
+
+pub fn make_box(sx: f64, sy: f64, sz: f64) -> scalpta.mesh.PolyMesh {
+    let hx = scalpta.math.abs_f64(sx) * 0.5
+    let hy = scalpta.math.abs_f64(sy) * 0.5
+    let hz = scalpta.math.abs_f64(sz) * 0.5
+    let m = scalpta.mesh.PolyMesh.with_capacity(8, 6)
+    let v0 = m.add_vert(scalpta.math.Vec3.new(-hx, -hy, -hz))
+    let v1 = m.add_vert(scalpta.math.Vec3.new(hx, -hy, -hz))
+    let v2 = m.add_vert(scalpta.math.Vec3.new(hx, hy, -hz))
+    let v3 = m.add_vert(scalpta.math.Vec3.new(-hx, hy, -hz))
+    let v4 = m.add_vert(scalpta.math.Vec3.new(-hx, -hy, hz))
+    let v5 = m.add_vert(scalpta.math.Vec3.new(hx, -hy, hz))
+    let v6 = m.add_vert(scalpta.math.Vec3.new(hx, hy, hz))
+    let v7 = m.add_vert(scalpta.math.Vec3.new(-hx, hy, hz))
+    m.add_face(scalpta.mesh.Face.quad(v0, v3, v2, v1, "bottom"))
+    m.add_face(scalpta.mesh.Face.quad(v4, v5, v6, v7, "top"))
+    m.add_face(scalpta.mesh.Face.quad(v0, v1, v5, v4, "front"))
+    m.add_face(scalpta.mesh.Face.quad(v2, v3, v7, v6, "back"))
+    m.add_face(scalpta.mesh.Face.quad(v3, v0, v4, v7, "left"))
+    m.add_face(scalpta.mesh.Face.quad(v1, v2, v6, v5, "right"))
+    m
+}
+
+pub fn make_cyl(r: f64, h: f64, segs_in: u64, axis: u8) -> scalpta.mesh.PolyMesh {
+    let segs = if segs_in < 3 { 32 } else if segs_in > 256 { 256 } else { segs_in }
+    let rad = scalpta.math.abs_f64(r)
+    let hh = scalpta.math.abs_f64(h) * 0.5
+    let m = scalpta.mesh.PolyMesh.with_capacity(segs * 2, segs + 2)
+    let bot: Vec<u64> = Vec.with_capacity(segs)
+    let top: Vec<u64> = Vec.with_capacity(segs)
+    for i in 0..segs {
+        let ang = scalpta.math.TAU * (i.to_f64() / segs.to_f64())
+        let (sn, cs) = std.f64.sin_cos(ang)
+        bot.push(m.add_vert(scalpta.math.Vec3.new(rad * cs, rad * sn, -hh)))
+        top.push(m.add_vert(scalpta.math.Vec3.new(rad * cs, rad * sn, hh)))
+    }
+    // Side quads
+    for i in 0..segs {
+        let inx = (i + 1) % segs
+        m.add_face(scalpta.mesh.Face.quad(bot[i], bot[inx], top[inx], top[i], "side"))
+    }
+    // Top cap (CCW)
+    m.add_face(scalpta.mesh.Face.new(top.clone(), ["top"]))
+    // Bottom cap (CW)
+    let bot_rev = bot.clone()
+    bot_rev.reverse()
+    m.add_face(scalpta.mesh.Face.new(move bot_rev, ["bottom"]))
+
+    if axis == 'x' || axis == 'X' {
+        m.rotate_euler_deg(0.0, 90.0, 0.0)
+    } else if axis == 'y' || axis == 'Y' {
+        m.rotate_euler_deg(-90.0, 0.0, 0.0)
+    }
+    m
+}
+
+pub fn make_cone(r0_in: f64, r1_in: f64, h: f64, segs_in: u64) -> scalpta.mesh.PolyMesh {
+    let segs = if segs_in < 3 { 32 } else if segs_in > 256 { 256 } else { segs_in }
+    let r0 = scalpta.math.max_f64(0.0, r0_in)
+    let r1 = scalpta.math.max_f64(0.0, r1_in)
+    let hh = scalpta.math.abs_f64(h) * 0.5
+    let m = scalpta.mesh.PolyMesh.new()
+    if r0 <= 1e-12 && r1 <= 1e-12 { return m }
+
+    if r1 <= 1e-12 {
+        // Pointed cone with apex at +hh
+        let bot: Vec<u64> = Vec.with_capacity(segs)
+        for i in 0..segs {
+            let ang = scalpta.math.TAU * (i.to_f64() / segs.to_f64())
+            let (sn, cs) = std.f64.sin_cos(ang)
+            bot.push(m.add_vert(scalpta.math.Vec3.new(r0 * cs, r0 * sn, -hh)))
+        }
+        let apex = m.add_vert(scalpta.math.Vec3.new(0.0, 0.0, hh))
+        for i in 0..segs {
+            let inx = (i + 1) % segs
+            m.add_face(scalpta.mesh.Face.tri(bot[i], bot[inx], apex, "side"))
+        }
+        let bot_rev = bot.clone()
+        bot_rev.reverse()
+        m.add_face(scalpta.mesh.Face.new(move bot_rev, ["bottom"]))
+    } else if r0 <= 1e-12 {
+        // Inverted cone with apex at -hh
+        let top: Vec<u64> = Vec.with_capacity(segs)
+        for i in 0..segs {
+            let ang = scalpta.math.TAU * (i.to_f64() / segs.to_f64())
+            let (sn, cs) = std.f64.sin_cos(ang)
+            top.push(m.add_vert(scalpta.math.Vec3.new(r1 * cs, r1 * sn, hh)))
+        }
+        let apex = m.add_vert(scalpta.math.Vec3.new(0.0, 0.0, -hh))
+        for i in 0..segs {
+            let inx = (i + 1) % segs
+            m.add_face(scalpta.mesh.Face.tri(apex, top[inx], top[i], "side"))
+        }
+        m.add_face(scalpta.mesh.Face.new(move top, ["top"]))
+    } else {
+        // Frustum
+        let bot: Vec<u64> = Vec.with_capacity(segs)
+        let top: Vec<u64> = Vec.with_capacity(segs)
+        for i in 0..segs {
+            let ang = scalpta.math.TAU * (i.to_f64() / segs.to_f64())
+            let (sn, cs) = std.f64.sin_cos(ang)
+            bot.push(m.add_vert(scalpta.math.Vec3.new(r0 * cs, r0 * sn, -hh)))
+            top.push(m.add_vert(scalpta.math.Vec3.new(r1 * cs, r1 * sn, hh)))
+        }
+        for i in 0..segs {
+            let inx = (i + 1) % segs
+            m.add_face(scalpta.mesh.Face.quad(bot[i], bot[inx], top[inx], top[i], "side"))
+        }
+        m.add_face(scalpta.mesh.Face.new(move top, ["top"]))
+        let bot_rev = bot.clone()
+        bot_rev.reverse()
+        m.add_face(scalpta.mesh.Face.new(move bot_rev, ["bottom"]))
+    }
+    m
+}
+
+pub fn make_sphere(r: f64, segs_in: u64, rings_in: u64) -> scalpta.mesh.PolyMesh {
+    let segs = if segs_in < 3 { 32 } else if segs_in > 128 { 128 } else { segs_in }
+    let rings = if rings_in < 3 {
+        let def_r = segs / 2
+        if def_r < 12 { 12 } else { def_r }
+    } else if rings_in > 64 {
+        64
+    } else {
+        rings_in
+    }
+    let rad = scalpta.math.abs_f64(r)
+    let m = scalpta.mesh.PolyMesh.new()
+    let south = m.add_vert(scalpta.math.Vec3.new(0.0, 0.0, -rad))
+    let grid: Vec<Vec<u64>> = []
+    for ri in 1..rings {
+        let phi = -0.5 * scalpta.math.PI + scalpta.math.PI * (ri.to_f64() / rings.to_f64())
+        let (sp, cp) = std.f64.sin_cos(phi)
+        let row: Vec<u64> = Vec.with_capacity(segs)
+        for si in 0..segs {
+            let theta = scalpta.math.TAU * (si.to_f64() / segs.to_f64())
+            let (st, ct) = std.f64.sin_cos(theta)
+            row.push(m.add_vert(scalpta.math.Vec3.new(rad * cp * ct, rad * cp * st, rad * sp)))
+        }
+        grid.push(move row)
+    }
+    let north = m.add_vert(scalpta.math.Vec3.new(0.0, 0.0, rad))
+
+    // South cap
+    for si in 0..segs {
+        let sn = (si + 1) % segs
+        m.add_face(scalpta.mesh.Face.tri(south, grid[0][sn], grid[0][si], "surface"))
+    }
+    // Middle bands
+    for ri in 0..(grid.len() - 1) {
+        for si in 0..segs {
+            let sn = (si + 1) % segs
+            m.add_face(scalpta.mesh.Face.quad(
+                grid[ri][si]
+                grid[ri][sn]
+                grid[ri + 1][sn]
+                grid[ri + 1][si]
+                "surface"
+            ))
+        }
+    }
+    // North cap
+    let last_r = grid.len() - 1
+    for si in 0..segs {
+        let sn = (si + 1) % segs
+        m.add_face(scalpta.mesh.Face.tri(grid[last_r][si], grid[last_r][sn], north, "surface"))
+    }
+    m
+}
+
+pub fn make_icosphere(r: f64, subdiv_in: u64) -> scalpta.mesh.PolyMesh {
+    let subdiv = if subdiv_in > 5 { 5 } else { subdiv_in }
+    let rad = scalpta.math.abs_f64(r)
+    let t = (1.0 + scalpta.math.sqrt_f64(5.0)) * 0.5
+    let raw_v: Vec<scalpta.math.Vec3> = [
+        scalpta.math.Vec3.new(-1.0, t, 0.0), scalpta.math.Vec3.new(1.0, t, 0.0),
+        scalpta.math.Vec3.new(-1.0, -t, 0.0), scalpta.math.Vec3.new(1.0, -t, 0.0),
+        scalpta.math.Vec3.new(0.0, -1.0, t), scalpta.math.Vec3.new(0.0, 1.0, t),
+        scalpta.math.Vec3.new(0.0, -1.0, -t), scalpta.math.Vec3.new(0.0, 1.0, -t),
+        scalpta.math.Vec3.new(t, 0.0, -1.0), scalpta.math.Vec3.new(t, 0.0, 1.0),
+        scalpta.math.Vec3.new(-t, 0.0, -1.0), scalpta.math.Vec3.new(-t, 0.0, 1.0)
+    ]
+    let verts: Vec<scalpta.math.Vec3> = []
+    for v in raw_v {
+        verts.push(v.normalized().scale(rad))
+    }
+    let tris: Vec<(u64, u64, u64)> = [
+        (0, 11, 5), (0, 5, 1), (0, 1, 7), (0, 7, 10), (0, 10, 11),
+        (1, 5, 9), (5, 11, 4), (11, 10, 2), (10, 7, 6), (7, 1, 8),
+        (3, 9, 4), (3, 4, 2), (3, 2, 6), (3, 6, 8), (3, 8, 9),
+        (4, 9, 5), (2, 4, 11), (6, 2, 10), (8, 6, 7), (9, 8, 1)
+    ]
+    for _ in 0..subdiv {
+        let cache: Map<(u64, u64), u64> = Map.new()
+        let next_tris: Vec<(u64, u64, u64)> = Vec.with_capacity(tris.len() * 4)
+        for tri in tris {
+            let (a, b, c) = tri
+            let ab = ico_midpoint(mut verts, mut cache, a, b, rad)
+            let bc = ico_midpoint(mut verts, mut cache, b, c, rad)
+            let ca = ico_midpoint(mut verts, mut cache, c, a, rad)
+            next_tris.push((a, ab, ca))
+            next_tris.push((b, bc, ab))
+            next_tris.push((c, ca, bc))
+            next_tris.push((ab, bc, ca))
+        }
+        tris = next_tris
+    }
+    let m = scalpta.mesh.PolyMesh.new()
+    m.verts = verts
+    for tri in tris {
+        let (a, b, c) = tri
+        m.add_face(scalpta.mesh.Face.tri(a, b, c, "surface"))
+    }
+    m
+}
+
+priv fn ico_midpoint(
+    mut verts: Vec<scalpta.math.Vec3>
+    mut cache: Map<(u64, u64), u64>
+    a: u64
+    b: u64
+    rad: f64
+) -> u64 {
+    let key = if a < b { (a, b) } else { (b, a) }
+    if cache.lookup(key) is .Some(idx) {
+        return idx
+    }
+    let mid = verts[a].add(verts[b]).scale(0.5).normalized().scale(rad)
+    let idx = verts.len()
+    verts.push(mid)
+    cache.insert(key, idx)
+    idx
+}
+
+pub fn make_torus(major_r: f64, minor_r: f64, segs_in: u64, rings_in: u64) -> scalpta.mesh.PolyMesh {
+    let segs = if segs_in < 3 { 32 } else if segs_in > 128 { 128 } else { segs_in }
+    let rings = if rings_in < 3 {
+        let def_r = segs / 2
+        if def_r < 12 { 12 } else { def_r }
+    } else if rings_in > 64 {
+        64
+    } else {
+        rings_in
+    }
+    let m = scalpta.mesh.PolyMesh.new()
+    let grid: Vec<Vec<u64>> = []
+    for i in 0..segs {
+        let u = scalpta.math.TAU * (i.to_f64() / segs.to_f64())
+        let (su, cu) = std.f64.sin_cos(u)
+        let ring: Vec<u64> = Vec.with_capacity(rings)
+        for j in 0..rings {
+            let v = scalpta.math.TAU * (j.to_f64() / rings.to_f64())
+            let (sv, cv) = std.f64.sin_cos(v)
+            let rr = major_r + minor_r * cv
+            ring.push(m.add_vert(scalpta.math.Vec3.new(rr * cu, rr * su, minor_r * sv)))
+        }
+        grid.push(move ring)
+    }
+    for i in 0..segs {
+        let inx = (i + 1) % segs
+        for j in 0..rings {
+            let jnx = (j + 1) % rings
+            m.add_face(scalpta.mesh.Face.quad(
+                grid[i][j]
+                grid[inx][j]
+                grid[inx][jnx]
+                grid[i][jnx]
+                "surface"
+            ))
+        }
+    }
+    m
+}
+
+pub fn make_pipe(ro_in: f64, ri_in: f64, h: f64, segs_in: u64) -> scalpta.mesh.PolyMesh {
+    let segs = if segs_in < 3 { 32 } else if segs_in > 128 { 128 } else { segs_in }
+    let ro = scalpta.math.max_f64(ro_in, ri_in)
+    let ri = scalpta.math.min_f64(ro_in, ri_in)
+    if ri <= 1e-12 {
+        return make_cyl(ro, h, segs, 'z')
+    }
+    let hh = scalpta.math.abs_f64(h) * 0.5
+    let m = scalpta.mesh.PolyMesh.new()
+    let ob: Vec<u64> = Vec.with_capacity(segs)
+    let ot: Vec<u64> = Vec.with_capacity(segs)
+    let ib: Vec<u64> = Vec.with_capacity(segs)
+    let it: Vec<u64> = Vec.with_capacity(segs)
+    for i in 0..segs {
+        let ang = scalpta.math.TAU * (i.to_f64() / segs.to_f64())
+        let (sn, cs) = std.f64.sin_cos(ang)
+        ob.push(m.add_vert(scalpta.math.Vec3.new(ro * cs, ro * sn, -hh)))
+        ot.push(m.add_vert(scalpta.math.Vec3.new(ro * cs, ro * sn, hh)))
+        ib.push(m.add_vert(scalpta.math.Vec3.new(ri * cs, ri * sn, -hh)))
+        it.push(m.add_vert(scalpta.math.Vec3.new(ri * cs, ri * sn, hh)))
+    }
+    for i in 0..segs {
+        let inx = (i + 1) % segs
+        let f_out = scalpta.mesh.Face.quad(ob[i], ob[inx], ot[inx], ot[i], "outer")
+        f_out.add_tag("side")
+        m.add_face(move f_out)
+        let f_in = scalpta.mesh.Face.quad(ib[inx], ib[i], it[i], it[inx], "inner")
+        f_in.add_tag("side")
+        m.add_face(move f_in)
+        m.add_face(scalpta.mesh.Face.quad(ot[i], ot[inx], it[inx], it[i], "top"))
+        m.add_face(scalpta.mesh.Face.quad(ib[i], ib[inx], ob[inx], ob[i], "bottom"))
+    }
+    m
+}
+
+/// Lathe a 2D (r, z) profile around the Z axis.
+/// If first == last, forms a closed hollow ring/bowl; otherwise closes endpoints to r = 0.
+pub fn make_revolve(profile_in: Vec<scalpta.math.Vec2>, segs_in: u64) -> scalpta.mesh.PolyMesh {
+    let segs = if segs_in < 3 { 32 } else if segs_in > 128 { 128 } else { segs_in }
+    let m = scalpta.mesh.PolyMesh.new()
+    if profile_in.len() < 2 { return m }
+
+    let closed = profile_in.len() >= 4
+        && profile_in[0].sub(profile_in[profile_in.len() - 1]).len() < 1e-9
+
+    let prof: Vec<scalpta.math.Vec2> = []
+    if closed {
+        for i in 0..(profile_in.len() - 1) {
+            prof.push(profile_in[i])
+        }
+        // Ensure CCW orientation in (r, z) so normals point outward
+        if scalpta.sketch2d.signed_area_2d(prof) < 0.0 {
+            prof.reverse()
+        }
+        let pn = prof.len()
+        let rings: Vec<Vec<u64>> = []
+        for pi in 0..pn {
+            let p = prof[pi]
+            let r = scalpta.math.max_f64(0.0, p.x)
+            let ring: Vec<u64> = Vec.with_capacity(segs)
+            for si in 0..segs {
+                let ang = scalpta.math.TAU * (si.to_f64() / segs.to_f64())
+                let (sn, cs) = std.f64.sin_cos(ang)
+                ring.push(m.add_vert(scalpta.math.Vec3.new(r * cs, r * sn, p.y)))
+            }
+            rings.push(move ring)
+        }
+        for pi in 0..pn {
+            let pnx = (pi + 1) % pn
+            for si in 0..segs {
+                let snx = (si + 1) % segs
+                m.add_face(scalpta.mesh.Face.quad(
+                    rings[pi][si]
+                    rings[pi][snx]
+                    rings[pnx][snx]
+                    rings[pnx][si]
+                    "surface"
+                ))
+            }
+        }
+        return m
+    }
+
+    // Open profile: ensure it goes from lower z to higher z (or check signed volume at end)
+    let first = profile_in[0]
+    let last = profile_in[profile_in.len() - 1]
+    if first.x > 1e-9 {
+        prof.push(scalpta.math.Vec2.new(0.0, first.y))
+    }
+    for p in profile_in {
+        prof.push(scalpta.math.Vec2.new(scalpta.math.max_f64(0.0, p.x), p.y))
+    }
+    if last.x > 1e-9 {
+        prof.push(scalpta.math.Vec2.new(0.0, last.y))
+    }
+
+    // Build ring vertices (axis points share a single pole vertex)
+    let pn = prof.len()
+    let is_pole: Vec<bool> = Vec.with_capacity(pn)
+    let pole_id: Vec<u64> = Vec.with_capacity(pn)
+    let rings: Vec<Vec<u64>> = []
+    for pi in 0..pn {
+        let p = prof[pi]
+        if p.x <= 1e-9 {
+            is_pole.push(true)
+            let vid = m.add_vert(scalpta.math.Vec3.new(0.0, 0.0, p.y))
+            pole_id.push(vid)
+            rings.push([])
+        } else {
+            is_pole.push(false)
+            pole_id.push(0)
+            let ring: Vec<u64> = Vec.with_capacity(segs)
+            for si in 0..segs {
+                let ang = scalpta.math.TAU * (si.to_f64() / segs.to_f64())
+                let (sn, cs) = std.f64.sin_cos(ang)
+                ring.push(m.add_vert(scalpta.math.Vec3.new(p.x * cs, p.x * sn, p.y)))
+            }
+            rings.push(move ring)
+        }
+    }
+    for pi in 0..(pn - 1) {
+        if is_pole[pi] && is_pole[pi + 1] { continue }
+        if is_pole[pi] {
+            let pid = pole_id[pi]
+            for si in 0..segs {
+                let snx = (si + 1) % segs
+                m.add_face(scalpta.mesh.Face.tri(pid, rings[pi + 1][snx], rings[pi + 1][si], "bottom"))
+            }
+        } else if is_pole[pi + 1] {
+            let pid = pole_id[pi + 1]
+            for si in 0..segs {
+                let snx = (si + 1) % segs
+                m.add_face(scalpta.mesh.Face.tri(rings[pi][si], rings[pi][snx], pid, "top"))
+            }
+        } else {
+            for si in 0..segs {
+                let snx = (si + 1) % segs
+                m.add_face(scalpta.mesh.Face.quad(
+                    rings[pi][si]
+                    rings[pi][snx]
+                    rings[pi + 1][snx]
+                    rings[pi + 1][si]
+                    "surface"
+                ))
+            }
+        }
+    }
+    // Fix winding if profile was given top-to-bottom
+    let inv = scalpta.invariants.compute(m)
+    if inv.signed_volume < 0.0 {
+        m.flip_winding()
+    }
+    m
+}
+
+pub fn make_extrude2d(
+    outer: Vec<scalpta.math.Vec2>
+    z0: f64
+    z1: f64
+    holes: Vec<Vec<scalpta.math.Vec2>>
+) -> scalpta.mesh.PolyMesh {
+    let loops: Vec<Vec<scalpta.math.Vec2>> = []
+    let o = scalpta.sketch2d.clean_loop(outer)
+    if scalpta.sketch2d.signed_area_2d(o) < 0.0 {
+        o.reverse()
+    }
+    loops.push(move o)
+    for h in holes {
+        let ch = scalpta.sketch2d.clean_loop(h)
+        if scalpta.sketch2d.signed_area_2d(ch) > 0.0 {
+            ch.reverse()
+        }
+        loops.push(move ch)
+    }
+    scalpta.sketch2d.extrude_region_2d(scalpta.sketch2d.Region2d { loops }, z0, z1)
+}
+
+priv fn resample_loop_2d(pts: Vec<scalpta.math.Vec2>, count: u64) -> Vec<scalpta.math.Vec2> {
+    let n = pts.len()
+    if n == 0 || count == 0 { return [] }
+    let cum: Vec<f64> = [0.0]
+    let total: f64 = 0.0
+    for i in 0..n {
+        total += pts[(i + 1) % n].sub(pts[i]).len()
+        cum.push(total)
+    }
+    if total <= 1e-12 { return pts.clone() }
+    let out: Vec<scalpta.math.Vec2> = Vec.with_capacity(count)
+    for k in 0..count {
+        let target = total * (k.to_f64() / count.to_f64())
+        let seg_i: u64 = 0
+        while seg_i + 1 < n && cum[seg_i + 1] < target {
+            seg_i += 1
+        }
+        let seg_len = cum[seg_i + 1] - cum[seg_i]
+        let t = if seg_len > 1e-12 { (target - cum[seg_i]) / seg_len } else { 0.0 }
+        let a = pts[seg_i]
+        let b = pts[(seg_i + 1) % n]
+        out.push(a.add(b.sub(a).scale(t)))
+    }
+    out
+}
+
+/// Watertight loft across Z-ordered 2D sections `[(z, [(x, y), ...]), ...]`.
+pub fn make_loft(sections: Vec<(f64, Vec<scalpta.math.Vec2>)>, segs_in: u64) -> scalpta.mesh.PolyMesh {
+    let m = scalpta.mesh.PolyMesh.new()
+    if sections.len() < 2 { return m }
+
+    // Check if all sections share the same vertex count
+    let same_count = true
+    let first_n = sections[0].1.len()
+    for i in 1..sections.len() {
+        if sections[i].1.len() != first_n {
+            same_count = false
+            break
+        }
+    }
+    let ring_n = if same_count && first_n >= 3 {
+        first_n
+    } else if segs_in < 8 {
+        24
+    } else if segs_in > 128 {
+        128
+    } else {
+        segs_in
+    }
+
+    let rings: Vec<Vec<u64>> = []
+    for sec in sections {
+        let (z, raw_pts) = sec
+        let cl = scalpta.sketch2d.clean_loop(raw_pts)
+        if scalpta.sketch2d.signed_area_2d(cl) < 0.0 {
+            cl.reverse()
+        }
+        let pts = if cl.len() == ring_n { cl } else { resample_loop_2d(cl, ring_n) }
+        let ring: Vec<u64> = Vec.with_capacity(ring_n)
+        for p in pts {
+            ring.push(m.add_vert(scalpta.math.Vec3.new(p.x, p.y, z)))
+        }
+        rings.push(move ring)
+    }
+
+    for si in 0..(rings.len() - 1) {
+        for j in 0..ring_n {
+            let jnx = (j + 1) % ring_n
+            m.add_face(scalpta.mesh.Face.quad(
+                rings[si][j]
+                rings[si][jnx]
+                rings[si + 1][jnx]
+                rings[si + 1][j]
+                "side"
+            ))
+        }
+    }
+    // Bottom and top caps
+    let bot_cap = rings[0].clone()
+    bot_cap.reverse()
+    m.add_face(scalpta.mesh.Face.new(move bot_cap, ["bottom"]))
+    m.add_face(scalpta.mesh.Face.new(rings[rings.len() - 1].clone(), ["top"]))
+
+    let inv = scalpta.invariants.compute(m)
+    if inv.signed_volume < 0.0 {
+        m.flip_winding()
+    }
+    m
+}
+
+/// Parallel-transport (rotation-minimizing frame) 3D sweep of a 2D profile along a 3D path.
+pub fn make_sweep(
+    profile_in: Vec<scalpta.math.Vec2>
+    path: Vec<scalpta.math.Vec3>
+    scale_end: f64
+    twist_deg: f64
+    closed: bool
+) -> scalpta.mesh.PolyMesh {
+    let m = scalpta.mesh.PolyMesh.new()
+    let prof = scalpta.sketch2d.clean_loop(profile_in)
+    if prof.len() < 3 || path.len() < 2 { return m }
+    if scalpta.sketch2d.signed_area_2d(prof) < 0.0 {
+        prof.reverse()
+    }
+    let pn = prof.len()
+    let kn = path.len()
+
+    // Compute tangents
+    let tangents: Vec<scalpta.math.Vec3> = Vec.with_capacity(kn)
+    for i in 0..kn {
+        let t = if closed {
+            let prev = path[(i + kn - 1) % kn]
+            let next = path[(i + 1) % kn]
+            next.sub(prev).normalized()
+        } else if i == 0 {
+            path[1].sub(path[0]).normalized()
+        } else if i == kn - 1 {
+            path[kn - 1].sub(path[kn - 2]).normalized()
+        } else {
+            path[i + 1].sub(path[i - 1]).normalized()
+        }
+        tangents.push(t)
+    }
+
+    // Initial frame
+    let t0 = tangents[0]
+    let ref_up = if scalpta.math.abs_f64(t0.z) < 0.9 {
+        scalpta.math.Vec3.unit_z()
+    } else {
+        scalpta.math.Vec3.unit_x()
+    }
+    let cur_u = ref_up.cross(t0).normalized()
+    let cur_v = t0.cross(cur_u).normalized()
+
+    let rings: Vec<Vec<u64>> = Vec.with_capacity(kn)
+    for i in 0..kn {
+        if i > 0 {
+            // Parallel transport cur_u from tangents[i-1] to tangents[i]
+            let t_prev = tangents[i - 1]
+            let t_cur = tangents[i]
+            let axis = t_prev.cross(t_cur)
+            let al = axis.len()
+            if al > 1e-10 {
+                let ang = std.f64.acos(scalpta.math.clamp_f64(t_prev.dot(t_cur), -1.0, 1.0))
+                cur_u = cur_u.rotate_axis_angle(axis.div(al), ang).normalized()
+            }
+            // Re-orthogonalize
+            cur_u = cur_u.sub(t_cur.scale(cur_u.dot(t_cur))).normalized()
+            cur_v = t_cur.cross(cur_u).normalized()
+        }
+        let frac = if kn > 1 { i.to_f64() / (kn - 1).to_f64() } else { 0.0 }
+        let sc = 1.0 + (scale_end - 1.0) * frac
+        let tw = scalpta.math.deg_to_rad(twist_deg * frac)
+        let (st, ct) = std.f64.sin_cos(tw)
+        let u_rot = cur_u.scale(ct).add(cur_v.scale(st))
+        let v_rot = cur_v.scale(ct).sub(cur_u.scale(st))
+
+        let ring: Vec<u64> = Vec.with_capacity(pn)
+        for p in prof {
+            let wp = path[i].add(u_rot.scale(p.x * sc)).add(v_rot.scale(p.y * sc))
+            ring.push(m.add_vert(wp))
+        }
+        rings.push(move ring)
+    }
+
+    let seg_count = if closed { kn } else { kn - 1 }
+    for i in 0..seg_count {
+        let inx = (i + 1) % kn
+        for j in 0..pn {
+            let jnx = (j + 1) % pn
+            m.add_face(scalpta.mesh.Face.quad(
+                rings[i][j]
+                rings[i][jnx]
+                rings[inx][jnx]
+                rings[inx][j]
+                "surface"
+            ))
+        }
+    }
+    if !closed {
+        let cap0 = rings[0].clone()
+        cap0.reverse()
+        m.add_face(scalpta.mesh.Face.new(move cap0, ["cap"]))
+        m.add_face(scalpta.mesh.Face.new(rings[kn - 1].clone(), ["cap"]))
+    }
+    let inv = scalpta.invariants.compute(m)
+    if inv.signed_volume < 0.0 {
+        m.flip_winding()
+    }
+    m
+}
+
+pub fn make_tube(path: Vec<scalpta.math.Vec3>, r: f64, segs_in: u64) -> scalpta.mesh.PolyMesh {
+    let segs = if segs_in < 3 { 16 } else { segs_in }
+    let circ = scalpta.sketch2d.circle2d(r, 0.0, 0.0, segs)
+    make_sweep(circ.loops[0], path, 1.0, 0.0, false)
+}
+
+pub fn make_arc_tube(
+    center: scalpta.math.Vec3
+    rx: f64
+    rz: f64
+    start_deg: f64
+    end_deg: f64
+    r: f64
+    segs_in: u64
+) -> scalpta.mesh.PolyMesh {
+    let steps = if segs_in < 4 { 24 } else { segs_in }
+    let path: Vec<scalpta.math.Vec3> = Vec.with_capacity(steps + 1)
+    let a0 = scalpta.math.deg_to_rad(start_deg)
+    let a1 = scalpta.math.deg_to_rad(end_deg)
+    for k in 0..=steps {
+        let ang = a0 + (a1 - a0) * (k.to_f64() / steps.to_f64())
+        let (sn, cs) = std.f64.sin_cos(ang)
+        path.push(scalpta.math.Vec3.new(center.x + rx * cs, center.y, center.z + rz * sn))
+    }
+    make_tube(path, r, 16)
+}
+
+/// Involute spur gear extruded to height `h` (centered at Z=0) with optional circular bore.
+pub fn make_gear(teeth_in: u64, module: f64, h: f64, pressure_deg: f64, bore: f64) -> scalpta.mesh.PolyMesh {
+    let z = if teeth_in < 4 { 12 } else { teeth_in }
+    let m = scalpta.math.abs_f64(module)
+    let alpha = scalpta.math.deg_to_rad(scalpta.math.clamp_f64(pressure_deg, 10.0, 35.0))
+    let r_pitch = 0.5 * m * z.to_f64()
+    let r_add = r_pitch + m
+    let r_ded = scalpta.math.max_f64(r_pitch - 1.25 * m, 0.1 * m)
+    let r_base = r_pitch * std.f64.cos(alpha)
+    let pitch_ang = scalpta.math.TAU / z.to_f64()
+    let inv_alpha = std.f64.tan(alpha) - alpha
+    let half_tooth = 0.25 * pitch_ang + inv_alpha
+
+    let pts: Vec<scalpta.math.Vec2> = []
+    let fl_steps: u64 = 4
+    for ti in 0..z {
+        let base_a = pitch_ang * ti.to_f64()
+        // Root start
+        let a_root0 = base_a - 0.5 * pitch_ang
+        let (s0, c0) = std.f64.sin_cos(a_root0)
+        pts.push(scalpta.math.Vec2.new(r_ded * c0, r_ded * s0))
+
+        // Rising involute flank
+        let r_start = scalpta.math.max_f64(r_ded, r_base)
+        for k in 0..=fl_steps {
+            let rk = r_start + (r_add - r_start) * (k.to_f64() / fl_steps.to_f64())
+            let phi = if rk > r_base { std.f64.acos(scalpta.math.clamp_f64(r_base / rk, -1.0, 1.0)) } else { 0.0 }
+            let inv_phi = std.f64.tan(phi) - phi
+            let ang = base_a - half_tooth + inv_phi
+            let (sn, cs) = std.f64.sin_cos(ang)
+            pts.push(scalpta.math.Vec2.new(rk * cs, rk * sn))
+        }
+        // Falling involute flank
+        let k = fl_steps
+        loop {
+            let rk = r_start + (r_add - r_start) * (k.to_f64() / fl_steps.to_f64())
+            let phi = if rk > r_base { std.f64.acos(scalpta.math.clamp_f64(r_base / rk, -1.0, 1.0)) } else { 0.0 }
+            let inv_phi = std.f64.tan(phi) - phi
+            let ang = base_a + half_tooth - inv_phi
+            let (sn, cs) = std.f64.sin_cos(ang)
+            pts.push(scalpta.math.Vec2.new(rk * cs, rk * sn))
+            if k == 0 { break }
+            k -= 1
+        }
+    }
+
+    let holes: Vec<Vec<scalpta.math.Vec2>> = []
+    if bore > 1e-6 && bore < r_ded * 0.95 {
+        let bcirc = scalpta.sketch2d.circle2d(bore, 0.0, 0.0, 32)
+        holes.push(bcirc.loops[0].clone())
+    }
+    let hh = scalpta.math.abs_f64(h) * 0.5
+    make_extrude2d(pts, -hh, hh, holes)
+}
+
+/// Watertight helical screw thread solid with minor radius `r0`, major radius `r1`, `pitch`, and `turns`.
+pub fn make_thread(r0_in: f64, r1_in: f64, pitch: f64, turns: f64, segs_in: u64) -> scalpta.mesh.PolyMesh {
+    let segs = if segs_in < 8 { 24 } else { segs_in }
+    let r0 = scalpta.math.min_f64(r0_in, r1_in)
+    let r1 = scalpta.math.max_f64(r0_in, r1_in)
+    let p = scalpta.math.abs_f64(pitch)
+    let t_count = scalpta.math.max_f64(0.5, turns)
+    let total_h = p * t_count
+    let z_layers = std.f64.round(t_count * 6.0).to_u64()
+    let layers = if z_layers < 6 { 6 } else { z_layers }
+
+    let m = scalpta.mesh.PolyMesh.new()
+    let rings: Vec<Vec<u64>> = []
+    for li in 0..=layers {
+        let z = -0.5 * total_h + total_h * (li.to_f64() / layers.to_f64())
+        let ring: Vec<u64> = Vec.with_capacity(segs)
+        for si in 0..segs {
+            let theta = scalpta.math.TAU * (si.to_f64() / segs.to_f64())
+            // Helical phase in [0, 1)
+            let phase_raw = (z / p) - (theta / scalpta.math.TAU)
+            let phase = phase_raw - std.f64.floor(phase_raw)
+            // Triangular thread profile, fading cleanly near top/bottom caps
+            let dist_end = scalpta.math.min_f64(li.to_f64(), (layers - li).to_f64()) / 2.0
+            let fade = scalpta.math.clamp_f64(dist_end, 0.0, 1.0)
+            let tri = 1.0 - 2.0 * scalpta.math.abs_f64(phase - 0.5)
+            let rad = r0 + (r1 - r0) * tri * fade
+            let (sn, cs) = std.f64.sin_cos(theta)
+            ring.push(m.add_vert(scalpta.math.Vec3.new(rad * cs, rad * sn, z)))
+        }
+        rings.push(move ring)
+    }
+    for li in 0..layers {
+        for si in 0..segs {
+            let snx = (si + 1) % segs
+            m.add_face(scalpta.mesh.Face.quad(
+                rings[li][si]
+                rings[li][snx]
+                rings[li + 1][snx]
+                rings[li + 1][si]
+                "surface"
+            ))
+        }
+    }
+    let bot_cap = rings[0].clone()
+    bot_cap.reverse()
+    m.add_face(scalpta.mesh.Face.new(move bot_cap, ["bottom"]))
+    m.add_face(scalpta.mesh.Face.new(rings[layers].clone(), ["top"]))
+    m
+}
+
+/// Watertight faceted polyhedron from explicit 3D vertices and face index lists.
+pub fn make_facets(
+    points: Vec<scalpta.math.Vec3>
+    faces: Vec<Vec<u64>>
+    tags: Vec<str>
+) -> scalpta.mesh.PolyMesh {
+    let m = scalpta.mesh.PolyMesh.new()
+    m.verts = points.clone()
+    for fi in 0..faces.len() {
+        let fvs = faces[fi].clone()
+        let ftags: Vec<str> = if fi < tags.len() && !tags[fi].is_empty() { [tags[fi].clone()] } else { [] }
+        m.add_face(scalpta.mesh.Face.new(move fvs, move ftags))
+    }
+    m
+}
+
+/// 5x7 crisp bitmap-stroke extruded 3D text solid (watertight, merged boxes per glyph).
+priv fn glyph_bitmap(ch: u8) -> [u8; 7] {
+    let c = if ch >= 'a' && ch <= 'z' { ch - 32 } else { ch }
+    match c {
+        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001]
+        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110]
+        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110]
+        'D' => [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110]
+        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111]
+        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000]
+        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110]
+        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001]
+        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110]
+        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100]
+        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001]
+        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111]
+        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001]
+        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001]
+        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110]
+        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000]
+        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101]
+        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001]
+        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110]
+        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100]
+        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110]
+        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100]
+        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001]
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001]
+        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100]
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111]
+        '0' => [0b01110, 0b10011, 0b10101, 0b10101, 0b11001, 0b10001, 0b01110]
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110]
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111]
+        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110]
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010]
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110]
+        '6' => [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110]
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000]
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110]
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110]
+        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000]
+        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100]
+        ':' => [0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000]
+        '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111]
+        _ => [0, 0, 0, 0, 0, 0, 0]
+    }
+}
+
+/// Build watertight extruded 3D text centered in X/Y with Z in [0, depth].
+pub fn make_text3d(text: str, height: f64, depth: f64) -> scalpta.mesh.PolyMesh {
+    let m = scalpta.mesh.PolyMesh.new()
+    m.is_text3d = true
+    let cell = scalpta.math.abs_f64(height) / 7.0
+    let dz = scalpta.math.abs_f64(depth)
+    if cell <= 1e-9 || dz <= 1e-9 || text.is_empty() { return m }
+
+    let total_w = (text.len().to_f64() * 6.0 - 1.0) * cell
+    let start_x = -0.5 * total_w
+    let start_y = -0.5 * scalpta.math.abs_f64(height)
+    let shells: u64 = 0
+
+    for ci in 0..text.len() {
+        let rows = glyph_bitmap(text.byte(ci))
+        let gx = start_x + (ci.to_f64() * 6.0) * cell
+        // Emit watertight horizontal runs of lit pixels with tiny separation to avoid non-manifold corners
+        let pad = cell * 0.02
+        for ry in 0..7u64 {
+            let bits = rows[ry]
+            let py = start_y + (6 - ry).to_f64() * cell
+            let cx: u64 = 0
+            while cx < 5 {
+                let mask: u8 = 1u8 << (4 - cx).to_u8()
+                if (bits & mask) == 0 {
+                    cx += 1
+                    continue
+                }
+                let run_start = cx
+                while cx < 5 && (bits & (1u8 << (4 - cx).to_u8())) != 0 {
+                    cx += 1
+                }
+                let run_len = (cx - run_start).to_f64()
+                let bx = make_box(run_len * cell - pad, cell - pad, dz)
+                bx.translate(
+                    gx + (run_start.to_f64() + 0.5 * run_len) * cell
+                    py + 0.5 * cell
+                    0.5 * dz
+                )
+                m.merge_from(bx)
+                shells += 1
+            }
+        }
+    }
+    m.expected_shells = if shells == 0 { 1 } else { shells }
+    m
+}
+
+test "all core primitives are strictly watertight" {
+    let b = make_box(4.0, 2.0, 0.5)
+    let ib = scalpta.invariants.compute(b)
+    assert ib.is_strict_ok() && scalpta.math.abs_f64(ib.volume - 4.0) < 1e-9
+
+    let c = make_cyl(1.0, 2.0, 32, 'z')
+    let ic = scalpta.invariants.compute(c)
+    assert ic.is_strict_ok() && ic.genus == 0
+
+    let cn = make_cone(1.0, 0.0, 2.0, 24)
+    assert scalpta.invariants.compute(cn).is_strict_ok()
+
+    let s = make_sphere(1.0, 16, 12)
+    assert scalpta.invariants.compute(s).is_strict_ok()
+
+    let ico = make_icosphere(1.0, 2)
+    let iico = scalpta.invariants.compute(ico)
+    assert iico.is_strict_ok() && iico.faces == 320
+
+    let tor = make_torus(2.0, 0.5, 24, 12)
+    let itor = scalpta.invariants.compute(tor)
+    assert itor.is_strict_ok() && itor.genus == 1
+
+    let pp = make_pipe(1.0, 0.6, 2.0, 24)
+    let ipp = scalpta.invariants.compute(pp)
+    assert ipp.is_strict_ok() && ipp.genus == 1
+
+    // Hollow revolve bowl (closed profile)
+    let bowl = make_revolve([
+        scalpta.math.Vec2.new(1.8, 0.0), scalpta.math.Vec2.new(2.6, 0.0),
+        scalpta.math.Vec2.new(3.0, 0.8), scalpta.math.Vec2.new(2.8, 0.8),
+        scalpta.math.Vec2.new(2.4, 0.15), scalpta.math.Vec2.new(1.8, 0.15),
+        scalpta.math.Vec2.new(1.8, 0.0)
+    ], 24)
+    let ibowl = scalpta.invariants.compute(bowl)
+    assert ibowl.is_strict_ok() && ibowl.genus == 1
+
+    let g = make_gear(12, 1.0, 2.0, 20.0, 2.0)
+    let ig = scalpta.invariants.compute(g)
+    assert ig.is_strict_ok() && ig.genus == 1
+
+    let th = make_thread(0.4, 0.5, 0.2, 2.0, 16)
+    assert scalpta.invariants.compute(th).is_strict_ok()
+
+    let txt = make_text3d("HI", 1.0, 0.2)
+    assert scalpta.invariants.compute(txt).is_strict_ok()
+}

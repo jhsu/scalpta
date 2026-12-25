@@ -1,0 +1,453 @@
+namespace scalpta.math
+
+// Double-precision 2D/3D vector, matrix, AABB, color, and deterministic formatting helpers.
+
+pub const EPS: f64 = 1e-12
+pub const PI: f64 = 3.14159265358979323846
+pub const TAU: f64 = 6.28318530717958647692
+
+pub fn deg_to_rad(deg: f64) -> f64 {
+    deg * (PI / 180.0)
+}
+
+pub fn rad_to_deg(rad: f64) -> f64 {
+    rad * (180.0 / PI)
+}
+
+pub fn abs_f64(x: f64) -> f64 {
+    std.f64.abs(x)
+}
+
+pub fn sqrt_f64(x: f64) -> f64 {
+    if x <= 0.0 { 0.0 } else { std.f64.sqrt(x) }
+}
+
+pub fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+pub fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+pub fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn srgb_to_linear(c: f64) -> f64 {
+    let x = clamp_f64(c, 0.0, 1.0)
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        std.f64.pow((x + 0.055) / 1.055, 2.4)
+    }
+}
+
+pub fn linear_to_srgb(c: f64) -> f64 {
+    let x = clamp_f64(c, 0.0, 1.0)
+    if x <= 0.0031308 {
+        x * 12.92
+    } else {
+        1.055 * std.f64.pow(x, 1.0 / 2.4) - 0.055
+    }
+}
+
+@overflow(wrap)
+priv fn splitmix64_mix(z0: u64) -> u64 {
+    let z = z0 + 0x9e3779b97f4a7c15u64
+    let z1 = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    let z2 = (z1 ^ (z1 >> 27)) * 0x94d049bb133111ebu64
+    z2 ^ (z2 >> 31)
+}
+
+/// Deterministic stateless SplitMix64 random number in [0, 1), matching Sculta's `rand(i, seed)`.
+pub fn rand_unit(i: f64, seed: f64) -> f64 {
+    let ai = if i == 0.0 { 0.0 } else { i }
+    let asd = if seed == 0.0 { 0.0 } else { seed }
+    let bi = std.f64.to_bits(ai)
+    let bs = std.f64.to_bits(asd)
+    let h = splitmix64_mix(bi ^ splitmix64_mix(bs))
+    let top53 = h >> 11
+    top53.to_f64() / 9007199254740992.0
+}
+
+@derive(Copy)
+pub struct Vec2 {
+    pub x: f64
+    pub y: f64
+}
+
+pub fn Vec2.new(x: f64, y: f64) -> Vec2 {
+    Vec2 { x, y }
+}
+
+pub fn Vec2.zero() -> Vec2 {
+    Vec2 { x: 0.0, y: 0.0 }
+}
+
+pub fn Vec2.add(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2 { x: a.x + b.x, y: a.y + b.y }
+}
+
+pub fn Vec2.sub(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2 { x: a.x - b.x, y: a.y - b.y }
+}
+
+pub fn Vec2.scale(a: Vec2, s: f64) -> Vec2 {
+    Vec2 { x: a.x * s, y: a.y * s }
+}
+
+pub fn Vec2.dot(a: Vec2, b: Vec2) -> f64 {
+    a.x * b.x + a.y * b.y
+}
+
+pub fn Vec2.cross(a: Vec2, b: Vec2) -> f64 {
+    a.x * b.y - a.y * b.x
+}
+
+pub fn Vec2.len_sq(a: Vec2) -> f64 {
+    a.x * a.x + a.y * a.y
+}
+
+pub fn Vec2.len(a: Vec2) -> f64 {
+    sqrt_f64(a.len_sq())
+}
+
+pub fn Vec2.normalized(a: Vec2) -> Vec2 {
+    let l = a.len()
+    if l > 1e-15 { Vec2 { x: a.x / l, y: a.y / l } } else { Vec2.zero() }
+}
+
+@derive(Copy)
+pub struct Vec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+pub fn Vec3.new(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+pub fn Vec3.zero() -> Vec3 {
+    Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+pub fn Vec3.unit_x() -> Vec3 { Vec3 { x: 1.0, y: 0.0, z: 0.0 } }
+pub fn Vec3.unit_y() -> Vec3 { Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+pub fn Vec3.unit_z() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 1.0 } }
+
+pub fn Vec3.splat(v: f64) -> Vec3 {
+    Vec3 { x: v, y: v, z: v }
+}
+
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn Vec3.neg(a: Vec3) -> Vec3 {
+    Vec3 { x: -a.x, y: -a.y, z: -a.z }
+}
+
+pub fn Vec3.scale(a: Vec3, s: f64) -> Vec3 {
+    Vec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+pub fn Vec3.div(a: Vec3, s: f64) -> Vec3 {
+    Vec3 { x: a.x / s, y: a.y / s, z: a.z / s }
+}
+
+pub fn Vec3.mul_comp(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y
+        y: a.z * b.x - a.x * b.z
+        z: a.x * b.y - a.y * b.x
+    }
+}
+
+pub fn Vec3.len_sq(a: Vec3) -> f64 {
+    a.dot(a)
+}
+
+pub fn Vec3.len(a: Vec3) -> f64 {
+    sqrt_f64(a.len_sq())
+}
+
+pub fn Vec3.dist(a: Vec3, b: Vec3) -> f64 {
+    a.sub(b).len()
+}
+
+pub fn Vec3.normalized(a: Vec3) -> Vec3 {
+    let l = a.len()
+    if l > 1e-15 { a.div(l) } else { Vec3.zero() }
+}
+
+pub fn Vec3.lerp(a: Vec3, b: Vec3, t: f64) -> Vec3 {
+    Vec3 {
+        x: a.x + (b.x - a.x) * t
+        y: a.y + (b.y - a.y) * t
+        z: a.z + (b.z - a.z) * t
+    }
+}
+
+pub fn Vec3.min_comp(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: min_f64(a.x, b.x), y: min_f64(a.y, b.y), z: min_f64(a.z, b.z) }
+}
+
+pub fn Vec3.max_comp(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: max_f64(a.x, b.x), y: max_f64(a.y, b.y), z: max_f64(a.z, b.z) }
+}
+
+pub fn Vec3.is_finite(a: Vec3) -> bool {
+    std.f64.is_finite(a.x) && std.f64.is_finite(a.y) && std.f64.is_finite(a.z)
+}
+
+pub fn Vec3.rotate_x(a: Vec3, rad: f64) -> Vec3 {
+    let (s, c) = std.f64.sin_cos(rad)
+    Vec3 { x: a.x, y: a.y * c - a.z * s, z: a.y * s + a.z * c }
+}
+
+pub fn Vec3.rotate_y(a: Vec3, rad: f64) -> Vec3 {
+    let (s, c) = std.f64.sin_cos(rad)
+    Vec3 { x: a.x * c + a.z * s, y: a.y, z: -a.x * s + a.z * c }
+}
+
+pub fn Vec3.rotate_z(a: Vec3, rad: f64) -> Vec3 {
+    let (s, c) = std.f64.sin_cos(rad)
+    Vec3 { x: a.x * c - a.y * s, y: a.x * s + a.y * c, z: a.z }
+}
+
+pub fn Vec3.rotate_axis_angle(v: Vec3, axis: Vec3, rad: f64) -> Vec3 {
+    let k = axis.normalized()
+    let (s, c) = std.f64.sin_cos(rad)
+    let term1 = v.scale(c)
+    let term2 = k.cross(v).scale(s)
+    let term3 = k.scale(k.dot(v) * (1.0 - c))
+    term1.add(term2).add(term3)
+}
+
+pub fn Vec3.rotate_euler_xyz_deg(a: Vec3, rx: f64, ry: f64, rz: f64) -> Vec3 {
+    a.rotate_x(deg_to_rad(rx)).rotate_y(deg_to_rad(ry)).rotate_z(deg_to_rad(rz))
+}
+
+@derive(Copy)
+pub struct Mat3 {
+    pub m00: f64
+    pub m01: f64
+    pub m02: f64
+    pub m10: f64
+    pub m11: f64
+    pub m12: f64
+    pub m20: f64
+    pub m21: f64
+    pub m22: f64
+}
+
+pub fn Mat3.euler_xyz_deg(rx: f64, ry: f64, rz: f64) -> Mat3 {
+    let (sx, cx) = std.f64.sin_cos(deg_to_rad(rx))
+    let (sy, cy) = std.f64.sin_cos(deg_to_rad(ry))
+    let (sz, cz) = std.f64.sin_cos(deg_to_rad(rz))
+    Mat3 {
+        m00: cz * cy
+        m01: cz * sy * sx - sz * cx
+        m02: cz * sy * cx + sz * sx
+        m10: sz * cy
+        m11: sz * sy * sx + cz * cx
+        m12: sz * sy * cx - cz * sx
+        m20: -sy
+        m21: cy * sx
+        m22: cy * cx
+    }
+}
+
+pub fn Mat3.mul_vec(m: Mat3, v: Vec3) -> Vec3 {
+    Vec3 {
+        x: m.m00 * v.x + m.m01 * v.y + m.m02 * v.z
+        y: m.m10 * v.x + m.m11 * v.y + m.m12 * v.z
+        z: m.m20 * v.x + m.m21 * v.y + m.m22 * v.z
+    }
+}
+
+@derive(Copy)
+pub struct Aabb {
+    pub min: Vec3
+    pub max: Vec3
+}
+
+pub fn Aabb.empty() -> Aabb {
+    Aabb {
+        min: Vec3.new(std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY)
+        max: Vec3.new(std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY)
+    }
+}
+
+pub fn Aabb.include(mut b: Aabb, p: Vec3) {
+    b.min = b.min.min_comp(p)
+    b.max = b.max.max_comp(p)
+}
+
+pub fn Aabb.include_aabb(mut b: Aabb, o: Aabb) {
+    if o.is_valid() {
+        b.min = b.min.min_comp(o.min)
+        b.max = b.max.max_comp(o.max)
+    }
+}
+
+pub fn Aabb.is_valid(b: Aabb) -> bool {
+    b.min.x <= b.max.x && b.min.y <= b.max.y && b.min.z <= b.max.z
+}
+
+pub fn Aabb.size(b: Aabb) -> Vec3 {
+    if b.is_valid() { b.max.sub(b.min) } else { Vec3.zero() }
+}
+
+pub fn Aabb.center(b: Aabb) -> Vec3 {
+    if b.is_valid() { b.min.add(b.max).scale(0.5) } else { Vec3.zero() }
+}
+
+pub fn Aabb.diag(b: Aabb) -> f64 {
+    b.size().len()
+}
+
+pub fn Aabb.overlaps(a: Aabb, b: Aabb, eps: f64) -> bool {
+    a.min.x <= b.max.x + eps
+        && a.max.x >= b.min.x - eps
+        && a.min.y <= b.max.y + eps
+        && a.max.y >= b.min.y - eps
+        && a.min.z <= b.max.z + eps
+        && a.max.z >= b.min.z - eps
+}
+
+pub fn Aabb.expanded(b: Aabb, pad: f64) -> Aabb {
+    let p = Vec3.splat(pad)
+    Aabb { min: b.min.sub(p), max: b.max.add(p) }
+}
+
+/// Push a fixed-decimal f64 into a Bytes buffer cleanly (no scientific notation for normal numbers).
+pub fn push_f64_fixed(mut out: std.bytes.Bytes, value: f64, decimals: u64) {
+    if std.f64.is_nan(value) {
+        out.push_str("0")
+        return
+    }
+    if std.f64.is_infinite(value) {
+        if value < 0.0 { out.push_str("-1e30") } else { out.push_str("1e30") }
+        return
+    }
+    let v = if abs_f64(value) < 1e-13 { 0.0 } else { value }
+    let neg = v < 0.0
+    let av = abs_f64(v)
+    let scale: f64 = 1.0
+    for _ in 0..decimals {
+        scale = scale * 10.0
+    }
+    if av * scale > 1e15 {
+        if neg { out.push_byte('-') }
+        out.push_u64(std.f64.round(av).to_u64())
+        return
+    }
+    let rounded = std.f64.round(av * scale).to_u64()
+    if neg && rounded > 0 {
+        out.push_byte('-')
+    }
+    let iscale: u64 = 1
+    for _ in 0..decimals {
+        iscale *= 10
+    }
+    let int_part = rounded / iscale
+    let frac_part = rounded % iscale
+    out.push_u64(int_part)
+    if decimals > 0 {
+        out.push_byte('.')
+        let div = iscale / 10
+        loop (d: u64 = div, rem: u64 = frac_part) {
+            let digit = (rem / d).to_u8()
+            out.push_byte('0' + digit)
+            if d == 1 { break }
+            continue(d / 10, rem % d)
+        }
+    }
+}
+
+/// Format an f64 with a fixed number of decimal places.
+pub fn fmt_f64(value: f64, decimals: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    push_f64_fixed(mut b, value, decimals)
+    b.to_str() ?? "0"
+}
+
+/// Format an f64 trimming trailing zeros after the decimal point (e.g. `1.500000` -> `1.5`, `2.0` -> `2`).
+pub fn push_f64_trim(mut out: std.bytes.Bytes, value: f64, decimals: u64) {
+    let tmp = std.bytes.Bytes.new()
+    push_f64_fixed(mut tmp, value, decimals)
+    let end = tmp.len()
+    if decimals > 0 {
+        while end > 0 && tmp.byte(end - 1) == '0' {
+            end -= 1
+        }
+        if end > 0 && tmp.byte(end - 1) == '.' {
+            end -= 1
+        }
+    }
+    if end == 0 {
+        out.push_byte('0')
+    } else {
+        out.push_bytes(tmp.view_range(0, end))
+    }
+}
+
+pub fn fmt_f64_trim(value: f64, decimals: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    push_f64_trim(mut b, value, decimals)
+    b.to_str() ?? "0"
+}
+
+/// Format a volume value similarly to Sculta's DisplayVolume.
+pub fn fmt_volume(value: f64) -> str {
+    let av = abs_f64(value)
+    if value != 0.0 && av < 0.01 {
+        fmt_f64(value, 5)
+    } else {
+        fmt_f64(value, 3)
+    }
+}
+
+pub fn fmt_volume_signed(value: f64) -> str {
+    let s = fmt_volume(value)
+    if value >= 0.0 { "+$s" } else { s }
+}
+
+test "vec3 operations and euler matrix" {
+    let a = Vec3.new(1.0, 2.0, 3.0)
+    let b = Vec3.new(4.0, 5.0, 6.0)
+    assert abs_f64(a.dot(b) - 32.0) < 1e-12
+    let c = Vec3.unit_x().cross(Vec3.unit_y())
+    assert abs_f64(c.z - 1.0) < 1e-12
+    let r1 = a.rotate_euler_xyz_deg(30.0, 45.0, 60.0)
+    let m = Mat3.euler_xyz_deg(30.0, 45.0, 60.0)
+    let r2 = m.mul_vec(a)
+    assert r1.dist(r2) < 1e-12
+}
+
+test "deterministic rand_unit and formatting" {
+    let r0 = rand_unit(0.0, 7.0)
+    let r1 = rand_unit(1.0, 7.0)
+    assert r0 >= 0.0 && r0 < 1.0
+    assert r1 >= 0.0 && r1 < 1.0
+    assert r0 != r1
+    assert rand_unit(0.0, 7.0) == r0
+    assert fmt_f64(3.14159, 3) == "3.142"
+    assert fmt_f64_trim(2.5000, 4) == "2.5"
+    assert fmt_f64_trim(-0.0, 4) == "0"
+}

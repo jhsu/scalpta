@@ -1,0 +1,421 @@
+namespace scalpta.mcp
+
+// Stdio JSON-RPC 2.0 MCP server exposing Scalpta's 4 compact tools:
+//   1. eval    — Transactional Scalpta-Pipe / Scalpta-DSL eval with optional fused `out: [...]`
+//   2. inspect — Scene/part invariants, features, Layer A lint, or progressive topic specs
+//   3. tx      — Copy-on-write snapshot control (checkpoint, rollback, undo, reset)
+//   4. export  — Export GLB/GLTF/STL/OBJ/3MF/PLY/OFF/STEP/USDA/DXF/SVG/PNG (and inline PNG)
+
+pub struct McpServer {
+    pub scene: scalpta.scene.Scene
+    pub roots: Vec<str>
+}
+
+pub fn McpServer.new(move roots: Vec<str>) -> McpServer {
+    McpServer {
+        scene: scalpta.scene.Scene.new()
+        roots
+    }
+}
+
+priv fn check_path_allowed(roots: Vec<str>, path: str) -> Option<str> {
+    if roots.is_empty() { return .None }
+    let norm = std.path.normalize(path)
+    for r in roots {
+        let nr = std.path.normalize(r)
+        if norm == nr || norm.starts_with("$nr/") {
+            return .None
+        }
+    }
+    .Some("path '$path' is outside allowed --root directories")
+}
+
+priv fn json_rpc_ok(id_raw: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result_json}\n"
+}
+
+priv fn json_rpc_err(id_raw: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":$code,\"message\":${scalpta.scene.json_escape(message)}}}\n"
+}
+
+priv fn tools_list_json() -> str {
+    let eval_desc = scalpta.scene.json_escape("Execute transactional Scalpta-Pipe code; auto-rolls back on error or strict invariant violation. Optionally export paths in out=[].")
+    let insp_desc = scalpta.scene.json_escape("Inspect scene/part invariants and features, run craftsmanship lint (lint=true), or read a progressive spec topic (patterns|deform|curves|uv|remesh|scene|stdlib).")
+    let tx_desc = scalpta.scene.json_escape("Transactional snapshot control: action=checkpoint|rollback|undo|reset.")
+    let exp_desc = scalpta.scene.json_escape("Export part or full scene (scene=true) to .glb/.gltf/.stl/.obj/.3mf/.ply/.off/.step/.usda/.dxf/.svg/.png (with optional inline PNG).")
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"tools\":[")
+    b.push_str("{\"name\":\"eval\",\"description\":$eval_desc,\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"},\"strict\":{\"type\":\"boolean\",\"default\":true},\"dialect\":{\"type\":\"string\",\"default\":\"pipe\"},\"unit\":{\"type\":\"string\"},\"out\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"scene\":{\"type\":\"boolean\",\"default\":false},\"view\":{\"type\":\"string\",\"default\":\"quad\"},\"size\":{\"type\":\"integer\",\"default\":512}},\"required\":[\"code\"]}},")
+    b.push_str("{\"name\":\"inspect\",\"description\":$insp_desc,\"inputSchema\":{\"type\":\"object\",\"properties\":{\"part\":{\"type\":\"string\"},\"topic\":{\"type\":\"string\"},\"lint\":{\"type\":\"boolean\",\"default\":false},\"profile\":{\"type\":\"string\",\"default\":\"general\"}}}},")
+    b.push_str("{\"name\":\"tx\",\"description\":$tx_desc,\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"checkpoint\",\"rollback\",\"undo\",\"reset\"]},\"tag\":{\"type\":\"string\"}},\"required\":[\"action\"]}},")
+    b.push_str("{\"name\":\"export\",\"description\":$exp_desc,\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"part\":{\"type\":\"string\"},\"scene\":{\"type\":\"boolean\",\"default\":false},\"size\":{\"type\":\"integer\",\"default\":512},\"view\":{\"type\":\"string\",\"default\":\"quad\"},\"mode\":{\"type\":\"string\",\"default\":\"shaded\"},\"inline\":{\"type\":\"boolean\",\"default\":false}}}}")
+    b.push_str("]}")
+    b.to_str() ?? "{}"
+}
+
+priv fn resources_list_json() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"resources\":[")
+    b.push_str("{\"uri\":\"scalpta://spec\",\"name\":\"Scalpta-Pipe specification\",\"mimeType\":\"text/plain\"},")
+    b.push_str("{\"uri\":\"scalpta://spec/patterns\",\"name\":\"Scalpta topic: patterns\",\"mimeType\":\"text/plain\"},")
+    b.push_str("{\"uri\":\"scalpta://spec/deform\",\"name\":\"Scalpta topic: deform\",\"mimeType\":\"text/plain\"},")
+    b.push_str("{\"uri\":\"scalpta://spec/curves\",\"name\":\"Scalpta topic: curves\",\"mimeType\":\"text/plain\"},")
+    b.push_str("{\"uri\":\"scalpta://spec/uv\",\"name\":\"Scalpta topic: uv\",\"mimeType\":\"text/plain\"},")
+    b.push_str("{\"uri\":\"scalpta://spec/remesh\",\"name\":\"Scalpta topic: remesh\",\"mimeType\":\"text/plain\"},")
+    b.push_str("{\"uri\":\"scalpta://spec/scene\",\"name\":\"Scalpta topic: scene\",\"mimeType\":\"text/plain\"},")
+    b.push_str("{\"uri\":\"scalpta://spec/stdlib\",\"name\":\"Scalpta topic: stdlib\",\"mimeType\":\"text/plain\"}")
+    b.push_str("]}")
+    b.to_str() ?? "{}"
+}
+
+priv fn prompts_list_json() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"prompts\":[")
+    b.push_str("{\"name\":\"print-ready-part\",\"description\":\"Design and verify a watertight 3D-printable part in mm with .3mf/.png output.\"},")
+    b.push_str("{\"name\":\"visual-review\",\"description\":\"Inspect invariants and render quad/section diagnostic previews.\"},")
+    b.push_str("{\"name\":\"assembly-check\",\"description\":\"Audit multi-part assembly contacts, clearances, and scene export.\"}")
+    b.push_str("]}")
+    b.to_str() ?? "{}"
+}
+
+priv fn tool_result_json(is_error: bool, text: str, images: Vec<Vec<u8>>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"isError\":")
+    b.push_str(if is_error { "true" } else { "false" })
+    b.push_str(",\"content\":[{\"type\":\"text\",\"text\":")
+    b.push_str(scalpta.scene.json_escape(text))
+    b.push_byte('}')
+    for img in images {
+        b.push_str(",{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":")
+        b.push_str(scalpta.scene.json_escape(std.enc.base64_str(img.view_of(), .Standard)))
+        b.push_byte('}')
+    }
+    b.push_str("]}")
+    b.to_str() ?? "{}"
+}
+
+priv fn write_export_target(
+    sc: scalpta.scene.Scene
+    roots: Vec<str>
+    path: str
+    part_opt: Option<str>
+    is_scene: bool
+    size: u64
+    view: str
+    mode: scalpta.render.RenderMode
+    inline: bool
+    mut images: Vec<Vec<u8>>
+) -> str needs { std.sys.Fs } fails { scalpta.convert.ConvertError } {
+    if check_path_allowed(roots, path) is .Some(err) {
+        fail scalpta.convert.ConvertError { message: err }
+    }
+    let (names, meshes): (Vec<str>, Vec<scalpta.mesh.PolyMesh>) = if is_scene {
+        sc.all_parts()
+    } else if part_opt is .Some(pname) {
+        let m = sc.get_part(pname) catch { e => fail scalpta.convert.ConvertError { message: e.message } }
+        ([pname.clone()], [m])
+    } else {
+        let (nm, m) = sc.target_part() catch { e => fail scalpta.convert.ConvertError { message: e.message } }
+        ([nm], [m])
+    }
+    if meshes.is_empty() {
+        fail scalpta.convert.ConvertError { message: "scene has no parts to export" }
+    }
+
+    let fmt = scalpta.convert.infer_format(path)
+    let bytes = if fmt == "png" {
+        let png = scalpta.render.render_png_bytes(
+            meshes
+            scalpta.render.PreviewOptions { size, view: view.clone(), mode }
+        )
+        if inline { images.push(png.clone()) }
+        png
+    } else {
+        let copts = scalpta.convert.ConvertOptions {
+            pivot: sc.pivot_default
+            smooth_deg: sc.smooth_default
+            render_size: size
+            render_view: view.clone()
+        }
+        scalpta.convert.export_by_format(fmt, names, meshes, sc.unit, copts)?
+    }
+
+    if (try std.path.parent(path)) is .Ok(parent) {
+        if !parent.is_empty() && parent != "." {
+            let _ = try std.sys.Fs.make_dir_all(parent)
+        }
+    }
+    std.sys.Fs.write(path, bytes) catch {
+        e => fail scalpta.convert.ConvertError { message: "failed to write '$path': ${e.path}" }
+    }
+    "wrote $path (${bytes.len()} bytes)"
+}
+
+/// Process a single JSON-RPC 2.0 request line and return an optional JSON-RPC response line.
+pub fn handle_request(mut srv: McpServer, line: str) -> Option<str> needs { std.sys.Fs } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+    let doc = std.json.Doc.parse(trimmed) catch {
+        _ => return .Some(json_rpc_err("null", -32700, "parse error"))
+    }
+    let root = doc.root()
+    let id_node = root.get("id")
+    let id_raw = if id_node is .Some(n) { n.encode() } else { "" }
+    let is_notif = id_node.is_none()
+    let method = if root.get("method") is .Some(m) { m.as_str() ?? "" } else { "" }
+
+    if is_notif {
+        return .None
+    }
+
+    match method {
+        "initialize" => {
+            let res = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{},\"resources\":{},\"prompts\":{}},\"serverInfo\":{\"name\":\"scalpta-mcp\",\"version\":\"0.1.0\"}}"
+            .Some(json_rpc_ok(id_raw, res))
+        }
+        "ping" => .Some(json_rpc_ok(id_raw, "{}"))
+        "tools/list" => .Some(json_rpc_ok(id_raw, tools_list_json()))
+        "resources/list" => .Some(json_rpc_ok(id_raw, resources_list_json()))
+        "resources/read" => {
+            let uri = if root.get("params") is .Some(p) && p.get("uri") is .Some(u) { u.as_str() ?? "" } else { "" }
+            let text_opt: Option<str> = if uri == "scalpta://spec" || uri == "sculta://spec" {
+                .Some(scalpta.spec.spec_pipe())
+            } else if uri.starts_with("scalpta://spec/") {
+                scalpta.spec.spec_topic(uri[15..].clone())
+            } else if uri.starts_with("sculta://spec/") {
+                scalpta.spec.spec_topic(uri[14..].clone())
+            } else {
+                .None
+            }
+            if text_opt is .Some(txt) {
+                let res = "{\"contents\":[{\"uri\":${scalpta.scene.json_escape(uri)},\"mimeType\":\"text/plain\",\"text\":${scalpta.scene.json_escape(txt)}}]}"
+                .Some(json_rpc_ok(id_raw, res))
+            } else {
+                .Some(json_rpc_err(id_raw, -32602, "unknown resource URI '$uri'"))
+            }
+        }
+        "prompts/list" => .Some(json_rpc_ok(id_raw, prompts_list_json()))
+        "prompts/get" => {
+            let pname = if root.get("params") is .Some(p) && p.get("name") is .Some(n) { n.as_str() ?? "" } else { "" }
+            let prompt_txt = match pname {
+                "print-ready-part" => "Design the part in Scalpta-Pipe using units(\"mm\"), enforce strict=true, check inspect(lint=true), and export .3mf + .png in eval(out=[...])."
+                "visual-review" => "Inspect invariants with inspect(lint=true) and render quad + section previews via export(paths=[...], mode=\"section\", inline=true)."
+                "assembly-check" => "Verify grounded(), connected(), and clearance() assertions across all parts, run inspect(lint=true), and export with scene=true."
+                _ => return .Some(json_rpc_err(id_raw, -32602, "unknown prompt '$pname'"))
+            }
+            let res = "{\"description\":${scalpta.scene.json_escape(pname)},\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":${scalpta.scene.json_escape(prompt_txt)}}}]}"
+            .Some(json_rpc_ok(id_raw, res))
+        }
+        "tools/call" => {
+            let params_opt = root.get("params")
+            let .Some(params) = params_opt else {
+                return .Some(json_rpc_err(id_raw, -32602, "missing params"))
+            }
+            let tname = if params.get("name") is .Some(n) { n.as_str() ?? "" } else { "" }
+            let args_opt = params.get("arguments")
+            let res_json = handle_tool_call(mut srv, tname, args_opt)
+            .Some(json_rpc_ok(id_raw, res_json))
+        }
+        _ => .Some(json_rpc_err(id_raw, -32601, "method not found: $method"))
+    }
+}
+
+priv fn handle_tool_call(
+    mut srv: McpServer
+    tname: str
+    args_opt: Option<std.json.DocNode>
+) -> str needs { std.sys.Fs } {
+    match tname {
+        "eval" => {
+            let code = if args_opt is .Some(a) && a.get("code") is .Some(c) { c.as_str() ?? "" } else { "" }
+            let strict = if args_opt is .Some(a) && a.get("strict") is .Some(s) { s.as_bool() ?? true } else { true }
+            let dialect_s = if args_opt is .Some(a) && a.get("dialect") is .Some(d) { d.as_str() ?? "pipe" } else { "pipe" }
+            let unit_opt: Option<scalpta.units.Unit> = if args_opt is .Some(a) && a.get("unit") is .Some(u) {
+                let us = u.as_str() ?? ""
+                if us.is_empty() { .None } else {
+                    match try scalpta.units.Unit.parse(us) {
+                        .Ok(parsed) => .Some(parsed)
+                        .Err(_) => return tool_result_json(true, "ERR: unknown unit '$us'", [])
+                    }
+                }
+            } else { .None }
+            let dialect = scalpta.lang.parse_dialect(dialect_s) catch {
+                e => return tool_result_json(true, "ERR: ${e.message}", [])
+            }
+            srv.scene.strict = strict
+            let obs = scalpta.lang.eval_script(mut srv.scene, dialect, code, unit_opt) catch {
+                e => return tool_result_json(true, "ERR: ${e.message}", [])
+            }
+            let txt = obs.to_text()
+            let images: Vec<Vec<u8>> = []
+            if args_opt is .Some(a) && a.get("out") is .Some(outs) && outs.is_array() {
+                let is_scene = if a.get("scene") is .Some(sv) { sv.as_bool() ?? false } else { false }
+                let size = if a.get("size") is .Some(szv) { szv.as_u64() ?? 512 } else { 512 }
+                let view = if a.get("view") is .Some(vv) { vv.as_str() ?? "quad" } else { "quad" }
+                for i in 0..outs.len() {
+                    if outs.at(i) is .Some(po) && po.as_str() is .Some(p) {
+                        let msg = write_export_target(srv.scene, srv.roots, p, .None, is_scene, size, view, .Shaded, true, mut images) catch {
+                            e => return tool_result_json(true, "$txt\nERR: ${e.message}", images)
+                        }
+                        txt.push("$msg\n")
+                    }
+                }
+            }
+            tool_result_json(false, txt, images)
+        }
+        "inspect" => {
+            if args_opt is .Some(a) && a.get("topic") is .Some(tv) && tv.as_str() is .Some(topic) {
+                if !topic.is_empty() {
+                    if scalpta.spec.spec_topic(topic) is .Some(spec_txt) {
+                        return tool_result_json(false, spec_txt, [])
+                    }
+                    return tool_result_json(true, "ERR: unknown topic '$topic' (valid: patterns, deform, curves, uv, remesh, scene, stdlib)", [])
+                }
+            }
+            let out_b = std.bytes.Bytes.new()
+            if args_opt is .Some(a) && a.get("part") is .Some(pv) && pv.as_str() is .Some(pname) {
+                if !pname.is_empty() {
+                    let m = srv.scene.get_part(pname) catch {
+                        e => return tool_result_json(true, "ERR: ${e.message}", [])
+                    }
+                    let inv = scalpta.invariants.compute(m)
+                    let feat = scalpta.spatial.extract_features(m, inv)
+                    out_b.push_str(inv.summary_line(pname))
+                    out_b.push_str("\n  features: planes=${feat.planar_regions} wall_est=${scalpta.math.fmt_f64_trim(feat.wall_thickness_est, 4)} aspect=${scalpta.math.fmt_f64_trim(feat.aspect_ratio, 2)}\n")
+                }
+            } else {
+                out_b.push_str(srv.scene.observe().to_text())
+            }
+            let do_lint = if args_opt is .Some(a) && a.get("lint") is .Some(lv) { lv.as_bool() ?? false } else { false }
+            if do_lint {
+                let prof_s = if args_opt is .Some(a) && a.get("profile") is .Some(pv) { pv.as_str() ?? "general" } else { "general" }
+                let (names, meshes) = srv.scene.all_parts()
+                let invs: Vec<scalpta.invariants.MeshInvariants> = []
+                for m in meshes { invs.push(scalpta.invariants.compute(m)) }
+                let rep = scalpta.spatial.lint_parts(names, meshes, invs, scalpta.spatial.parse_lint_profile(prof_s), false, false)
+                out_b.push_str(scalpta.scene.lint_report_to_text(rep))
+            }
+            tool_result_json(false, out_b.to_str() ?? "", [])
+        }
+        "tx" => {
+            let action = if args_opt is .Some(a) && a.get("action") is .Some(av) { av.as_str() ?? "" } else { "" }
+            let tag = if args_opt is .Some(a) && a.get("tag") is .Some(tv) { tv.as_str() ?? "default" } else { "default" }
+            match scalpta.units.to_ascii_lower(action) {
+                "checkpoint" => {
+                    srv.scene.checkpoint(tag)
+                    tool_result_json(false, "OK checkpoint '$tag' saved\n${srv.scene.observe().to_text()}", [])
+                }
+                "rollback" => {
+                    srv.scene.rollback(tag) catch {
+                        e => return tool_result_json(true, "ERR: ${e.message}", [])
+                    }
+                    tool_result_json(false, "OK rolled back to '$tag'\n${srv.scene.observe().to_text()}", [])
+                }
+                "undo" => {
+                    srv.scene.undo() catch {
+                        e => return tool_result_json(true, "ERR: ${e.message}", [])
+                    }
+                    tool_result_json(false, "OK undone\n${srv.scene.observe().to_text()}", [])
+                }
+                "reset" => {
+                    srv.scene.reset()
+                    tool_result_json(false, "OK scene reset", [])
+                }
+                _ => tool_result_json(true, "ERR: unknown tx action '$action' (use checkpoint|rollback|undo|reset)", [])
+            }
+        }
+        "export" => {
+            let paths: Vec<str> = []
+            if args_opt is .Some(a) {
+                if a.get("path") is .Some(pv) && pv.as_str() is .Some(p) && !p.is_empty() {
+                    paths.push(p)
+                }
+                if a.get("paths") is .Some(psv) && psv.is_array() {
+                    for i in 0..psv.len() {
+                        if psv.at(i) is .Some(item) && item.as_str() is .Some(p) && !p.is_empty() {
+                            paths.push(p)
+                        }
+                    }
+                }
+            }
+            if paths.is_empty() {
+                return tool_result_json(true, "ERR: export requires 'path' or 'paths'", [])
+            }
+            let part_opt: Option<str> = if args_opt is .Some(a) && a.get("part") is .Some(pv) { pv.as_str() } else { .None }
+            let is_scene = if args_opt is .Some(a) && a.get("scene") is .Some(sv) { sv.as_bool() ?? false } else { false }
+            let size = if args_opt is .Some(a) && a.get("size") is .Some(szv) { szv.as_u64() ?? 512 } else { 512 }
+            let view = if args_opt is .Some(a) && a.get("view") is .Some(vv) { vv.as_str() ?? "quad" } else { "quad" }
+            let mode_s = if args_opt is .Some(a) && a.get("mode") is .Some(mv) { mv.as_str() ?? "shaded" } else { "shaded" }
+            let inline = if args_opt is .Some(a) && a.get("inline") is .Some(iv) { iv.as_bool() ?? false } else { false }
+            let mode = scalpta.render.parse_render_mode(mode_s)
+
+            let msgs = std.bytes.Bytes.new()
+            let images: Vec<Vec<u8>> = []
+            for p in paths {
+                let m = write_export_target(srv.scene, srv.roots, p, part_opt, is_scene, size, view, mode, inline, mut images) catch {
+                    e => return tool_result_json(true, "ERR: ${e.message}", images)
+                }
+                msgs.push_str("$m\n")
+            }
+            tool_result_json(false, msgs.to_str() ?? "OK", images)
+        }
+        _ => tool_result_json(true, "ERR: unknown tool '$tname'", [])
+    }
+}
+
+/// Run the stdio MCP JSON-RPC 2.0 loop until EOF.
+pub fn run_stdio(move roots: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let srv = McpServer.new(move roots)
+    let buf = std.bytes.Bytes.new()
+    let pending = std.bytes.Bytes.new()
+    loop {
+        buf.clear()
+        let n = std.sys.Stdio.read_in(mut buf)?
+        if n == 0 {
+            if !pending.is_empty() {
+                let tail = pending.to_str() ?? ""
+                if handle_request(mut srv, tail) is .Some(resp) {
+                    std.sys.Stdio.write_out(resp)?
+                }
+            }
+            break
+        }
+        pending.push_bytes(buf.view_of())
+        // Drain complete lines
+        loop {
+            let nl_pos: Option<u64> = .None
+            for i in 0..pending.len() {
+                if pending.byte(i) == '\n' {
+                    nl_pos = .Some(i)
+                    break
+                }
+            }
+            if nl_pos is .Some(pos) {
+                let line = pending.to_str_range(0, pos) ?? ""
+                pending.consume(pos + 1)
+                if handle_request(mut srv, line) is .Some(resp) {
+                    std.sys.Stdio.write_out(resp)?
+                }
+            } else {
+                break
+            }
+        }
+    }
+}
+
+test "mcp initialize, tools/list, eval, inspect, and tx" {
+    provide { std.sys.MemFs } {
+        let srv = McpServer.new([])
+        let r_init = handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}") ?? ""
+        assert r_init.contains("scalpta-mcp")
+
+        let r_list = handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") ?? ""
+        assert r_list.contains("\"eval\"") && r_list.contains("\"inspect\"") && r_list.contains("\"tx\"") && r_list.contains("\"export\"")
+
+        let r_eval = handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"p = box(2, 2, 2)\"}}}") ?? ""
+        assert r_eval.contains("WT=ok") && r_eval.contains("vol=8.000")
+
+        let r_tx = handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"tx\",\"arguments\":{\"action\":\"checkpoint\",\"tag\":\"c1\"}}}") ?? ""
+        assert r_tx.contains("checkpoint")
+    }
+}

@@ -1,0 +1,315 @@
+namespace scalpta.invariants
+
+// Automatic post-operation topological and geometric invariant computation.
+
+pub const MIN_COMPACTNESS: f64 = 1e-9
+
+pub struct MeshInvariants {
+    pub verts: u64
+    pub edges: u64
+    pub faces: u64
+    pub tris: u64
+    pub euler: i64
+    pub genus: i64
+    pub watertight: bool
+    pub consistent_winding: bool
+    pub non_manifold_edges: u64
+    pub boundary_edges: u64
+    pub degenerate_faces: u64
+    pub nan_verts: u64
+    pub components: u64
+    pub signed_volume: f64
+    pub volume: f64
+    pub surface_area: f64
+    pub compactness: f64
+    pub bbox_min: scalpta.math.Vec3
+    pub bbox_max: scalpta.math.Vec3
+    pub size: scalpta.math.Vec3
+    pub tags: Map<str, u64>
+}
+
+priv fn dsu_find(mut parent: Vec<u64>, x0: u64) -> u64 {
+    let x = x0
+    while parent[x] != x {
+        let gp = parent[parent[x]]
+        parent[x] = gp
+        x = gp
+    }
+    x
+}
+
+priv fn dsu_union(mut parent: Vec<u64>, a: u64, b: u64) {
+    let ra = dsu_find(mut parent, a)
+    let rb = dsu_find(mut parent, b)
+    if ra != rb {
+        parent[rb] = ra
+    }
+}
+
+pub fn compute(m: scalpta.mesh.PolyMesh) -> MeshInvariants {
+    let vcount = m.verts.len()
+    let fcount = m.faces.len()
+
+    let nan_verts: u64 = 0
+    let bb = scalpta.math.Aabb.empty()
+    for v in m.verts {
+        if !v.is_finite() {
+            nan_verts += 1
+        } else {
+            bb.include(v)
+        }
+    }
+
+    if fcount == 0 {
+        return MeshInvariants {
+            verts: vcount
+            edges: 0
+            faces: 0
+            tris: 0
+            euler: vcount.to_i64()
+            genus: 0
+            watertight: false
+            consistent_winding: false
+            non_manifold_edges: 0
+            boundary_edges: 0
+            degenerate_faces: 0
+            nan_verts
+            components: 0
+            signed_volume: 0.0
+            volume: 0.0
+            surface_area: 0.0
+            compactness: 0.0
+            bbox_min: scalpta.math.Vec3.zero()
+            bbox_max: scalpta.math.Vec3.zero()
+            size: scalpta.math.Vec3.zero()
+            tags: Map.new()
+        }
+    }
+
+    // DSU over vertices that participate in at least one face
+    let parent: Vec<u64> = Vec.with_capacity(vcount)
+    let v_used: Vec<bool> = Vec.with_capacity(vcount)
+    for i in 0..vcount {
+        parent.push(i)
+        v_used.push(false)
+    }
+
+    // Edge map: (min_v, max_v) -> (fwd_count, rev_count)
+    let edge_counts: Map<(u64, u64), (u64, u64)> = Map.new()
+    let tags: Map<str, u64> = Map.new()
+    let tris: u64 = 0
+    let degenerate_faces: u64 = 0
+    let signed_vol6: f64 = 0.0
+    let surface_area: f64 = 0.0
+    let topo_bad = false
+
+    for fi in 0..fcount {
+        let f = m.faces[fi]
+        for t in f.tags {
+            let prev = tags.lookup(t) ?? 0
+            tags.insert(t.clone(), prev + 1)
+        }
+        let n = f.verts.len()
+        if n < 3 {
+            degenerate_faces += 1
+            topo_bad = true
+            continue
+        }
+        let valid_idx = true
+        for vi in f.verts {
+            if vi >= vcount {
+                valid_idx = false
+                break
+            }
+            v_used[vi] = true
+        }
+        if !valid_idx {
+            degenerate_faces += 1
+            topo_bad = true
+            continue
+        }
+
+        let v_first = f.verts[0]
+        for i in 0..n {
+            let u = f.verts[i]
+            let v = f.verts[(i + 1) % n]
+            dsu_union(mut parent, v_first, u)
+            if u == v { continue }
+            let key = if u < v { (u, v) } else { (v, u) }
+            let prev = edge_counts.lookup(key) ?? (0u64, 0u64)
+            let (fwd, rev) = prev
+            if u < v {
+                edge_counts.insert(key, (fwd + 1, rev))
+            } else {
+                edge_counts.insert(key, (fwd, rev + 1))
+            }
+        }
+
+        let face_tris = scalpta.mesh.triangulate_face_indices(m, fi)
+        let farea: f64 = 0.0
+        for tri in face_tris {
+            tris += 1
+            let (ia, ib, ic) = tri
+            let a = m.verts[ia]
+            let b = m.verts[ib]
+            let c = m.verts[ic]
+            let cr = b.sub(a).cross(c.sub(a))
+            farea += 0.5 * cr.len()
+            signed_vol6 += a.dot(b.cross(c))
+        }
+        surface_area += farea
+        if farea < 1e-12 {
+            degenerate_faces += 1
+        }
+    }
+
+    let edge_count = edge_counts.len()
+    let boundary_edges: u64 = 0
+    let non_manifold_edges: u64 = 0
+    let consistent_winding = !topo_bad
+
+    let edge_vals = edge_counts.values_view()
+    for i in 0..edge_vals.len() {
+        let (fwd, rev) = edge_vals[i]
+        let total = fwd + rev
+        if total == 1 {
+            boundary_edges += 1
+        } else if total == 2 {
+            if fwd != 1 || rev != 1 {
+                consistent_winding = false
+            }
+        } else {
+            non_manifold_edges += 1
+            consistent_winding = false
+        }
+    }
+
+    // Count connected components over used vertices
+    let used_verts: u64 = 0
+    let components: u64 = 0
+    for i in 0..vcount {
+        if v_used[i] {
+            used_verts += 1
+            if dsu_find(mut parent, i) == i {
+                components += 1
+            }
+        }
+    }
+
+    let watertight = !topo_bad && fcount > 0 && boundary_edges == 0 && non_manifold_edges == 0 && nan_verts == 0
+    let signed_volume = signed_vol6 / 6.0
+    let volume = scalpta.math.abs_f64(signed_volume)
+    let compactness = if surface_area > 1e-15 {
+        volume / (surface_area * scalpta.math.sqrt_f64(surface_area))
+    } else {
+        0.0
+    }
+    let euler = used_verts.to_i64() - edge_count.to_i64() + fcount.to_i64()
+    // For closed orientable surface with C components: chi = 2C - 2g => g = (2C - chi) / 2
+    let genus = if watertight && consistent_winding {
+        (2 * components.to_i64() - euler) / 2
+    } else {
+        0
+    }
+
+    let bmin = if bb.is_valid() { bb.min } else { scalpta.math.Vec3.zero() }
+    let bmax = if bb.is_valid() { bb.max } else { scalpta.math.Vec3.zero() }
+
+    MeshInvariants {
+        verts: used_verts
+        edges: edge_count
+        faces: fcount
+        tris
+        euler
+        genus
+        watertight
+        consistent_winding
+        non_manifold_edges
+        boundary_edges
+        degenerate_faces
+        nan_verts
+        components
+        signed_volume
+        volume
+        surface_area
+        compactness
+        bbox_min: bmin
+        bbox_max: bmax
+        size: bb.size()
+        tags
+    }
+}
+
+pub fn MeshInvariants.strict_failure(inv: MeshInvariants) -> Option<str> {
+    if inv.nan_verts > 0 {
+        return .Some("contains ${inv.nan_verts} non-finite vertices")
+    }
+    if inv.faces == 0 {
+        return .Some("empty mesh (0 faces)")
+    }
+    if inv.non_manifold_edges > 0 {
+        return .Some("non-manifold mesh (NM=${inv.non_manifold_edges}, B=${inv.boundary_edges})")
+    }
+    if inv.boundary_edges > 0 || !inv.watertight {
+        return .Some("open mesh / not watertight (B=${inv.boundary_edges}, NM=${inv.non_manifold_edges})")
+    }
+    if !inv.consistent_winding {
+        return .Some("inconsistent face winding across shared edges")
+    }
+    if inv.volume <= 1e-15 || inv.compactness < MIN_COMPACTNESS {
+        return .Some("degenerate or zero-volume solid (vol=${scalpta.math.fmt_volume(inv.volume)})")
+    }
+    .None
+}
+
+pub fn MeshInvariants.is_strict_ok(inv: MeshInvariants) -> bool {
+    inv.strict_failure().is_none()
+}
+
+pub fn MeshInvariants.summary_line(inv: MeshInvariants, name: str) -> str {
+    let wt = if inv.watertight { "ok" } else { "OPEN" }
+    let vol_s = scalpta.math.fmt_volume(inv.volume)
+    let sx = scalpta.math.fmt_f64_trim(inv.size.x, 3)
+    let sy = scalpta.math.fmt_f64_trim(inv.size.y, 3)
+    let sz = scalpta.math.fmt_f64_trim(inv.size.z, 3)
+    let mn_x = scalpta.math.fmt_f64_trim(inv.bbox_min.x, 3)
+    let mn_y = scalpta.math.fmt_f64_trim(inv.bbox_min.y, 3)
+    let mn_z = scalpta.math.fmt_f64_trim(inv.bbox_min.z, 3)
+    let mx_x = scalpta.math.fmt_f64_trim(inv.bbox_max.x, 3)
+    let mx_y = scalpta.math.fmt_f64_trim(inv.bbox_max.y, 3)
+    let mx_z = scalpta.math.fmt_f64_trim(inv.bbox_max.z, 3)
+    "  $name: V=${inv.verts} F=${inv.faces} T=${inv.tris} g=${inv.genus} WT=$wt NM=${inv.non_manifold_edges} B=${inv.boundary_edges} vol=$vol_s size=($sx,$sy,$sz) bbox=[($mn_x,$mn_y,$mn_z)..($mx_x,$mx_y,$mx_z)]"
+}
+
+test "invariants on watertight unit cube" {
+    let m = scalpta.mesh.PolyMesh.new()
+    let v0 = m.add_vert(scalpta.math.Vec3.new(0.0, 0.0, 0.0))
+    let v1 = m.add_vert(scalpta.math.Vec3.new(1.0, 0.0, 0.0))
+    let v2 = m.add_vert(scalpta.math.Vec3.new(1.0, 1.0, 0.0))
+    let v3 = m.add_vert(scalpta.math.Vec3.new(0.0, 1.0, 0.0))
+    let v4 = m.add_vert(scalpta.math.Vec3.new(0.0, 0.0, 1.0))
+    let v5 = m.add_vert(scalpta.math.Vec3.new(1.0, 0.0, 1.0))
+    let v6 = m.add_vert(scalpta.math.Vec3.new(1.0, 1.0, 1.0))
+    let v7 = m.add_vert(scalpta.math.Vec3.new(0.0, 1.0, 1.0))
+    m.add_face(scalpta.mesh.Face.quad(v0, v3, v2, v1, "bottom"))
+    m.add_face(scalpta.mesh.Face.quad(v4, v5, v6, v7, "top"))
+    m.add_face(scalpta.mesh.Face.quad(v0, v1, v5, v4, "front"))
+    m.add_face(scalpta.mesh.Face.quad(v2, v3, v7, v6, "back"))
+    m.add_face(scalpta.mesh.Face.quad(v3, v0, v4, v7, "left"))
+    m.add_face(scalpta.mesh.Face.quad(v1, v2, v6, v5, "right"))
+
+    let inv = compute(m)
+    assert inv.verts == 8
+    assert inv.edges == 12
+    assert inv.faces == 6
+    assert inv.watertight
+    assert inv.consistent_winding
+    assert inv.non_manifold_edges == 0
+    assert inv.boundary_edges == 0
+    assert inv.components == 1
+    assert inv.euler == 2
+    assert inv.genus == 0
+    assert scalpta.math.abs_f64(inv.volume - 1.0) < 1e-12
+    assert scalpta.math.abs_f64(inv.surface_area - 6.0) < 1e-12
+    assert inv.is_strict_ok()
+}

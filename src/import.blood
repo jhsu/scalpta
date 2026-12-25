@@ -1,0 +1,766 @@
+namespace scalpta.import
+
+// Pure-Blood 3D & 2D mesh/profile importers:
+// STL (binary & ASCII), OBJ (multi-part, auto Y/Z up), GLB (glTF 2.0 binary),
+// PLY (ASCII & binary LE), OFF, 3MF (ZIP + XML), DXF (2D -> extruded 3D), SVG (2D -> extruded 3D).
+
+pub struct ImportError {
+    pub message: str
+}
+
+pub struct ImportedPart {
+    pub name: str
+    pub mesh: scalpta.mesh.PolyMesh
+}
+
+priv fn read_u16_le(d: [u8], off: u64) -> u16 {
+    d[off].to_u16() | (d[off + 1].to_u16() << 8)
+}
+
+priv fn read_u32_le(d: [u8], off: u64) -> u32 {
+    d[off].to_u32()
+        | (d[off + 1].to_u32() << 8)
+        | (d[off + 2].to_u32() << 16)
+        | (d[off + 3].to_u32() << 24)
+}
+
+priv fn read_f32_le(d: [u8], off: u64) -> f64 {
+    std.f32.from_bits(read_u32_le(d, off)).to_f64()
+}
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\r' || s.byte(i) == '\n') {
+            i += 1
+        }
+        let start = i
+        while i < n && s.byte(i) != ' ' && s.byte(i) != '\t' && s.byte(i) != '\r' && s.byte(i) != '\n' {
+            i += 1
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+/// Import binary or ASCII STL bytes.
+pub fn import_stl_bytes(raw: [u8]) -> scalpta.mesh.PolyMesh fails { ImportError } {
+    if raw.len() < 15 {
+        fail ImportError { message: "STL file too short" }
+    }
+    // Distinguish binary vs ASCII STL cleanly
+    let is_binary = false
+    if raw.len() >= 84 {
+        let tri_count = read_u32_le(raw, 80).to_u64()
+        if 84 + tri_count * 50 == raw.len() {
+            is_binary = true
+        }
+    }
+
+    let m = scalpta.mesh.PolyMesh.new()
+    if is_binary {
+        let tri_count = read_u32_le(raw, 80).to_u64()
+        for ti in 0..tri_count {
+            let off = 84 + ti * 50
+            let ax = read_f32_le(raw, off + 12)
+            let ay = read_f32_le(raw, off + 16)
+            let az = read_f32_le(raw, off + 20)
+            let bx = read_f32_le(raw, off + 24)
+            let by = read_f32_le(raw, off + 28)
+            let bz = read_f32_le(raw, off + 32)
+            let cx = read_f32_le(raw, off + 36)
+            let cy = read_f32_le(raw, off + 40)
+            let cz = read_f32_le(raw, off + 44)
+            let va = m.add_vert(scalpta.math.Vec3.new(ax, ay, az))
+            let vb = m.add_vert(scalpta.math.Vec3.new(bx, by, bz))
+            let vc = m.add_vert(scalpta.math.Vec3.new(cx, cy, cz))
+            m.add_face(scalpta.mesh.Face.tri(va, vb, vc, ""))
+        }
+        m.weld(1e-6)
+        return m
+    }
+
+    // ASCII STL
+    let text = std.text.from_utf8_slice(raw) catch {
+        _ => fail ImportError { message: "invalid UTF-8 in ASCII STL" }
+    }
+    let lines = text.lines()
+    let tri_verts: Vec<scalpta.math.Vec3> = []
+    for line in lines {
+        let toks = split_ws(line)
+        if toks.len() >= 4 && scalpta.units.to_ascii_lower(toks[0]) == "vertex" {
+            let x = std.num.parse_f64(toks[1]) catch { _ => 0.0 }
+            let y = std.num.parse_f64(toks[2]) catch { _ => 0.0 }
+            let z = std.num.parse_f64(toks[3]) catch { _ => 0.0 }
+            tri_verts.push(scalpta.math.Vec3.new(x, y, z))
+            if tri_verts.len() == 3 {
+                let va = m.add_vert(tri_verts[0])
+                let vb = m.add_vert(tri_verts[1])
+                let vc = m.add_vert(tri_verts[2])
+                m.add_face(scalpta.mesh.Face.tri(va, vb, vc, ""))
+                tri_verts = []
+            }
+        }
+    }
+    m.weld(1e-6)
+    m
+}
+
+/// Import Wavefront OBJ (preserving named `o`/`g` parts; optional Y-up -> Z-up conversion).
+pub fn import_obj_parts(raw: [u8], yup_override: Option<bool>) -> Vec<ImportedPart> fails { ImportError } {
+    let text = std.text.from_utf8_slice(raw) catch {
+        _ => fail ImportError { message: "invalid UTF-8 in OBJ" }
+    }
+    let lines = text.lines()
+    let all_verts: Vec<scalpta.math.Vec3> = []
+    let is_yup = yup_override ?? false
+    if yup_override.is_none() {
+        for line in lines {
+            let low = scalpta.units.to_ascii_lower(line.trim())
+            if low.contains("up: y") { is_yup = true; break }
+            if low.contains("up: z") { is_yup = false; break }
+        }
+    }
+
+    let parts: Vec<ImportedPart> = []
+    let cur_name = "mesh"
+    let cur_faces: Vec<Vec<u64>> = []
+
+    for line in lines {
+        let tr = line.trim()
+        if tr.is_empty() || tr.starts_with("#") { continue }
+        let toks = split_ws(tr)
+        if toks.is_empty() { continue }
+        let cmd = toks[0]
+        if cmd == "v" && toks.len() >= 4 {
+            let x = std.num.parse_f64(toks[1]) catch { _ => 0.0 }
+            let y = std.num.parse_f64(toks[2]) catch { _ => 0.0 }
+            let z = std.num.parse_f64(toks[3]) catch { _ => 0.0 }
+            if is_yup {
+                // Y-up -> Z-up: [x, -z, y]
+                all_verts.push(scalpta.math.Vec3.new(x, -z, y))
+            } else {
+                all_verts.push(scalpta.math.Vec3.new(x, y, z))
+            }
+        } else if (cmd == "o" || cmd == "g") && toks.len() >= 2 {
+            if !cur_faces.is_empty() {
+                parts.push(ImportedPart { name: cur_name.clone(), mesh: build_obj_part(all_verts, cur_faces) })
+                cur_faces = []
+            }
+            cur_name = toks[1].clone()
+        } else if cmd == "f" && toks.len() >= 4 {
+            let fv: Vec<u64> = []
+            let vc = all_verts.len().to_i64()
+            for k in 1..toks.len() {
+                let first_part = toks[k].split("/")[0]
+                let idx = std.num.parse_i64(first_part) catch { _ => 0i64 }
+                let resolved = if idx > 0 { idx - 1 } else if idx < 0 { vc + idx } else { -1 }
+                if resolved >= 0 && resolved < vc {
+                    fv.push(resolved.to_u64())
+                }
+            }
+            if fv.len() >= 3 {
+                cur_faces.push(move fv)
+            }
+        }
+    }
+    if !cur_faces.is_empty() {
+        parts.push(ImportedPart { name: cur_name.clone(), mesh: build_obj_part(all_verts, cur_faces) })
+    }
+    if parts.is_empty() {
+        fail ImportError { message: "OBJ contained no faces" }
+    }
+    parts
+}
+
+priv fn build_obj_part(all_verts: Vec<scalpta.math.Vec3>, faces: Vec<Vec<u64>>) -> scalpta.mesh.PolyMesh {
+    let m = scalpta.mesh.PolyMesh.new()
+    let remap: Map<u64, u64> = Map.new()
+    for fv in faces {
+        let local_fv: Vec<u64> = Vec.with_capacity(fv.len())
+        for vi in fv {
+            if remap.lookup(vi) is .Some(nv) {
+                local_fv.push(nv)
+            } else {
+                let nv = m.add_vert(all_verts[vi])
+                remap.insert(vi, nv)
+                local_fv.push(nv)
+            }
+        }
+        m.add_face(scalpta.mesh.Face.new(move local_fv, []))
+    }
+    m.weld(1e-7)
+    m
+}
+
+/// Import Geomview OFF/COFF/NOFF.
+pub fn import_off_bytes(raw: [u8]) -> scalpta.mesh.PolyMesh fails { ImportError } {
+    let text = std.text.from_utf8_slice(raw) catch {
+        _ => fail ImportError { message: "invalid UTF-8 in OFF" }
+    }
+    let lines = text.lines()
+    let clean_lines: Vec<str> = []
+    for line in lines {
+        let tr = line.trim()
+        if tr.is_empty() || tr.starts_with("#") { continue }
+        clean_lines.push(tr.clone())
+    }
+    if clean_lines.len() < 2 {
+        fail ImportError { message: "OFF file too short" }
+    }
+    let li: u64 = 0
+    if scalpta.units.to_ascii_lower(clean_lines[0]).ends_with("off") {
+        li = 1
+    }
+    let counts = split_ws(clean_lines[li])
+    if counts.len() < 2 {
+        fail ImportError { message: "invalid OFF header counts" }
+    }
+    let nv = std.num.parse_u64(counts[0]) catch { _ => fail ImportError { message: "bad OFF vertex count" } }
+    let nf = std.num.parse_u64(counts[1]) catch { _ => fail ImportError { message: "bad OFF face count" } }
+    li += 1
+    let m = scalpta.mesh.PolyMesh.new()
+    for _ in 0..nv {
+        if li >= clean_lines.len() { break }
+        let t = split_ws(clean_lines[li])
+        li += 1
+        if t.len() >= 3 {
+            let x = std.num.parse_f64(t[0]) catch { _ => 0.0 }
+            let y = std.num.parse_f64(t[1]) catch { _ => 0.0 }
+            let z = std.num.parse_f64(t[2]) catch { _ => 0.0 }
+            let _ = m.add_vert(scalpta.math.Vec3.new(x, y, z))
+        }
+    }
+    for _ in 0..nf {
+        if li >= clean_lines.len() { break }
+        let t = split_ws(clean_lines[li])
+        li += 1
+        if t.len() >= 4 {
+            let k = std.num.parse_u64(t[0]) catch { _ => 0u64 }
+            let fv: Vec<u64> = []
+            for j in 0..k {
+                if j + 1 < t.len() {
+                    let vi = std.num.parse_u64(t[j + 1]) catch { _ => 0u64 }
+                    if vi < m.verts.len() { fv.push(vi) }
+                }
+            }
+            if fv.len() >= 3 {
+                m.add_face(scalpta.mesh.Face.new(move fv, []))
+            }
+        }
+    }
+    m.weld(1e-7)
+    m
+}
+
+/// Import Stanford PLY (ASCII or binary little-endian).
+pub fn import_ply_bytes(raw: [u8]) -> scalpta.mesh.PolyMesh fails { ImportError } {
+    // Find "end_header\n"
+    let header_end: u64 = 0
+    let found = false
+    let n = raw.len()
+    for i in 0..n {
+        if i + 10 <= n && raw[i] == 'e' && raw[i + 1] == 'n' && raw[i + 2] == 'd'
+            && raw[i + 3] == '_' && raw[i + 4] == 'h' && raw[i + 5] == 'e'
+            && raw[i + 6] == 'a' && raw[i + 7] == 'd' && raw[i + 8] == 'e' && raw[i + 9] == 'r'
+        {
+            let j = i + 10
+            while j < n && raw[j] != '\n' { j += 1 }
+            if j < n { j += 1 }
+            header_end = j
+            found = true
+            break
+        }
+    }
+    if !found {
+        fail ImportError { message: "PLY missing end_header" }
+    }
+    let hdr_str = std.text.from_utf8_slice(raw[0..header_end]) catch {
+        _ => fail ImportError { message: "invalid PLY header" }
+    }
+    let is_ascii = true
+    let nv: u64 = 0
+    let nf: u64 = 0
+    let v_props: u64 = 0
+    let in_vert = false
+    for line in hdr_str.lines() {
+        let t = split_ws(line)
+        if t.len() >= 2 && t[0] == "format" && t[1] == "binary_little_endian" {
+            is_ascii = false
+        } else if t.len() >= 3 && t[0] == "element" && t[1] == "vertex" {
+            nv = std.num.parse_u64(t[2]) catch { _ => 0 }
+            in_vert = true
+        } else if t.len() >= 3 && t[0] == "element" && t[1] == "face" {
+            nf = std.num.parse_u64(t[2]) catch { _ => 0 }
+            in_vert = false
+        } else if t.len() >= 2 && t[0] == "property" && in_vert {
+            v_props += 1
+        }
+    }
+
+    let m = scalpta.mesh.PolyMesh.new()
+    if is_ascii {
+        let body = std.text.from_utf8_slice(raw[header_end..n]) catch {
+            _ => fail ImportError { message: "invalid ASCII PLY body" }
+        }
+        let lines = body.lines()
+        let li: u64 = 0
+        for _ in 0..nv {
+            if li >= lines.len() { break }
+            let t = split_ws(lines[li])
+            li += 1
+            if t.len() >= 3 {
+                let x = std.num.parse_f64(t[0]) catch { _ => 0.0 }
+                let y = std.num.parse_f64(t[1]) catch { _ => 0.0 }
+                let z = std.num.parse_f64(t[2]) catch { _ => 0.0 }
+                let _ = m.add_vert(scalpta.math.Vec3.new(x, y, z))
+            }
+        }
+        for _ in 0..nf {
+            if li >= lines.len() { break }
+            let t = split_ws(lines[li])
+            li += 1
+            if t.len() >= 4 {
+                let k = std.num.parse_u64(t[0]) catch { _ => 0 }
+                let fv: Vec<u64> = []
+                for j in 0..k {
+                    if j + 1 < t.len() {
+                        let vi = std.num.parse_u64(t[j + 1]) catch { _ => 0 }
+                        if vi < m.verts.len() { fv.push(vi) }
+                    }
+                }
+                if fv.len() >= 3 { m.add_face(scalpta.mesh.Face.new(move fv, [])) }
+            }
+        }
+    } else {
+        // Binary LE assuming float x, y, z (+ optional extra float props) and uchar+int32 face lists
+        let pos = header_end
+        let stride = if v_props >= 3 { v_props * 4 } else { 12 }
+        for _ in 0..nv {
+            if pos + 12 > n { break }
+            let x = read_f32_le(raw, pos)
+            let y = read_f32_le(raw, pos + 4)
+            let z = read_f32_le(raw, pos + 8)
+            let _ = m.add_vert(scalpta.math.Vec3.new(x, y, z))
+            pos += stride
+        }
+        for _ in 0..nf {
+            if pos >= n { break }
+            let k = raw[pos].to_u64()
+            pos += 1
+            let fv: Vec<u64> = []
+            for _ in 0..k {
+                if pos + 4 > n { break }
+                let vi = read_u32_le(raw, pos).to_u64()
+                pos += 4
+                if vi < m.verts.len() { fv.push(vi) }
+            }
+            if fv.len() >= 3 { m.add_face(scalpta.mesh.Face.new(move fv, [])) }
+        }
+    }
+    m.weld(1e-7)
+    m
+}
+
+/// Import Binary glTF 2.0 (`.glb`) using Blood's `std.json.Value` parser.
+pub fn import_glb_parts(
+    raw: [u8]
+    unit: scalpta.units.Unit
+    yup_override: Option<bool>
+) -> Vec<ImportedPart> fails { ImportError } {
+    if raw.len() < 20 || read_u32_le(raw, 0) != 0x46546C67u32 {
+        fail ImportError { message: "not a valid GLB file (missing glTF magic)" }
+    }
+    let json_len = read_u32_le(raw, 12).to_u64()
+    if 20 + json_len > raw.len() {
+        fail ImportError { message: "truncated GLB JSON chunk" }
+    }
+    let json_slice = raw[20..(20 + json_len)]
+    let bin_start = 20 + json_len
+    let bin_off: u64 = 0
+    let bin_len: u64 = 0
+    if bin_start + 8 <= raw.len() && read_u32_le(raw, bin_start + 4) == 0x004E4942u32 {
+        bin_len = read_u32_le(raw, bin_start).to_u64()
+        bin_off = bin_start + 8
+    }
+    if bin_off + bin_len > raw.len() {
+        fail ImportError { message: "truncated GLB BIN chunk" }
+    }
+    let bin = raw[bin_off..(bin_off + bin_len)]
+
+    let doc = std.json.Doc.parse_bytes(json_slice) catch {
+        _ => fail ImportError { message: "malformed GLB JSON chunk" }
+    }
+    let root = doc.root()
+    let bvs = root.get("bufferViews")
+    let accs = root.get("accessors")
+    let meshes_v = root.get("meshes")
+    let inv_scale = 1.0 / unit.meters_per_unit()
+    let is_yup = yup_override ?? true
+
+    let parts: Vec<ImportedPart> = []
+    if meshes_v is .Some(mv) && mv.is_array() {
+        for mi in 0..mv.len() {
+            if mv.at(mi) is .Some(mobj) {
+                let pname = if mobj.get("name") is .Some(nv) { nv.as_str() ?? "part_$mi" } else { "part_$mi" }
+                let mesh = scalpta.mesh.PolyMesh.new()
+                if mobj.get("primitives") is .Some(pv) && pv.is_array() {
+                    for pi in 0..pv.len() {
+                        if pv.at(pi) is .Some(prim) {
+                            let pos_acc_i: Option<u64> = if prim.get("attributes") is .Some(att) {
+                                if att.get("POSITION") is .Some(pa) { pa.as_u64() } else { .None }
+                            } else { .None }
+                            let idx_acc_i: Option<u64> = if prim.get("indices") is .Some(ia) {
+                                ia.as_u64()
+                            } else { .None }
+
+                            if pos_acc_i is .Some(pai) && accs is .Some(av) && bvs is .Some(bvv) {
+                                let v_base = mesh.verts.len()
+                                let p_info = read_accessor_meta(av, bvv, pai)
+                                if p_info is .Some((p_off, p_cnt, _)) {
+                                    for k in 0..p_cnt {
+                                        let o = p_off + k * 12
+                                        if o + 12 > bin.len() { break }
+                                        let x = read_f32_le(bin, o) * inv_scale
+                                        let y = read_f32_le(bin, o + 4) * inv_scale
+                                        let z = read_f32_le(bin, o + 8) * inv_scale
+                                        let pt = if is_yup {
+                                            scalpta.math.Vec3.new(x, -z, y)
+                                        } else {
+                                            scalpta.math.Vec3.new(x, y, z)
+                                        }
+                                        let _ = mesh.add_vert(pt)
+                                    }
+                                    if idx_acc_i is .Some(iai) {
+                                        if read_accessor_meta(av, bvv, iai) is .Some((i_off, i_cnt, i_ct)) {
+                                            let tri_n = i_cnt / 3
+                                            for ti in 0..tri_n {
+                                                let a = read_gltf_index(bin, i_off, i_ct, ti * 3) + v_base
+                                                let b = read_gltf_index(bin, i_off, i_ct, ti * 3 + 1) + v_base
+                                                let c = read_gltf_index(bin, i_off, i_ct, ti * 3 + 2) + v_base
+                                                if a < mesh.verts.len() && b < mesh.verts.len() && c < mesh.verts.len() {
+                                                    mesh.add_face(scalpta.mesh.Face.tri(a, b, c, ""))
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        let tri_n = p_cnt / 3
+                                        for ti in 0..tri_n {
+                                            mesh.add_face(scalpta.mesh.Face.tri(v_base + ti * 3, v_base + ti * 3 + 1, v_base + ti * 3 + 2, ""))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !mesh.faces.is_empty() {
+                    mesh.weld(1e-6)
+                    parts.push(ImportedPart { name: pname, mesh })
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        fail ImportError { message: "GLB contained no mesh primitives" }
+    }
+    parts
+}
+
+priv fn read_accessor_meta(
+    accs: std.json.DocNode
+    bvs: std.json.DocNode
+    idx: u64
+) -> Option<(u64, u64, u64)> {
+    if accs.is_array() && bvs.is_array() {
+        if accs.at(idx) is .Some(acc) {
+            let bv_i: Option<u64> = if acc.get("bufferView") is .Some(x) { x.as_u64() } else { .None }
+            let cnt: Option<u64> = if acc.get("count") is .Some(x) { x.as_u64() } else { .None }
+            let ct: Option<u64> = if acc.get("componentType") is .Some(x) { x.as_u64() } else { .None }
+            let a_off = if acc.get("byteOffset") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+            if bv_i is .Some(bi) && cnt is .Some(c) && ct is .Some(comp) {
+                if bvs.at(bi) is .Some(bv) {
+                    let b_off = if bv.get("byteOffset") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+                    return .Some((b_off + a_off, c, comp))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn read_gltf_index(bin: [u8], base: u64, comp_type: u64, k: u64) -> u64 {
+    if comp_type == 5123 {
+        let o = base + k * 2
+        if o + 2 <= bin.len() { read_u16_le(bin, o).to_u64() } else { 0 }
+    } else if comp_type == 5125 {
+        let o = base + k * 4
+        if o + 4 <= bin.len() { read_u32_le(bin, o).to_u64() } else { 0 }
+    } else if comp_type == 5121 {
+        let o = base + k
+        if o < bin.len() { bin[o].to_u64() } else { 0 }
+    } else {
+        0
+    }
+}
+
+/// Import 3MF (pure-Blood ZIP reader + XML `<vertex>`/`<triangle>` parser).
+pub fn import_3mf_bytes(raw: [u8]) -> scalpta.mesh.PolyMesh fails { ImportError } {
+    // Scan local file headers (0x04034B50) for `.model`
+    let pos: u64 = 0
+    let n = raw.len()
+    let model_xml: Option<str> = .None
+    while pos + 30 <= n {
+        if read_u32_le(raw, pos) != 0x04034B50u32 { break }
+        let method = read_u16_le(raw, pos + 8)
+        let comp_len = read_u32_le(raw, pos + 18).to_u64()
+        let name_len = read_u16_le(raw, pos + 26).to_u64()
+        let extra_len = read_u16_le(raw, pos + 28).to_u64()
+        let name_start = pos + 30
+        let data_start = name_start + name_len + extra_len
+        if data_start + comp_len > n { break }
+        let fname = std.text.from_utf8_slice(raw[name_start..(name_start + name_len)]) ?? ""
+        if scalpta.units.to_ascii_lower(fname).ends_with(".model") {
+            let payload = raw[data_start..(data_start + comp_len)]
+            if method == 0 {
+                model_xml = .Some(std.text.from_utf8_slice(payload) ?? "")
+            } else if method == 8 {
+                let inflated = std.compress.deflate.inflate_raw(payload, 64 * 1024 * 1024) catch {
+                    _ => fail ImportError { message: "failed to inflate 3MF model XML" }
+                }
+                model_xml = .Some(std.text.from_utf8(inflated) ?? "")
+            }
+            break
+        }
+        pos = data_start + comp_len
+    }
+    let .Some(xml) = model_xml else {
+        fail ImportError { message: "3MF archive missing .model entry" }
+    }
+    let m = scalpta.mesh.PolyMesh.new()
+    let cur: u64 = 0
+    let xlen = xml.len()
+    while cur < xlen {
+        let lt = xml.find_from("<", cur) catch { _ => break }
+        let gt = xml.find_from(">", lt) catch { _ => break }
+        let tag = xml[(lt + 1)..gt].clone()
+        cur = gt + 1
+        if tag.starts_with("vertex ") {
+            let vx = parse_xml_attr_f64(tag, "x")
+            let vy = parse_xml_attr_f64(tag, "y")
+            let vz = parse_xml_attr_f64(tag, "z")
+            let _ = m.add_vert(scalpta.math.Vec3.new(vx, vy, vz))
+        } else if tag.starts_with("triangle ") {
+            let v1 = parse_xml_attr_u64(tag, "v1")
+            let v2 = parse_xml_attr_u64(tag, "v2")
+            let v3 = parse_xml_attr_u64(tag, "v3")
+            if v1 < m.verts.len() && v2 < m.verts.len() && v3 < m.verts.len() {
+                m.add_face(scalpta.mesh.Face.tri(v1, v2, v3, ""))
+            }
+        }
+    }
+    m.weld(1e-7)
+    m
+}
+
+priv fn parse_xml_attr_str(tag: str, key: str) -> Option<str> {
+    let needle = "$key=\""
+    let pos = tag.find(needle) catch { _ => return .None }
+    let start = pos + needle.len()
+    let end = tag.find_from("\"", start) catch { _ => return .None }
+    .Some(tag[start..end].clone())
+}
+
+priv fn parse_xml_attr_f64(tag: str, key: str) -> f64 {
+    if parse_xml_attr_str(tag, key) is .Some(v) {
+        std.num.parse_f64(v.trim()) ?? 0.0
+    } else {
+        0.0
+    }
+}
+
+priv fn parse_xml_attr_u64(tag: str, key: str) -> u64 {
+    if parse_xml_attr_str(tag, key) is .Some(v) {
+        std.num.parse_u64(v.trim()) ?? 0
+    } else {
+        0
+    }
+}
+
+/// Import 2D DXF (`LWPOLYLINE`, `CIRCLE`) and extrude along Z to `depth`.
+pub fn import_dxf_extrude(raw: [u8], depth: f64) -> scalpta.mesh.PolyMesh fails { ImportError } {
+    let text = std.text.from_utf8_slice(raw) catch {
+        _ => fail ImportError { message: "invalid UTF-8 in DXF" }
+    }
+    let lines = text.lines()
+    let loops: Vec<Vec<scalpta.math.Vec2>> = []
+    let i: u64 = 0
+    while i + 1 < lines.len() {
+        let code = lines[i].trim()
+        let val = lines[i + 1].trim()
+        i += 2
+        if code == "0" && val == "LWPOLYLINE" {
+            let pts: Vec<scalpta.math.Vec2> = []
+            let cur_x: Option<f64> = .None
+            while i + 1 < lines.len() {
+                let c = lines[i].trim()
+                let v = lines[i + 1].trim()
+                if c == "0" { break }
+                i += 2
+                if c == "10" {
+                    cur_x = .Some(std.num.parse_f64(v) ?? 0.0)
+                } else if c == "20" && cur_x is .Some(x) {
+                    let y = std.num.parse_f64(v) ?? 0.0
+                    pts.push(scalpta.math.Vec2.new(x, y))
+                    cur_x = .None
+                }
+            }
+            if pts.len() >= 3 { loops.push(move pts) }
+        } else if code == "0" && val == "CIRCLE" {
+            let cx: f64 = 0.0
+            let cy: f64 = 0.0
+            let r: f64 = 0.0
+            while i + 1 < lines.len() {
+                let c = lines[i].trim()
+                let v = lines[i + 1].trim()
+                if c == "0" { break }
+                i += 2
+                if c == "10" { cx = std.num.parse_f64(v) ?? 0.0 }
+                else if c == "20" { cy = std.num.parse_f64(v) ?? 0.0 }
+                else if c == "40" { r = std.num.parse_f64(v) ?? 0.0 }
+            }
+            if r > 1e-9 {
+                let reg = scalpta.sketch2d.circle2d(r, cx, cy, 32)
+                loops.push(reg.loops[0].clone())
+            }
+        }
+    }
+    if loops.is_empty() {
+        fail ImportError { message: "DXF contained no closed 2D loops" }
+    }
+    let reg = nest_2d_loops(loops)
+    scalpta.sketch2d.extrude_region_2d(reg, 0.0, depth)
+}
+
+/// Import 2D SVG shapes (`<rect>`, `<circle>`, `<ellipse>`, `<polygon>`) and extrude along Z.
+pub fn import_svg_extrude(raw: [u8], depth: f64) -> scalpta.mesh.PolyMesh fails { ImportError } {
+    let xml = std.text.from_utf8_slice(raw) catch {
+        _ => fail ImportError { message: "invalid UTF-8 in SVG" }
+    }
+    let loops: Vec<Vec<scalpta.math.Vec2>> = []
+    let cur: u64 = 0
+    while cur < xml.len() {
+        let lt = xml.find_from("<", cur) catch { _ => break }
+        let gt = xml.find_from(">", lt) catch { _ => break }
+        let tag = xml[(lt + 1)..gt].clone()
+        cur = gt + 1
+        if tag.starts_with("rect ") {
+            let x = parse_xml_attr_f64(tag, "x")
+            let y = parse_xml_attr_f64(tag, "y")
+            let w = parse_xml_attr_f64(tag, "width")
+            let h = parse_xml_attr_f64(tag, "height")
+            if w > 1e-9 && h > 1e-9 {
+                loops.push([
+                    scalpta.math.Vec2.new(x, -y - h),
+                    scalpta.math.Vec2.new(x + w, -y - h),
+                    scalpta.math.Vec2.new(x + w, -y),
+                    scalpta.math.Vec2.new(x, -y)
+                ])
+            }
+        } else if tag.starts_with("circle ") {
+            let cx = parse_xml_attr_f64(tag, "cx")
+            let cy = parse_xml_attr_f64(tag, "cy")
+            let r = parse_xml_attr_f64(tag, "r")
+            if r > 1e-9 {
+                let reg = scalpta.sketch2d.circle2d(r, cx, -cy, 32)
+                loops.push(reg.loops[0].clone())
+            }
+        } else if tag.starts_with("ellipse ") {
+            let cx = parse_xml_attr_f64(tag, "cx")
+            let cy = parse_xml_attr_f64(tag, "cy")
+            let rx = parse_xml_attr_f64(tag, "rx")
+            let ry = parse_xml_attr_f64(tag, "ry")
+            if rx > 1e-9 && ry > 1e-9 {
+                let reg = scalpta.sketch2d.ellipse2d(rx, ry, cx, -cy, 32)
+                loops.push(reg.loops[0].clone())
+            }
+        } else if tag.starts_with("polygon ") {
+            if parse_xml_attr_str(tag, "points") is .Some(ps) {
+                let clean = ps.replace(",", " ")
+                let toks = split_ws(clean)
+                let pts: Vec<scalpta.math.Vec2> = []
+                let k: u64 = 0
+                while k + 1 < toks.len() {
+                    let x = std.num.parse_f64(toks[k]) ?? 0.0
+                    let y = std.num.parse_f64(toks[k + 1]) ?? 0.0
+                    pts.push(scalpta.math.Vec2.new(x, -y))
+                    k += 2
+                }
+                if pts.len() >= 3 { loops.push(move pts) }
+            }
+        }
+    }
+    if loops.is_empty() {
+        fail ImportError { message: "SVG contained no supported 2D profile shapes" }
+    }
+    let reg = nest_2d_loops(loops)
+    scalpta.sketch2d.extrude_region_2d(reg, 0.0, depth)
+}
+
+/// Automatically orient nested 2D loops (even nesting depth = CCW outer, odd depth = CW hole).
+priv fn nest_2d_loops(raw_loops: Vec<Vec<scalpta.math.Vec2>>) -> scalpta.sketch2d.Region2d {
+    let out: Vec<Vec<scalpta.math.Vec2>> = []
+    for i in 0..raw_loops.len() {
+        let lp = scalpta.sketch2d.clean_loop(raw_loops[i])
+        if lp.len() < 3 { continue }
+        let depth: u64 = 0
+        let sample = lp[0]
+        for j in 0..raw_loops.len() {
+            if i != j && scalpta.sketch2d.point_in_loop_2d(sample, raw_loops[j]) {
+                depth += 1
+            }
+        }
+        let area = scalpta.sketch2d.signed_area_2d(lp)
+        let want_ccw = (depth % 2) == 0
+        if (want_ccw && area < 0.0) || (!want_ccw && area > 0.0) {
+            lp.reverse()
+        }
+        out.push(move lp)
+    }
+    scalpta.sketch2d.Region2d { loops: out }
+}
+
+test "round-trip glb, stl, obj, 3mf, ply, off" {
+    let b = scalpta.primitives.make_box(4.0, 2.0, 1.0)
+
+    let glb = scalpta.export.write_glb_bytes(["box"], [b.clone()], .Meter, .Origin, 35.0)
+    let gp = import_glb_parts(glb.view_of(), .Meter, .None)?
+    assert gp.len() == 1
+    let ig = scalpta.invariants.compute(gp[0].mesh)
+    assert ig.is_strict_ok() && scalpta.math.abs_f64(ig.volume - 8.0) < 1e-4
+
+    let stl = scalpta.export.write_stl_binary([b.clone()])
+    let sm = import_stl_bytes(stl.view_of())?
+    let ist = scalpta.invariants.compute(sm)
+    assert ist.is_strict_ok() && scalpta.math.abs_f64(ist.volume - 8.0) < 1e-4
+
+    let obj = scalpta.export.write_obj_bytes(["box"], [b.clone()])
+    let op = import_obj_parts(obj.view_of(), .None)?
+    assert op.len() == 1 && scalpta.math.abs_f64(scalpta.invariants.compute(op[0].mesh).volume - 8.0) < 1e-4
+
+    let mf3 = scalpta.export.write_3mf_bytes(["box"], [b.clone()], .Millimeter)
+    let m3 = import_3mf_bytes(mf3.view_of())?
+    assert scalpta.invariants.compute(m3).is_strict_ok()
+
+    let ply = scalpta.export.write_ply_bytes([b.clone()], false)
+    let pm = import_ply_bytes(ply.view_of())?
+    assert scalpta.invariants.compute(pm).is_strict_ok()
+
+    let off = scalpta.export.write_off_bytes([b.clone()])
+    let om = import_off_bytes(off.view_of())?
+    assert scalpta.invariants.compute(om).is_strict_ok()
+}

@@ -1,0 +1,858 @@
+namespace scalpta.boolean
+
+// Polyhedral CSG boolean kernel (Union, Difference, Intersection) with localized plane-splitting,
+// T-junction repair, Generalized Winding Number classification, coplanar tie-breaking,
+// perturbation retry ladder, and C1 smooth SDF booleans via Marching Tetrahedra.
+
+@derive(Copy, Eq, Show)
+pub enum BoolOp {
+    Union
+    Difference
+    Intersection
+}
+
+@derive(Copy, Eq, Show)
+pub enum SmoothBoolOp {
+    Add
+    Cut
+    Intersect
+}
+
+pub struct BooleanResult {
+    pub mesh: scalpta.mesh.PolyMesh
+    pub approximate: bool
+    pub max_shift: f64
+}
+
+pub struct Tri {
+    pub a: scalpta.math.Vec3
+    pub b: scalpta.math.Vec3
+    pub c: scalpta.math.Vec3
+    pub mat_id: u64
+    pub op_id: u64
+    pub tags: Vec<str>
+}
+
+priv fn tri_normal(t: Tri) -> scalpta.math.Vec3 {
+    t.b.sub(t.a).cross(t.c.sub(t.a)).normalized()
+}
+
+priv fn tri_area(t: Tri) -> f64 {
+    0.5 * t.b.sub(t.a).cross(t.c.sub(t.a)).len()
+}
+
+priv fn tri_aabb(t: Tri) -> scalpta.math.Aabb {
+    let bb = scalpta.math.Aabb.empty()
+    bb.include(t.a)
+    bb.include(t.b)
+    bb.include(t.c)
+    bb
+}
+
+priv fn mesh_to_tris(m: scalpta.mesh.PolyMesh, mat_offset: u64) -> Vec<Tri> {
+    let out: Vec<Tri> = Vec.with_capacity(m.faces.len() * 2)
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let indices = scalpta.mesh.triangulate_face_indices(m, fi)
+        for idx in indices {
+            let (ia, ib, ic) = idx
+            let a = m.verts[ia]
+            let b = m.verts[ib]
+            let c = m.verts[ic]
+            if 0.5 * b.sub(a).cross(c.sub(a)).len() > 1e-13 {
+                out.push(Tri {
+                    a, b, c
+                    mat_id: f.material_id + mat_offset
+                    op_id: f.op_id
+                    tags: f.tags.clone()
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Split triangle `t` by plane `(plane_p, plane_n)` ONLY if `t` strictly straddles the plane.
+/// Appends resulting 1..3 triangles to `out`.
+priv fn split_tri_by_plane(
+    t: Tri
+    plane_p: scalpta.math.Vec3
+    plane_n: scalpta.math.Vec3
+    eps: f64
+    mut out: Vec<Tri>
+) {
+    let da = t.a.sub(plane_p).dot(plane_n)
+    let db = t.b.sub(plane_p).dot(plane_n)
+    let dc = t.c.sub(plane_p).dot(plane_n)
+
+    let sa = if da > eps { 1i64 } else if da < -eps { -1i64 } else { 0i64 }
+    let sb = if db > eps { 1i64 } else if db < -eps { -1i64 } else { 0i64 }
+    let sc = if dc > eps { 1i64 } else if dc < -eps { -1i64 } else { 0i64 }
+
+    let has_pos = sa > 0 || sb > 0 || sc > 0
+    let has_neg = sa < 0 || sb < 0 || sc < 0
+    if !has_pos || !has_neg {
+        out.push(t.clone())
+        return
+    }
+
+    // Build positive and negative clipped polygons (each has 3 or 4 vertices)
+    let pts = [t.a, t.b, t.c]
+    let ds = [da, db, dc]
+    let ss = [sa, sb, sc]
+
+    let pos_poly: Vec<scalpta.math.Vec3> = []
+    let neg_poly: Vec<scalpta.math.Vec3> = []
+
+    for i in 0..3 {
+        let j = (i + 1) % 3
+        let pi = pts[i]
+        let pj = pts[j]
+        let si = ss[i]
+        let sj = ss[j]
+        if si >= 0 { pos_poly.push(pi) }
+        if si <= 0 { neg_poly.push(pi) }
+        if (si > 0 && sj < 0) || (si < 0 && sj > 0) {
+            let frac = ds[i] / (ds[i] - ds[j])
+            let ix = pi.lerp(pj, frac)
+            pos_poly.push(ix)
+            neg_poly.push(ix)
+        }
+    }
+
+    emit_poly_as_tris(pos_poly, t.mat_id, t.op_id, t.tags, mut out)
+    emit_poly_as_tris(neg_poly, t.mat_id, t.op_id, t.tags, mut out)
+}
+
+priv fn emit_poly_as_tris(
+    poly: Vec<scalpta.math.Vec3>
+    mat_id: u64
+    op_id: u64
+    tags: Vec<str>
+    mut out: Vec<Tri>
+) {
+    if poly.len() < 3 { return }
+    for i in 1..(poly.len() - 1) {
+        let nt = Tri {
+            a: poly[0]
+            b: poly[i]
+            c: poly[i + 1]
+            mat_id
+            op_id
+            tags: tags.clone()
+        }
+        if tri_area(nt) > 1e-13 {
+            out.push(move nt)
+        }
+    }
+}
+
+/// Check if triangle `a` and triangle `b` potentially cross (each straddles or touches the other's plane).
+priv fn tris_planes_cross(a: Tri, b: Tri, eps: f64) -> bool {
+    let nb = tri_normal(b)
+    if nb.len_sq() < 1e-12 { return false }
+    let da0 = a.a.sub(b.a).dot(nb)
+    let da1 = a.b.sub(b.a).dot(nb)
+    let da2 = a.c.sub(b.a).dot(nb)
+    if (da0 > eps && da1 > eps && da2 > eps) || (da0 < -eps && da1 < -eps && da2 < -eps) {
+        return false
+    }
+    let na = tri_normal(a)
+    if na.len_sq() < 1e-12 { return false }
+    let db0 = b.a.sub(a.a).dot(na)
+    let db1 = b.b.sub(a.a).dot(na)
+    let db2 = b.c.sub(a.a).dot(na)
+    if (db0 > eps && db1 > eps && db2 > eps) || (db0 < -eps && db1 < -eps && db2 < -eps) {
+        return false
+    }
+    true
+}
+
+/// Split all triangles of `subject` that overlap `clip_tris` by the planes of intersecting `clip_tris`.
+priv fn split_mesh_against(
+    subject: Vec<Tri>
+    clip_tris: Vec<Tri>
+    clip_aabb: scalpta.math.Aabb
+    eps: f64
+) -> Vec<Tri> {
+    let clip_bbs: Vec<scalpta.math.Aabb> = Vec.with_capacity(clip_tris.len())
+    let clip_ns: Vec<scalpta.math.Vec3> = Vec.with_capacity(clip_tris.len())
+    for ct in clip_tris {
+        clip_bbs.push(tri_aabb(ct))
+        clip_ns.push(tri_normal(ct))
+    }
+
+    let result: Vec<Tri> = Vec.with_capacity(subject.len() * 2)
+    for st in subject {
+        let sbb = tri_aabb(st)
+        if !sbb.overlaps(clip_aabb, eps) {
+            result.push(st.clone())
+            continue
+        }
+        // Gather unique cutter planes whose triangles overlap st
+        let frags: Vec<Tri> = [st.clone()]
+        for ci in 0..clip_tris.len() {
+            if !sbb.overlaps(clip_bbs[ci], eps) { continue }
+            let ct = clip_tris[ci]
+            let cn = clip_ns[ci]
+            if cn.len_sq() < 1e-12 { continue }
+            let next_frags: Vec<Tri> = Vec.with_capacity(frags.len())
+            for fr in frags {
+                let fbb = tri_aabb(fr)
+                if fbb.overlaps(clip_bbs[ci], eps) && tris_planes_cross(fr, ct, eps) {
+                    split_tri_by_plane(fr, ct.a, cn, eps, mut next_frags)
+                } else {
+                    next_frags.push(fr.clone())
+                }
+            }
+            frags = next_frags
+            if frags.len() > 2048 { break }
+        }
+        for fr in frags {
+            result.push(fr.clone())
+        }
+    }
+    result
+}
+
+/// Classification of a fragment triangle `t` relative to `other_tris`:
+/// returns (state, coplanar_same_dir):
+///   state = 1 (inside), -1 (outside), 0 (coplanar with some face of other)
+priv fn classify_tri_against(
+    t: Tri
+    other_tris: Vec<Tri>
+    other_bbs: Vec<scalpta.math.Aabb>
+    other_aabb: scalpta.math.Aabb
+    eps: f64
+) -> (i64, bool) {
+    let c = t.a.add(t.b).add(t.c).div(3.0)
+    if !other_aabb.overlaps(scalpta.math.Aabb { min: c, max: c }, eps * 10.0) {
+        return (-1, false)
+    }
+    let tn = tri_normal(t)
+
+    // Check coplanar overlap first
+    for i in 0..other_tris.len() {
+        let bb = other_bbs[i]
+        if c.x < bb.min.x - eps || c.x > bb.max.x + eps
+            || c.y < bb.min.y - eps || c.y > bb.max.y + eps
+            || c.z < bb.min.z - eps || c.z > bb.max.z + eps
+        {
+            continue
+        }
+        let ot = other_tris[i]
+        let on = tri_normal(ot)
+        let dot_n = tn.dot(on)
+        if scalpta.math.abs_f64(dot_n) > 0.9999 {
+            let dist_p = scalpta.math.abs_f64(c.sub(ot.a).dot(on))
+            if dist_p <= eps * 10.0 {
+                // Check if c lies inside triangle ot
+                let q = scalpta.spatial.closest_point_on_tri(c, ot.a, ot.b, ot.c)
+                if q.dist(c) <= eps * 10.0 {
+                    return (0, dot_n > 0.0)
+                }
+            }
+        }
+    }
+
+    // Generalized solid angle (winding number) test at centroid c
+    let omega: f64 = 0.0
+    for i in 0..other_tris.len() {
+        let ot = other_tris[i]
+        let a = ot.a.sub(c)
+        let b = ot.b.sub(c)
+        let d = ot.c.sub(c)
+        let la = a.len()
+        let lb = b.len()
+        let ld = d.len()
+        if la < 1e-12 || lb < 1e-12 || ld < 1e-12 {
+            continue
+        }
+        let num = a.dot(b.cross(d))
+        let den = la * lb * ld + a.dot(b) * ld + b.dot(d) * la + d.dot(a) * lb
+        omega += 2.0 * std.f64.atan2(num, den)
+    }
+    let wn = omega / (4.0 * scalpta.math.PI)
+    if wn > 0.5 { (1, false) } else { (-1, false) }
+}
+
+/// Split any triangle edge that has another mesh vertex lying strictly on its interior (T-junction repair).
+priv fn repair_t_junctions(mut m: scalpta.mesh.PolyMesh, tol: f64) {
+    let max_passes: u64 = 32
+    for _ in 0..max_passes {
+        // Build vertex spatial grid for fast edge-vertex lookup
+        let inv = 1.0 / scalpta.math.max_f64(tol * 20.0, 1e-5)
+        let split_any = false
+        let next_faces: Vec<scalpta.mesh.Face> = Vec.with_capacity(m.faces.len())
+
+        // Precompute vertex AABB bounds
+        let vcount = m.verts.len()
+        for fi in 0..m.faces.len() {
+            let f = m.faces[fi]
+            if f.verts.len() != 3 {
+                next_faces.push(f.clone())
+                continue
+            }
+            let va = f.verts[0]
+            let vb = f.verts[1]
+            let vc = f.verts[2]
+            let pa = m.verts[va]
+            let pb = m.verts[vb]
+            let pc = m.verts[vc]
+            let fbb = scalpta.math.Aabb.empty()
+            fbb.include(pa)
+            fbb.include(pb)
+            fbb.include(pc)
+            let pad_bb = fbb.expanded(tol * 2.0)
+
+            // Look for a vertex strictly on one of the 3 edges
+            let split_edge: u64 = 99
+            let split_vid: u64 = 0
+            for vi in 0..vcount {
+                if vi == va || vi == vb || vi == vc { continue }
+                let p = m.verts[vi]
+                if p.x < pad_bb.min.x || p.x > pad_bb.max.x
+                    || p.y < pad_bb.min.y || p.y > pad_bb.max.y
+                    || p.z < pad_bb.min.z || p.z > pad_bb.max.z
+                {
+                    continue
+                }
+                if point_on_seg_interior(p, pa, pb, tol) {
+                    split_edge = 0
+                    split_vid = vi
+                    break
+                }
+                if point_on_seg_interior(p, pb, pc, tol) {
+                    split_edge = 1
+                    split_vid = vi
+                    break
+                }
+                if point_on_seg_interior(p, pc, pa, tol) {
+                    split_edge = 2
+                    split_vid = vi
+                    break
+                }
+            }
+
+            if split_edge == 0 {
+                split_any = true
+                next_faces.push(scalpta.mesh.Face { verts: [va, split_vid, vc], tags: f.tags.clone(), material_id: f.material_id, op_id: f.op_id, uvs: [] })
+                next_faces.push(scalpta.mesh.Face { verts: [split_vid, vb, vc], tags: f.tags.clone(), material_id: f.material_id, op_id: f.op_id, uvs: [] })
+            } else if split_edge == 1 {
+                split_any = true
+                next_faces.push(scalpta.mesh.Face { verts: [va, vb, split_vid], tags: f.tags.clone(), material_id: f.material_id, op_id: f.op_id, uvs: [] })
+                next_faces.push(scalpta.mesh.Face { verts: [va, split_vid, vc], tags: f.tags.clone(), material_id: f.material_id, op_id: f.op_id, uvs: [] })
+            } else if split_edge == 2 {
+                split_any = true
+                next_faces.push(scalpta.mesh.Face { verts: [va, vb, split_vid], tags: f.tags.clone(), material_id: f.material_id, op_id: f.op_id, uvs: [] })
+                next_faces.push(scalpta.mesh.Face { verts: [vb, vc, split_vid], tags: f.tags.clone(), material_id: f.material_id, op_id: f.op_id, uvs: [] })
+            } else {
+                next_faces.push(f.clone())
+            }
+        }
+        m.faces = next_faces
+        let _ = inv
+        if !split_any { break }
+    }
+}
+
+priv fn point_on_seg_interior(p: scalpta.math.Vec3, a: scalpta.math.Vec3, b: scalpta.math.Vec3, tol: f64) -> bool {
+    let ab = b.sub(a)
+    let len_sq = ab.len_sq()
+    if len_sq < 1e-16 { return false }
+    let t = p.sub(a).dot(ab) / len_sq
+    if t <= 1e-9 || t >= 1.0 - 1e-9 { return false }
+    let proj = a.add(ab.scale(t))
+    proj.dist(p) <= tol
+}
+
+/// Remove exact duplicate or opposing-winding duplicate triangles after welding.
+priv fn deduplicate_faces(mut m: scalpta.mesh.PolyMesh) {
+    let seen: Map<(u64, u64, u64), u64> = Map.new()
+    let kept: Vec<scalpta.mesh.Face> = []
+    for f in m.faces {
+        if f.verts.len() != 3 {
+            kept.push(f.clone())
+            continue
+        }
+        let a = f.verts[0]
+        let b = f.verts[1]
+        let c = f.verts[2]
+        if a == b || b == c || c == a { continue }
+        let mn = if a <= b && a <= c { a } else if b <= c { b } else { c }
+        let mx = if a >= b && a >= c { a } else if b >= c { b } else { c }
+        let md = a + b + c - mn - mx
+        let key = (mn, md, mx)
+        if seen.contains(key) { continue }
+        seen.insert(key, 1)
+        kept.push(f.clone())
+    }
+    m.faces = kept
+}
+
+priv fn boolean_attempt(
+    a_mesh: scalpta.mesh.PolyMesh
+    b_mesh: scalpta.mesh.PolyMesh
+    op: BoolOp
+    op_id: u64
+) -> scalpta.mesh.PolyMesh {
+    let bba = a_mesh.aabb()
+    let bbb = b_mesh.aabb()
+    let joint = bba
+    joint.include_aabb(bbb)
+    let diag = scalpta.math.max_f64(joint.diag(), 1.0)
+    let eps = diag * 1e-9
+    let weld_tol = diag * 1e-7
+
+    // Build combined materials
+    let out = scalpta.mesh.PolyMesh.new()
+    out.materials = a_mesh.materials.clone()
+    let mat_offset = out.materials.len()
+    for bm in b_mesh.materials {
+        out.materials.push(bm.clone())
+    }
+    out.smooth_angle_deg = a_mesh.smooth_angle_deg
+    out.smooth_explicit = a_mesh.smooth_explicit
+    out.pivot = a_mesh.pivot
+    out.group = a_mesh.group.clone()
+
+    let tris_a = mesh_to_tris(a_mesh, 0)
+    let tris_b = mesh_to_tris(b_mesh, mat_offset)
+
+    let bbs_a: Vec<scalpta.math.Aabb> = Vec.with_capacity(tris_a.len())
+    for t in tris_a { bbs_a.push(tri_aabb(t)) }
+    let bbs_b: Vec<scalpta.math.Aabb> = Vec.with_capacity(tris_b.len())
+    for t in tris_b { bbs_b.push(tri_aabb(t)) }
+
+    let split_a = split_mesh_against(tris_a, tris_b, bbb, eps)
+    let split_b = split_mesh_against(tris_b, tris_a, bba, eps)
+
+    // Classify and emit kept fragments from A
+    for fa in split_a {
+        let (st, same_dir) = classify_tri_against(fa, tris_b, bbs_b, bbb, eps)
+        let keep = match op {
+            .Union => st < 0 || (st == 0 && same_dir)
+            .Difference => st < 0 || (st == 0 && !same_dir)
+            .Intersection => st > 0 || (st == 0 && same_dir)
+        }
+        if keep {
+            let va = out.add_vert(fa.a)
+            let vb = out.add_vert(fa.b)
+            let vc = out.add_vert(fa.c)
+            let nf = scalpta.mesh.Face {
+                verts: [va, vb, vc]
+                tags: fa.tags.clone()
+                material_id: fa.mat_id
+                op_id: fa.op_id
+                uvs: []
+            }
+            out.add_face(move nf)
+        }
+    }
+
+    // Classify and emit kept fragments from B
+    for fb in split_b {
+        let (st, _) = classify_tri_against(fb, tris_a, bbs_a, bba, eps)
+        let keep = match op {
+            .Union => st < 0
+            .Difference => st > 0
+            .Intersection => st > 0
+        }
+        if keep {
+            let va = out.add_vert(fb.a)
+            let vb = out.add_vert(fb.b)
+            let vc = out.add_vert(fb.c)
+            let ftags = fb.tags.clone()
+            if op is .Difference {
+                // Reverse winding for subtracted cavity walls
+                let nf = scalpta.mesh.Face {
+                    verts: [va, vc, vb]
+                    tags: ftags
+                    material_id: fb.mat_id
+                    op_id
+                    uvs: []
+                }
+                nf.add_tag("cut")
+                out.add_face(move nf)
+            } else {
+                let nf = scalpta.mesh.Face {
+                    verts: [va, vb, vc]
+                    tags: ftags
+                    material_id: fb.mat_id
+                    op_id
+                    uvs: []
+                }
+                out.add_face(move nf)
+            }
+        }
+    }
+
+    out.weld(weld_tol)
+    deduplicate_faces(mut out)
+    repair_t_junctions(mut out, weld_tol * 2.0)
+    out.weld(weld_tol)
+    deduplicate_faces(mut out)
+    out
+}
+
+/// Execute CSG boolean operation (`Union`, `Difference`, `Intersection`) with automatic
+/// disjoint fast-path and perturbation retry ladder if an exact grazing run fails manifold checks.
+pub fn boolean_op(
+    a_mesh: scalpta.mesh.PolyMesh
+    b_mesh: scalpta.mesh.PolyMesh
+    op: BoolOp
+    op_id: u64
+) -> BooleanResult {
+    let bba = a_mesh.aabb()
+    let bbb = b_mesh.aabb()
+    if !bba.is_valid() {
+        return match op {
+            .Union => BooleanResult { mesh: b_mesh.clone(), approximate: false, max_shift: 0.0 }
+            .Difference | .Intersection => BooleanResult { mesh: scalpta.mesh.PolyMesh.new(), approximate: false, max_shift: 0.0 }
+        }
+    }
+    if !bbb.is_valid() {
+        return match op {
+            .Union | .Difference => BooleanResult { mesh: a_mesh.clone(), approximate: false, max_shift: 0.0 }
+            .Intersection => BooleanResult { mesh: scalpta.mesh.PolyMesh.new(), approximate: false, max_shift: 0.0 }
+        }
+    }
+
+    // Disjoint fast-path
+    if !bba.overlaps(bbb, 1e-7) {
+        return match op {
+            .Union => {
+                let res = a_mesh.clone()
+                res.merge_from(b_mesh)
+                res.expected_shells = a_mesh.expected_shells + b_mesh.expected_shells
+                BooleanResult { mesh: res, approximate: false, max_shift: 0.0 }
+            }
+            .Difference => BooleanResult { mesh: a_mesh.clone(), approximate: false, max_shift: 0.0 }
+            .Intersection => BooleanResult { mesh: scalpta.mesh.PolyMesh.new(), approximate: false, max_shift: 0.0 }
+        }
+    }
+
+    let exact = boolean_attempt(a_mesh, b_mesh, op, op_id)
+    if scalpta.invariants.compute(exact).is_strict_ok() {
+        return BooleanResult { mesh: exact, approximate: false, max_shift: 0.0 }
+    }
+
+    // Perturbation retry ladder for grazing/coplanar edge cases
+    let joint = bba
+    joint.include_aabb(bbb)
+    let diag = scalpta.math.max_f64(joint.diag(), 1.0)
+    let nudges: [(f64, f64, f64, f64); 4] = [
+        (1.0, 1.37, 1.73, 1e-5),
+        (-1.13, 1.49, -1.61, 2e-5),
+        (1.71, -1.23, 1.31, 5e-5),
+        (-1.39, -1.67, 1.19, 1e-4)
+    ]
+    for nudge in nudges {
+        let (nx, ny, nz, mag) = nudge
+        let dx = nx * mag * diag
+        let dy = ny * mag * diag
+        let dz = nz * mag * diag
+        let b_shift = b_mesh.clone()
+        b_shift.translate(dx, dy, dz)
+        let cand = boolean_attempt(a_mesh, b_shift, op, op_id)
+        if scalpta.invariants.compute(cand).is_strict_ok() {
+            let shift = scalpta.math.Vec3.new(dx, dy, dz).len()
+            return BooleanResult { mesh: cand, approximate: true, max_shift: shift }
+        }
+    }
+
+    BooleanResult { mesh: exact, approximate: false, max_shift: 0.0 }
+}
+
+/// Signed distance from point `p` to a triangulated closed mesh.
+pub fn mesh_sdf(p: scalpta.math.Vec3, tris: Vec<Tri>, bbs: Vec<scalpta.math.Aabb>) -> f64 {
+    let best_sq = std.f64.INFINITY
+    for i in 0..tris.len() {
+        let bb = bbs[i]
+        // Quick lower bound on squared distance to triangle AABB
+        let dx = if p.x < bb.min.x { bb.min.x - p.x } else if p.x > bb.max.x { p.x - bb.max.x } else { 0.0 }
+        let dy = if p.y < bb.min.y { bb.min.y - p.y } else if p.y > bb.max.y { p.y - bb.max.y } else { 0.0 }
+        let dz = if p.z < bb.min.z { bb.min.z - p.z } else if p.z > bb.max.z { p.z - bb.max.z } else { 0.0 }
+        if dx * dx + dy * dy + dz * dz >= best_sq { continue }
+        let t = tris[i]
+        let q = scalpta.spatial.closest_point_on_tri(p, t.a, t.b, t.c)
+        let d2 = p.sub(q).len_sq()
+        if d2 < best_sq { best_sq = d2 }
+    }
+    let dist = scalpta.math.sqrt_f64(best_sq)
+    // Sign via Generalized Winding Number
+    let omega: f64 = 0.0
+    for i in 0..tris.len() {
+        let ot = tris[i]
+        let a = ot.a.sub(p)
+        let b = ot.b.sub(p)
+        let c = ot.c.sub(p)
+        let la = a.len()
+        let lb = b.len()
+        let lc = c.len()
+        if la < 1e-12 || lb < 1e-12 || lc < 1e-12 { return 0.0 }
+        let num = a.dot(b.cross(c))
+        let den = la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb
+        omega += 2.0 * std.f64.atan2(num, den)
+    }
+    let wn = omega / (4.0 * scalpta.math.PI)
+    if wn > 0.5 { -dist } else { dist }
+}
+
+priv fn smin_poly(a: f64, b: f64, k: f64) -> f64 {
+    if k <= 1e-12 { return scalpta.math.min_f64(a, b) }
+    let h = scalpta.math.clamp_f64(0.5 + 0.5 * (b - a) / k, 0.0, 1.0)
+    b * (1.0 - h) + a * h - k * h * (1.0 - h)
+}
+
+priv fn smax_poly(a: f64, b: f64, k: f64) -> f64 {
+    -smin_poly(-a, -b, k)
+}
+
+/// Emit iso-surface triangles (sdf == 0) inside one tetrahedron with outward winding (negative = inside).
+priv fn march_tet(
+    p0: scalpta.math.Vec3, p1: scalpta.math.Vec3, p2: scalpta.math.Vec3, p3: scalpta.math.Vec3
+    v0: f64, v1: f64, v2: f64, v3: f64
+    mut m: scalpta.mesh.PolyMesh
+) {
+    let pts = [p0, p1, p2, p3]
+    let vals = [v0, v1, v2, v3]
+    let ins: Vec<u64> = []
+    let outs: Vec<u64> = []
+    for i in 0..4u64 {
+        if vals[i] < 0.0 { ins.push(i) } else { outs.push(i) }
+    }
+    if ins.is_empty() || outs.is_empty() { return }
+
+    // Reference orientation sign of tet (p0, p1, p2, p3)
+    let tet_vol = p1.sub(p0).cross(p2.sub(p0)).dot(p3.sub(p0))
+
+    if ins.len() == 1 {
+        let i0 = ins[0]
+        let o0 = outs[0]
+        let o1 = outs[1]
+        let o2 = outs[2]
+        let q0 = tet_interp(pts[i0], pts[o0], vals[i0], vals[o0])
+        let q1 = tet_interp(pts[i0], pts[o1], vals[i0], vals[o1])
+        let q2 = tet_interp(pts[i0], pts[o2], vals[i0], vals[o2])
+        emit_oriented_iso_tri(mut m, q0, q1, q2, pts[o0].sub(pts[i0]), tet_vol)
+    } else if ins.len() == 3 {
+        let o0 = outs[0]
+        let i0 = ins[0]
+        let i1 = ins[1]
+        let i2 = ins[2]
+        let q0 = tet_interp(pts[i0], pts[o0], vals[i0], vals[o0])
+        let q1 = tet_interp(pts[i1], pts[o0], vals[i1], vals[o0])
+        let q2 = tet_interp(pts[i2], pts[o0], vals[i2], vals[o0])
+        emit_oriented_iso_tri(mut m, q0, q1, q2, pts[o0].sub(pts[i0]), tet_vol)
+    } else {
+        // 2 inside, 2 outside => quad split into 2 tris
+        let i0 = ins[0]
+        let i1 = ins[1]
+        let o0 = outs[0]
+        let o1 = outs[1]
+        let q00 = tet_interp(pts[i0], pts[o0], vals[i0], vals[o0])
+        let q01 = tet_interp(pts[i0], pts[o1], vals[i0], vals[o1])
+        let q11 = tet_interp(pts[i1], pts[o1], vals[i1], vals[o1])
+        let q10 = tet_interp(pts[i1], pts[o0], vals[i1], vals[o0])
+        let out_dir = pts[o0].add(pts[o1]).sub(pts[i0].add(pts[i1]))
+        emit_oriented_iso_tri(mut m, q00, q01, q11, out_dir, tet_vol)
+        emit_oriented_iso_tri(mut m, q00, q11, q10, out_dir, tet_vol)
+    }
+}
+
+priv fn tet_interp(a: scalpta.math.Vec3, b: scalpta.math.Vec3, va: f64, vb: f64) -> scalpta.math.Vec3 {
+    let denom = va - vb
+    let t = if scalpta.math.abs_f64(denom) > 1e-14 {
+        scalpta.math.clamp_f64(va / denom, 0.0, 1.0)
+    } else {
+        0.5
+    }
+    a.lerp(b, t)
+}
+
+priv fn emit_oriented_iso_tri(
+    mut m: scalpta.mesh.PolyMesh
+    a: scalpta.math.Vec3
+    b: scalpta.math.Vec3
+    c: scalpta.math.Vec3
+    out_hint: scalpta.math.Vec3
+    _tet_vol: f64
+) {
+    let n = b.sub(a).cross(c.sub(a))
+    if n.len_sq() < 1e-22 { return }
+    let va = m.add_vert(a)
+    let vb = m.add_vert(b)
+    let vc = m.add_vert(c)
+    if n.dot(out_hint) >= 0.0 {
+        m.add_face(scalpta.mesh.Face.tri(va, vb, vc, "smooth"))
+    } else {
+        m.add_face(scalpta.mesh.Face.tri(va, vc, vb, "smooth"))
+    }
+}
+
+/// Extract a watertight iso-surface from a 3D scalar grid using 6-tet Marching Tetrahedra.
+pub fn march_grid_to_mesh(
+    grid: Vec<f64>
+    nx: u64, ny: u64, nz: u64
+    origin: scalpta.math.Vec3
+    step: f64
+) -> scalpta.mesh.PolyMesh {
+    let m = scalpta.mesh.PolyMesh.new()
+    // 6-tet decomposition of unit cube along main diagonal (0 -> 7) — consistent across all shared faces
+    let tets: [[u64; 4]; 6] = [
+        [0, 5, 1, 6], [0, 1, 2, 6], [0, 2, 3, 6],
+        [0, 3, 7, 6], [0, 7, 4, 6], [0, 4, 5, 6]
+    ]
+    let offs: [[u64; 3]; 8] = [
+        [0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],
+        [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]
+    ]
+    for iz in 0..(nz - 1) {
+        for iy in 0..(ny - 1) {
+            for ix in 0..(nx - 1) {
+                let cp: Vec<scalpta.math.Vec3> = Vec.with_capacity(8)
+                let cv: Vec<f64> = Vec.with_capacity(8)
+                let has_neg = false
+                let has_pos = false
+                for c in 0..8 {
+                    let gx = ix + offs[c][0]
+                    let gy = iy + offs[c][1]
+                    let gz = iz + offs[c][2]
+                    let idx = (gz * ny + gy) * nx + gx
+                    let v = grid[idx]
+                    if v < 0.0 { has_neg = true } else { has_pos = true }
+                    cv.push(v)
+                    cp.push(scalpta.math.Vec3.new(
+                        origin.x + gx.to_f64() * step
+                        origin.y + gy.to_f64() * step
+                        origin.z + gz.to_f64() * step
+                    ))
+                }
+                if !has_neg || !has_pos { continue }
+                for ti in 0..6 {
+                    let t = tets[ti]
+                    march_tet(
+                        cp[t[0]], cp[t[1]], cp[t[2]], cp[t[3]]
+                        cv[t[0]], cv[t[1]], cv[t[2]], cv[t[3]]
+                        mut m
+                    )
+                }
+            }
+        }
+    }
+    m.weld(step * 1e-4)
+    deduplicate_faces(mut m)
+    m
+}
+
+/// C1 smooth SDF boolean blending (`smooth_add`, `smooth_cut`, `smooth_intersect`).
+pub fn smooth_boolean(
+    a_mesh: scalpta.mesh.PolyMesh
+    b_mesh: scalpta.mesh.PolyMesh
+    op: SmoothBoolOp
+    radius: f64
+) -> scalpta.mesh.PolyMesh {
+    let tris_a = mesh_to_tris(a_mesh, 0)
+    let tris_b = mesh_to_tris(b_mesh, 0)
+    let bbs_a: Vec<scalpta.math.Aabb> = Vec.with_capacity(tris_a.len())
+    for t in tris_a { bbs_a.push(tri_aabb(t)) }
+    let bbs_b: Vec<scalpta.math.Aabb> = Vec.with_capacity(tris_b.len())
+    for t in tris_b { bbs_b.push(tri_aabb(t)) }
+
+    let bb = a_mesh.aabb()
+    if op is .Add {
+        bb.include_aabb(b_mesh.aabb())
+    }
+    let pad = scalpta.math.max_f64(radius * 1.5, bb.diag() * 0.08)
+    let ex = bb.expanded(pad)
+    let sz = ex.size()
+    let max_dim = scalpta.math.max_f64(scalpta.math.max_f64(sz.x, sz.y), sz.z)
+    let res: u64 = 24
+    let step = max_dim / res.to_f64()
+    let nx = std.f64.ceil(sz.x / step).to_u64() + 2
+    let ny = std.f64.ceil(sz.y / step).to_u64() + 2
+    let nz = std.f64.ceil(sz.z / step).to_u64() + 2
+    let total = nx * ny * nz
+    let grid: Vec<f64> = Vec.with_capacity(total)
+
+    for iz in 0..nz {
+        let pz = ex.min.z + iz.to_f64() * step
+        for iy in 0..ny {
+            let py = ex.min.y + iy.to_f64() * step
+            for ix in 0..nx {
+                let px = ex.min.x + ix.to_f64() * step
+                let p = scalpta.math.Vec3.new(px, py, pz)
+                let da = mesh_sdf(p, tris_a, bbs_a)
+                let db = mesh_sdf(p, tris_b, bbs_b)
+                let d = match op {
+                    .Add => smin_poly(da, db, radius)
+                    .Cut => smax_poly(da, -db, radius)
+                    .Intersect => smax_poly(da, db, radius)
+                }
+                grid.push(d)
+            }
+        }
+    }
+
+    let out = march_grid_to_mesh(grid, nx, ny, nz, ex.min, step)
+    out.materials = a_mesh.materials.clone()
+    out
+}
+
+/// SDF voxel remesh of a single mesh (`voxel_size <= 0` uses auto `diag / 24`).
+pub fn sdf_remesh(m: scalpta.mesh.PolyMesh, voxel_size: f64) -> scalpta.mesh.PolyMesh {
+    let tris = mesh_to_tris(m, 0)
+    let bbs: Vec<scalpta.math.Aabb> = Vec.with_capacity(tris.len())
+    for t in tris { bbs.push(tri_aabb(t)) }
+    let bb = m.aabb()
+    let diag = bb.diag()
+    let step = if voxel_size > 1e-9 { voxel_size } else { diag / 24.0 }
+    let ex = bb.expanded(step * 2.0)
+    let sz = ex.size()
+    let nx = std.f64.ceil(sz.x / step).to_u64() + 2
+    let ny = std.f64.ceil(sz.y / step).to_u64() + 2
+    let nz = std.f64.ceil(sz.z / step).to_u64() + 2
+    let grid: Vec<f64> = Vec.with_capacity(nx * ny * nz)
+    for iz in 0..nz {
+        let pz = ex.min.z + iz.to_f64() * step
+        for iy in 0..ny {
+            let py = ex.min.y + iy.to_f64() * step
+            for ix in 0..nx {
+                let px = ex.min.x + ix.to_f64() * step
+                grid.push(mesh_sdf(scalpta.math.Vec3.new(px, py, pz), tris, bbs))
+            }
+        }
+    }
+    let out = march_grid_to_mesh(grid, nx, ny, nz, ex.min, step)
+    out.materials = m.materials.clone()
+    out
+}
+
+test "csg flange cut and union are strictly watertight" {
+    let plate = scalpta.primitives.make_box(4.0, 2.0, 0.4)
+    let hole = scalpta.primitives.make_cyl(0.5, 1.0, 16, 'z')
+    let res = boolean_op(plate, hole, .Difference, 2)
+    let inv = scalpta.invariants.compute(res.mesh)
+    assert inv.watertight
+    assert inv.non_manifold_edges == 0
+    assert inv.boundary_edges == 0
+    assert inv.genus == 1
+    // Expected volume: 4*2*0.4 - area(16-gon, r=0.5)*0.4 ≈ 3.2 - 0.3061 = 2.8939
+    assert inv.volume > 2.8 && inv.volume < 3.0
+
+    // Union of two overlapping boxes
+    let b1 = scalpta.primitives.make_box(2.0, 2.0, 2.0)
+    let b2 = scalpta.primitives.make_box(2.0, 2.0, 2.0)
+    b2.translate(1.0, 0.0, 0.0)
+    let u = boolean_op(b1, b2, .Union, 3)
+    let iu = scalpta.invariants.compute(u.mesh)
+    assert iu.is_strict_ok()
+    assert scalpta.math.abs_f64(iu.volume - 12.0) < 1e-4
+
+    // Intersection of two overlapping boxes -> 1x2x2 = 4.0
+    let inter = boolean_op(b1, b2, .Intersection, 4)
+    let ii = scalpta.invariants.compute(inter.mesh)
+    assert ii.is_strict_ok()
+    assert scalpta.math.abs_f64(ii.volume - 4.0) < 1e-4
+}

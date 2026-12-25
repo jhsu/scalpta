@@ -1,0 +1,471 @@
+namespace scalpta.scene
+
+// Transactional multi-part modeling scene with copy-on-write snapshots,
+// automatic strict invariant gate, checkpoints/rollback/undo, and compact observation output.
+
+pub struct SceneError {
+    pub is_invariant: bool
+    pub part: str
+    pub message: str
+}
+
+pub fn SceneError.msg(message: str) -> SceneError {
+    SceneError { is_invariant: false, part: "", message: message.clone() }
+}
+
+pub fn SceneError.invariant(part: str, message: str) -> SceneError {
+    SceneError { is_invariant: true, part: part.clone(), message: message.clone() }
+}
+
+pub struct SectionObs {
+    pub part: str
+    pub z: f64
+    pub loops: u64
+    pub area: f64
+    pub perimeter: f64
+}
+
+pub struct SceneSnapshot {
+    pub parts: std.OrderedMap<str, scalpta.mesh.PolyMesh>
+    pub scalars: Map<str, f64>
+    pub unit: scalpta.units.Unit
+    pub op_counter: u64
+    pub last_modified: Option<str>
+    pub pivot_default: scalpta.mesh.Pivot
+    pub smooth_default: f64
+    pub boolean_approximate: bool
+    pub max_boolean_shift: f64
+}
+
+pub struct Scene {
+    pub parts: std.OrderedMap<str, scalpta.mesh.PolyMesh>
+    pub scalars: Map<str, f64>
+    pub unit: scalpta.units.Unit
+    pub op_counter: u64
+    pub last_modified: Option<str>
+    pub strict: bool
+    pub allow_fs_import: bool
+    pub pivot_default: scalpta.mesh.Pivot
+    pub smooth_default: f64
+    pub boolean_approximate: bool
+    pub max_boolean_shift: f64
+    pub undo_stack: Vec<SceneSnapshot>
+    pub checkpoints: Map<str, SceneSnapshot>
+    pub warnings: Vec<str>
+    pub notes: Vec<str>
+    pub sections: Vec<SectionObs>
+}
+
+pub fn Scene.new() -> Scene {
+    Scene {
+        parts: std.OrderedMap.new()
+        scalars: Map.new()
+        unit: .Meter
+        op_counter: 0
+        last_modified: .None
+        strict: true
+        allow_fs_import: true
+        pivot_default: .Origin
+        smooth_default: 35.0
+        boolean_approximate: false
+        max_boolean_shift: 0.0
+        undo_stack: []
+        checkpoints: Map.new()
+        warnings: []
+        notes: []
+        sections: []
+    }
+}
+
+pub fn Scene.snapshot(sc: Scene) -> SceneSnapshot {
+    SceneSnapshot {
+        parts: sc.parts.clone()
+        scalars: sc.scalars.clone()
+        unit: sc.unit
+        op_counter: sc.op_counter
+        last_modified: sc.last_modified.clone()
+        pivot_default: sc.pivot_default
+        smooth_default: sc.smooth_default
+        boolean_approximate: sc.boolean_approximate
+        max_boolean_shift: sc.max_boolean_shift
+    }
+}
+
+pub fn Scene.restore_snapshot(mut sc: Scene, snap: SceneSnapshot) {
+    sc.parts = snap.parts.clone()
+    sc.scalars = snap.scalars.clone()
+    sc.unit = snap.unit
+    sc.op_counter = snap.op_counter
+    sc.last_modified = snap.last_modified.clone()
+    sc.pivot_default = snap.pivot_default
+    sc.smooth_default = snap.smooth_default
+    sc.boolean_approximate = snap.boolean_approximate
+    sc.max_boolean_shift = snap.max_boolean_shift
+}
+
+pub fn Scene.push_undo(mut sc: Scene) {
+    let snap = sc.snapshot()
+    sc.undo_stack.push(move snap)
+}
+
+pub fn Scene.undo(mut sc: Scene) fails { SceneError } {
+    if sc.undo_stack.is_empty() {
+        fail SceneError.msg("nothing to undo")
+    }
+    let snap = sc.undo_stack.pop() catch {
+        _ => fail SceneError.msg("nothing to undo")
+    }
+    sc.restore_snapshot(snap)
+}
+
+pub fn Scene.checkpoint(mut sc: Scene, tag: str) {
+    let snap = sc.snapshot()
+    sc.checkpoints.insert(tag.clone(), move snap)
+}
+
+pub fn Scene.rollback(mut sc: Scene, tag: str) fails { SceneError } {
+    if sc.checkpoints.get_view(tag) is .Some(snap) {
+        let copy = SceneSnapshot {
+            parts: snap.parts.clone()
+            scalars: snap.scalars.clone()
+            unit: snap.unit
+            op_counter: snap.op_counter
+            last_modified: snap.last_modified.clone()
+            pivot_default: snap.pivot_default
+            smooth_default: snap.smooth_default
+            boolean_approximate: snap.boolean_approximate
+            max_boolean_shift: snap.max_boolean_shift
+        }
+        sc.restore_snapshot(copy)
+    } else {
+        fail SceneError.msg("unknown checkpoint '$tag'")
+    }
+}
+
+pub fn Scene.reset(mut sc: Scene) {
+    sc.parts = std.OrderedMap.new()
+    sc.scalars = Map.new()
+    sc.unit = .Meter
+    sc.op_counter = 0
+    sc.last_modified = .None
+    sc.boolean_approximate = false
+    sc.max_boolean_shift = 0.0
+    sc.undo_stack = []
+    sc.checkpoints = Map.new()
+    sc.warnings = []
+    sc.notes = []
+    sc.sections = []
+}
+
+pub fn Scene.next_op(mut sc: Scene) -> u64 {
+    sc.op_counter += 1
+    sc.op_counter
+}
+
+pub fn Scene.set_part(mut sc: Scene, name: str, move mesh: scalpta.mesh.PolyMesh) {
+    sc.parts.insert(name.clone(), move mesh)
+    sc.last_modified = .Some(name.clone())
+}
+
+pub fn Scene.get_part(sc: Scene, name: str) -> scalpta.mesh.PolyMesh fails { SceneError } {
+    if sc.parts.get_view(name) is .Some(m) {
+        m.to_owned()
+    } else {
+        fail SceneError.msg("unknown part '$name'")
+    }
+}
+
+pub fn Scene.delete_part(mut sc: Scene, name: str) {
+    let _ = sc.parts.remove(name)
+    if sc.last_modified is .Some(lm) && lm == name {
+        sc.last_modified = .None
+    }
+}
+
+/// Return all named parts as parallel `(names, meshes)` vectors in deterministic insertion order.
+pub fn Scene.all_parts(sc: Scene) -> (Vec<str>, Vec<scalpta.mesh.PolyMesh>) {
+    let names: Vec<str> = []
+    let meshes: Vec<scalpta.mesh.PolyMesh> = []
+    sc.parts.for_each { k, v =>
+        names.push(k.clone())
+        meshes.push(v.clone())
+    }
+    (names, meshes)
+}
+
+/// Return the default export target (last modified part, or last part in scene).
+pub fn Scene.target_part(sc: Scene) -> (str, scalpta.mesh.PolyMesh) fails { SceneError } {
+    if sc.parts.len() == 0 {
+        fail SceneError.msg("scene has no parts")
+    }
+    if sc.last_modified is .Some(lm) {
+        if sc.parts.get_view(lm) is .Some(m) {
+            return (lm.clone(), m.to_owned())
+        }
+    }
+    let (names, meshes) = sc.all_parts()
+    let last = names.len() - 1
+    (names[last].clone(), meshes[last].clone())
+}
+
+/// Verify strict invariants on all named parts in the scene.
+pub fn Scene.verify_strict(sc: Scene) fails { SceneError } {
+    if !sc.strict { return }
+    if sc.boolean_approximate {
+        fail SceneError.invariant(
+            "scene"
+            "SCULTA_BOOLEAN_APPROXIMATE: boolean shifted tool by ${scalpta.math.fmt_f64_trim(sc.max_boolean_shift, 6)} (rerun with --no-strict to inspect)"
+        )
+    }
+    let (names, meshes) = sc.all_parts()
+    for i in 0..names.len() {
+        let inv = scalpta.invariants.compute(meshes[i])
+        if inv.strict_failure() is .Some(reason) {
+            fail SceneError.invariant(names[i], reason)
+        }
+    }
+}
+
+pub struct PartObservation {
+    pub name: str
+    pub inv: scalpta.invariants.MeshInvariants
+}
+
+pub struct Observation {
+    pub ok: bool
+    pub unit: scalpta.units.Unit
+    pub op_counter: u64
+    pub last_modified: Option<str>
+    pub boolean_approximate: bool
+    pub parts: Vec<PartObservation>
+    pub sections: Vec<SectionObs>
+    pub warnings: Vec<str>
+    pub notes: Vec<str>
+}
+
+pub fn Scene.observe(sc: Scene) -> Observation {
+    let (names, meshes) = sc.all_parts()
+    let p_obs: Vec<PartObservation> = Vec.with_capacity(names.len())
+    let all_ok = true
+    for i in 0..names.len() {
+        let inv = scalpta.invariants.compute(meshes[i])
+        if !inv.is_strict_ok() { all_ok = false }
+        p_obs.push(PartObservation { name: names[i].clone(), inv })
+    }
+    if sc.boolean_approximate && sc.strict {
+        all_ok = false
+    }
+    Observation {
+        ok: all_ok
+        unit: sc.unit
+        op_counter: sc.op_counter
+        last_modified: sc.last_modified.clone()
+        boolean_approximate: sc.boolean_approximate
+        parts: p_obs
+        sections: sc.sections.clone()
+        warnings: sc.warnings.clone()
+        notes: sc.notes.clone()
+    }
+}
+
+pub fn Observation.to_text(obs: Observation) -> str {
+    let b = std.bytes.Bytes.new()
+    let status = if obs.ok { "OK" } else { "WARN" }
+    b.push_str("$status parts=${obs.parts.len()} unit=${obs.unit.symbol()} op=${obs.op_counter}")
+    if obs.boolean_approximate {
+        b.push_str(" boolean_approximate=true")
+    }
+    b.push_byte('\n')
+    for p in obs.parts {
+        b.push_str(p.inv.summary_line(p.name))
+        b.push_byte('\n')
+    }
+    for s in obs.sections {
+        b.push_str("  section(${s.part}, z=${scalpta.math.fmt_f64_trim(s.z, 3)}): loops=${s.loops} area=${scalpta.math.fmt_f64_trim(s.area, 4)} perim=${scalpta.math.fmt_f64_trim(s.perimeter, 4)}\n")
+    }
+    for w in obs.warnings {
+        b.push_str("  WARN: $w\n")
+    }
+    for n in obs.notes {
+        b.push_str("  NOTE: $n\n")
+    }
+    b.to_str() ?? ""
+}
+
+pub fn json_escape(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2)
+    b.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' { b.push_str("\\\"") }
+        else if c == '\\' { b.push_str("\\\\") }
+        else if c == '\n' { b.push_str("\\n") }
+        else if c == '\r' { b.push_str("\\r") }
+        else if c == '\t' { b.push_str("\\t") }
+        else if c < 32 { b.push_str(" ") }
+        else { b.push_byte(c) }
+    }
+    b.push_byte('"')
+    b.to_str() ?? "\"\""
+}
+
+pub fn Observation.to_json(obs: Observation) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ok\":")
+    b.push_str(if obs.ok { "true" } else { "false" })
+    b.push_str(",\"unit\":")
+    b.push_str(json_escape(obs.unit.symbol()))
+    b.push_str(",\"op\":")
+    b.push_u64(obs.op_counter)
+    b.push_str(",\"boolean_approximate\":")
+    b.push_str(if obs.boolean_approximate { "true" } else { "false" })
+    b.push_str(",\"parts\":[")
+    for i in 0..obs.parts.len() {
+        if i > 0 { b.push_byte(',') }
+        let p = obs.parts[i]
+        let inv = p.inv
+        b.push_str("{\"name\":")
+        b.push_str(json_escape(p.name))
+        b.push_str(",\"verts\":")
+        b.push_u64(inv.verts)
+        b.push_str(",\"edges\":")
+        b.push_u64(inv.edges)
+        b.push_str(",\"faces\":")
+        b.push_u64(inv.faces)
+        b.push_str(",\"tris\":")
+        b.push_u64(inv.tris)
+        b.push_str(",\"genus\":")
+        b.push_i64(inv.genus)
+        b.push_str(",\"watertight\":")
+        b.push_str(if inv.watertight { "true" } else { "false" })
+        b.push_str(",\"non_manifold_edges\":")
+        b.push_u64(inv.non_manifold_edges)
+        b.push_str(",\"boundary_edges\":")
+        b.push_u64(inv.boundary_edges)
+        b.push_str(",\"components\":")
+        b.push_u64(inv.components)
+        b.push_str(",\"volume\":")
+        scalpta.math.push_f64_trim(mut b, inv.volume, 6)
+        b.push_str(",\"surface_area\":")
+        scalpta.math.push_f64_trim(mut b, inv.surface_area, 6)
+        b.push_str(",\"bbox_min\":[")
+        scalpta.math.push_f64_trim(mut b, inv.bbox_min.x, 6)
+        b.push_byte(',')
+        scalpta.math.push_f64_trim(mut b, inv.bbox_min.y, 6)
+        b.push_byte(',')
+        scalpta.math.push_f64_trim(mut b, inv.bbox_min.z, 6)
+        b.push_str("],\"bbox_max\":[")
+        scalpta.math.push_f64_trim(mut b, inv.bbox_max.x, 6)
+        b.push_byte(',')
+        scalpta.math.push_f64_trim(mut b, inv.bbox_max.y, 6)
+        b.push_byte(',')
+        scalpta.math.push_f64_trim(mut b, inv.bbox_max.z, 6)
+        b.push_str("],\"size\":[")
+        scalpta.math.push_f64_trim(mut b, inv.size.x, 6)
+        b.push_byte(',')
+        scalpta.math.push_f64_trim(mut b, inv.size.y, 6)
+        b.push_byte(',')
+        scalpta.math.push_f64_trim(mut b, inv.size.z, 6)
+        b.push_str("]}")
+    }
+    b.push_str("],\"sections\":[")
+    for i in 0..obs.sections.len() {
+        if i > 0 { b.push_byte(',') }
+        let s = obs.sections[i]
+        b.push_str("{\"part\":")
+        b.push_str(json_escape(s.part))
+        b.push_str(",\"z\":")
+        scalpta.math.push_f64_trim(mut b, s.z, 6)
+        b.push_str(",\"loops\":")
+        b.push_u64(s.loops)
+        b.push_str(",\"area\":")
+        scalpta.math.push_f64_trim(mut b, s.area, 6)
+        b.push_str(",\"perimeter\":")
+        scalpta.math.push_f64_trim(mut b, s.perimeter, 6)
+        b.push_byte('}')
+    }
+    b.push_str("],\"warnings\":[")
+    for i in 0..obs.warnings.len() {
+        if i > 0 { b.push_byte(',') }
+        b.push_str(json_escape(obs.warnings[i]))
+    }
+    b.push_str("]}")
+    b.to_str() ?? "{}"
+}
+
+pub fn lint_report_to_text(rep: scalpta.spatial.LintReport) -> str {
+    let b = std.bytes.Bytes.new()
+    for f in rep.findings {
+        let sev = match f.severity { .Info => "INFO", .Warn => "WARN" }
+        b.push_str("  [$sev ${f.code}] ${f.part}: ${f.message}\n")
+    }
+    for c in rep.contacts {
+        let kind = match c.kind {
+            .Intersecting => "INTERSECTING"
+            .Contact => "CONTACT"
+            .NearGap => "NEAR_GAP"
+            .Disjoint => "DISJOINT"
+        }
+        b.push_str("  contact ${c.part_a} <-> ${c.part_b}: $kind (d=${scalpta.math.fmt_f64_trim(c.distance, 5)})\n")
+    }
+    b.to_str() ?? ""
+}
+
+pub fn lint_report_to_json(rep: scalpta.spatial.LintReport) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"findings\":[")
+    for i in 0..rep.findings.len() {
+        if i > 0 { b.push_byte(',') }
+        let f = rep.findings[i]
+        let sev = match f.severity { .Info => "info", .Warn => "warn" }
+        b.push_str("{\"code\":")
+        b.push_str(json_escape(f.code))
+        b.push_str(",\"severity\":")
+        b.push_str(json_escape(sev))
+        b.push_str(",\"part\":")
+        b.push_str(json_escape(f.part))
+        b.push_str(",\"message\":")
+        b.push_str(json_escape(f.message))
+        b.push_byte('}')
+    }
+    b.push_str("],\"contacts\":[")
+    for i in 0..rep.contacts.len() {
+        if i > 0 { b.push_byte(',') }
+        let c = rep.contacts[i]
+        let kind = match c.kind {
+            .Intersecting => "INTERSECTING"
+            .Contact => "CONTACT"
+            .NearGap => "NEAR_GAP"
+            .Disjoint => "DISJOINT"
+        }
+        b.push_str("{\"part_a\":")
+        b.push_str(json_escape(c.part_a))
+        b.push_str(",\"part_b\":")
+        b.push_str(json_escape(c.part_b))
+        b.push_str(",\"kind\":")
+        b.push_str(json_escape(kind))
+        b.push_str(",\"distance\":")
+        scalpta.math.push_f64_trim(mut b, c.distance, 6)
+        b.push_byte('}')
+    }
+    b.push_str("]}")
+    b.to_str() ?? "{}"
+}
+
+test "scene checkpoint, rollback, and undo" {
+    let sc = Scene.new()
+    sc.set_part("a", scalpta.primitives.make_box(1.0, 1.0, 1.0))
+    sc.checkpoint("v1")
+    sc.push_undo()
+    sc.set_part("b", scalpta.primitives.make_cyl(0.5, 2.0, 16, 'z'))
+    assert sc.parts.len() == 2
+    sc.undo()?
+    assert sc.parts.len() == 1
+    sc.set_part("c", scalpta.primitives.make_sphere(1.0, 12, 8))
+    assert sc.parts.len() == 2
+    sc.rollback("v1")?
+    assert sc.parts.len() == 1
+    let obs = sc.observe()
+    assert obs.ok
+    assert obs.to_text().contains("WT=ok")
+}
