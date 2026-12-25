@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scalpta contributors, 2026-12-25: Blood rewrite of Sculta by wrong-nebula
+// and the Sculta contributors (https://github.com/wrong-nebula/sculta).
+
 namespace scalpta.primitives
 
 // Strictly watertight double-precision 3D solid primitives with semantic face tags.

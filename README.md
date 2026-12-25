@@ -6,6 +6,26 @@
 
 Scalpta implements Sculta's declarative pipe language (`Scalpta-Pipe`), compact imperative dialect (`Scalpta-DSL`), double-precision polyhedral mesh kernel, semantic face/edge selectors, strict-by-default watertight CSG booleans, 2D parametric sketches, C¹ smooth SDF booleans, deterministic Layer A craftsmanship linting, multi-format 3D/2D I/O, zero-GPU PNG studio rendering, dimensioned 3-view SVG blueprints, and a stdio JSON-RPC 2.0 MCP server — compiled into a **~1.6 MiB native binary** with zero external package dependencies.
 
+## Credits and license
+
+[wrong-nebula](https://github.com/wrong-nebula) and the
+[Sculta contributors](https://github.com/wrong-nebula/sculta/graphs/contributors)
+created [Sculta](https://github.com/wrong-nebula/sculta), the original Rust
+modeling engine. Scalpta builds on their work, including the modeling
+languages, CLI conventions, and MCP tools.
+
+**Changes by the Scalpta contributors (2026-12-25):** We rewrote the engine
+in Blood, added a specialized path for through-holes, indexed triangles for
+3D booleans, and added the optional `--fast-write` flag. Scalpta is an
+independently maintained project.
+
+Like [Sculta](https://github.com/wrong-nebula/sculta/blob/v0.5.1/README.md#license),
+Scalpta is free software. You may redistribute and modify it under the
+[GNU General Public License](LICENSE) as published by the Free Software
+Foundation, either version 3 or (at your option) any later version
+(`GPL-3.0-or-later`). Scalpta comes without warranty, including any implied
+warranty of merchantability or fitness for a particular purpose.
+
 ## Scalpta vs. Sculta
 
 On an Apple M4 Pro running macOS 26.5.1 (arm64), Scalpta's CLI was **69% smaller**.

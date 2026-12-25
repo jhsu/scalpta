@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scalpta contributors, 2026-12-25: Blood rewrite of Sculta by wrong-nebula
+// and the Sculta contributors (https://github.com/wrong-nebula/sculta).
+
 namespace scalpta
 
 // scalpta: Pure-Blood headless 3D polyhedral modeling engine CLI & MCP server
-// Rewrite of Sculta (https://github.com/wrong-nebula/sculta) in Blood.
 
 pub const VERSION: str = "0.1.0"
 
@@ -47,6 +50,11 @@ EXIT CODES:
   1  Script, I/O, or export error
   2  Invalid CLI usage or flag
   3  Strict manifold/invariant/assert check failed
+
+Scalpta is an independent Blood rewrite of Sculta.
+Original Sculta engine: wrong-nebula and the Sculta contributors.
+GPL-3.0-or-later; distributed without warranty.
+Source and license: https://github.com/jhsu/scalpta
 """
     let _ = try std.sys.Stdio.write_out(text)
 }
