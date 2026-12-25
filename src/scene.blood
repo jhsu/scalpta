@@ -210,20 +210,26 @@ pub fn Scene.target_part(sc: Scene) -> (str, scalpta.mesh.PolyMesh) fails { Scen
 
 /// Verify strict invariants on all named parts in the scene.
 pub fn Scene.verify_strict(sc: Scene) fails { SceneError } {
-    if !sc.strict { return }
-    if sc.boolean_approximate {
+    if sc.strict { let _ = sc.checked_observation()? }
+}
+
+// Share the invariant pass between the transaction gate and its result.
+pub fn Scene.checked_observation(sc: Scene) -> Observation fails { SceneError } {
+    if sc.strict && sc.boolean_approximate {
         fail SceneError.invariant(
             "scene"
             "SCULTA_BOOLEAN_APPROXIMATE: boolean shifted tool by ${scalpta.math.fmt_f64_trim(sc.max_boolean_shift, 6)} (rerun with --no-strict to inspect)"
         )
     }
-    let (names, meshes) = sc.all_parts()
-    for i in 0..names.len() {
-        let inv = scalpta.invariants.compute(meshes[i])
-        if inv.strict_failure() is .Some(reason) {
-            fail SceneError.invariant(names[i], reason)
+    let obs = sc.observe()
+    if sc.strict && !obs.ok {
+        for part in obs.parts {
+            if part.inv.strict_failure() is .Some(reason) {
+                fail SceneError.invariant(part.name, reason)
+            }
         }
     }
+    obs
 }
 
 pub struct PartObservation {
@@ -244,13 +250,12 @@ pub struct Observation {
 }
 
 pub fn Scene.observe(sc: Scene) -> Observation {
-    let (names, meshes) = sc.all_parts()
-    let p_obs: Vec<PartObservation> = Vec.with_capacity(names.len())
+    let p_obs: Vec<PartObservation> = Vec.with_capacity(sc.parts.len())
     let all_ok = true
-    for i in 0..names.len() {
-        let inv = scalpta.invariants.compute(meshes[i])
+    sc.parts.for_each { name, mesh =>
+        let inv = scalpta.invariants.compute(mesh)
         if !inv.is_strict_ok() { all_ok = false }
-        p_obs.push(PartObservation { name: names[i].clone(), inv })
+        p_obs.push(PartObservation { name: name.clone(), inv })
     }
     if sc.boolean_approximate && sc.strict {
         all_ok = false

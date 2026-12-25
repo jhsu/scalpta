@@ -4,7 +4,94 @@
 
 **A pure-Blood rewrite of [Sculta](https://github.com/wrong-nebula/sculta) — zero-dependency headless 3D polyhedral modeling engine, CLI, studio software renderer, and 4-tool MCP server.**
 
-Scalpta implements Sculta's declarative pipe language (`Scalpta-Pipe`), compact imperative dialect (`Scalpta-DSL`), double-precision polyhedral mesh kernel, semantic face/edge selectors, strict-by-default watertight CSG booleans, 2D parametric sketches, C¹ smooth SDF booleans, deterministic Layer A craftsmanship linting, multi-format 3D/2D I/O, zero-GPU PNG studio rendering, dimensioned 3-view SVG blueprints, and a stdio JSON-RPC 2.0 MCP server — compiled into a **~1.6 MB native binary** with zero external package dependencies.
+Scalpta implements Sculta's declarative pipe language (`Scalpta-Pipe`), compact imperative dialect (`Scalpta-DSL`), double-precision polyhedral mesh kernel, semantic face/edge selectors, strict-by-default watertight CSG booleans, 2D parametric sketches, C¹ smooth SDF booleans, deterministic Layer A craftsmanship linting, multi-format 3D/2D I/O, zero-GPU PNG studio rendering, dimensioned 3-view SVG blueprints, and a stdio JSON-RPC 2.0 MCP server — compiled into a **~1.6 MiB native binary** with zero external package dependencies.
+
+## Scalpta vs. Sculta
+
+On an Apple M4 Pro running macOS 26.5.1 (arm64), Scalpta's CLI was **69% smaller**.
+Scalpta evaluated the five-hole [Quickstart](#quickstart) flange in **3.17 ms**.
+Its default export waits for a disk sync, which dominated the GLB timing.
+
+| Metric | [Sculta 0.5.1](https://github.com/wrong-nebula/sculta/releases/tag/v0.5.1) (Rust) | Scalpta 0.1.0 (Blood) |
+| --- | ---: | ---: |
+| Uncompressed CLI executable | 5.29 MiB | 1.65 MiB |
+| Evaluate a unit cube | 2.95 ms | 2.64 ms |
+| Evaluate the flange | 3.70 ms | 3.17 ms |
+| Evaluate the flange and export GLB | 4.27 ms | 15.07 ms |
+| Evaluate and export with Scalpta’s `--fast-write` | — | 3.97 ms |
+| Flange GLB size | 14.51 KiB | 35.59 KiB |
+| Faces in the exported flange | 384 | 384 |
+
+Both tools reported a watertight flange with the same dimensions (4 × 2 × 0.4)
+and volume (2.583 to three decimals). Scalpta triangulates the caps of upright
+extrusions directly for fully enclosed, separated through-holes. Blind,
+overlapping, or unsupported cuts use the general 3D boolean algorithm.
+
+**Method:** We compared the official Sculta macOS arm64 release with Scalpta
+built using Blood 0.0.23 and the Quickstart build command. Each
+time is the median wall time of 31 fresh CLI processes after 5 warm-ups per
+tool and workload, alternating launch order. Times include startup. Both
+tools read `cube = box(1, 1, 1)` or the Quickstart flange definition
+(omit `section`) from stdin via `eval --strict`. Only the export test added
+`--out out.glb`. The last timing also enabled `--fast-write`.
+
+### General 3D boolean performance
+
+These timings compare Scalpta before and after indexing triangles for 3D
+booleans on the same M4 Pro. Each cell is the median wall time of 11 fresh
+`scalpta eval --strict` processes after 3 warm-ups per binary, alternating
+launch order. The runs include startup and exclude file export.
+
+| Model | Operation | Before | After | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| Two spheres | Union | 240.16 ms | 10.61 ms | 22.6× |
+| Two spheres | Difference | 230.48 ms | 9.21 ms | 25.0× |
+| Two spheres | Intersection | 228.38 ms | 7.95 ms | 28.7× |
+| Torus and sphere | Difference | 83.91 ms | 7.78 ms | 10.8× |
+| Torus and sphere | Intersection | 79.97 ms | 5.76 ms | 13.9× |
+| Off-axis spheres | Intersection | 117.32 ms | 6.43 ms | 18.2× |
+
+Run each line separately, replacing `intersect` with `add` or `cut` for the
+other measured operations:
+
+```text
+part = sphere(1,64,32) | intersect(sphere(0.85,64,32) | move(0,0,0.65))
+part = torus(1,0.32,64,24) | intersect(sphere(0.6,48,24) | move(1,0,0))
+part = sphere(1,48,24) | intersect(sphere(0.85,48,24) | move(0.61,0.17,0.23))
+```
+
+All six produced byte-identical GLBs before and after optimization. Both
+versions rejected the torus union and the off-axis union and difference
+in strict mode, so those cases have no timings. Speedups vary with mesh
+density and overlap; ambiguous ray hits still use solid-angle classification.
+
+## Install with an AI agent
+
+Open this repository in your coding agent and paste the following prompt:
+
+```text
+Install Scalpta from this checkout and set it up for my user account.
+
+1. Check for the Blood CLI. If it's missing, follow the installation
+   instructions at https://github.com/anomalyco/blood.
+2. From the repository root, run these commands in order. Stop and
+   report any failure:
+   blood check
+   blood test
+   blood build scalpta.main -o ./scalpta
+3. Install the executable in a user-owned directory on my PATH.
+   If needed, add ~/.local/bin to my shell's PATH without duplicating entries.
+4. From outside the checkout, run scalpta --version and scalpta doctor.
+   Then pipe "cube = box(1, 1, 1)" into scalpta eval --strict and confirm
+   the cube passes validation.
+5. If this agent supports MCP, register Scalpta as a project-local stdio
+   server using the installed executable's absolute path and arguments
+   ["mcp", "--root", "<absolute project directory>"]. Substitute the real
+   directory path and preserve existing server entries.
+
+Report the installed path, verification results, MCP status, and any
+shell or agent restart needed.
+```
 
 ## Quickstart
 
@@ -30,6 +117,11 @@ flange = box(4, 2, 0.4)
 section(flange, 0.0)
 EOF
 ```
+
+For regenerable previews and exports, add `--fast-write` to `eval`, `render`,
+`draw`, or `convert`. This atomically replaces each output with a private file
+(POSIX mode 0600 before umask) and skips disk sync. A power loss can lose the
+latest output. Omit the flag for durable writes.
 
 ## CLI Subcommands
 

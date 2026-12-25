@@ -26,6 +26,7 @@ KEY OPTIONS:
   --dialect, -d <pipe|compact>   Modeling dialect (default: pipe)
   --unit, -u <m|cm|mm|um|in|ft>  Model unit (default: m)
   --strict / --no-strict         Enforce watertight manifold invariants (default: --strict)
+  --fast-write                   Atomically replace outputs without disk sync (private files)
   --critique                     Append Layer A craftsmanship lint & contact graph
   --profile <general|mechanical|print>  Lint threshold profile (default: general)
   --scene                        Export/render/draw ALL named parts together
@@ -60,13 +61,25 @@ priv fn read_script_source(input_file: Option<str>) -> str needs { std.sys.Fs, s
     }
 }
 
-priv fn write_file_ensuring_parent(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn write_file_ensuring_parent(path: str, data: Vec<u8>, fast_write: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     if (try std.path.parent(path)) is .Ok(parent) {
         if !parent.is_empty() && parent != "." {
             let _ = try std.sys.Fs.make_dir_all(parent)
         }
     }
-    std.sys.Fs.write(path, data)?
+    if fast_write {
+        // Keep generated files private (0600) even with a permissive umask.
+        let file = std.sys.AtomicFile.create(path, 384)?
+        file.write_all(data.view_of()) catch {
+            e => {
+                std.sys.AtomicFile.abort(move file)
+                fail e
+            }
+        }
+        std.sys.AtomicFile.commit(move file)?
+    } else {
+        std.sys.Fs.write(path, data)?
+    }
 }
 
 priv fn parse_camera_json(raw: str) -> scalpta.render.CameraFrame fails { scalpta.convert.ConvertError } {
@@ -112,6 +125,7 @@ priv fn run_script_command(cmd: str, args: Vec<str>) -> u8 needs { std.sys.Fs, s
     let view = "quad"
     let mode: scalpta.render.RenderMode = .Shaded
     let size: u64 = 512
+    let fast_write = false
     let aa = false
     let camera_file: Option<str> = .None
     let input_file: Option<str> = .None
@@ -150,6 +164,7 @@ priv fn run_script_command(cmd: str, args: Vec<str>) -> u8 needs { std.sys.Fs, s
             if a == "--report-disjoint" { report_disjoint = true; i += 1; continue }
             if a == "--json" { as_json = true; i += 1; continue }
             if a == "--scene" { is_scene = true; i += 1; continue }
+            if a == "--fast-write" { fast_write = true; i += 1; continue }
             if a == "--aa" { aa = true; i += 1; continue }
             if a == "--profile" {
                 if i + 1 >= args.len() { std.sys.Stdio.eprintln("ERR: missing value for --profile"); return 2 }
@@ -296,7 +311,7 @@ priv fn run_script_command(cmd: str, args: Vec<str>) -> u8 needs { std.sys.Fs, s
             let bytes = scalpta.convert.export_by_format(fmt, names, meshes, sc.unit, copts) catch {
                 e => { std.sys.Stdio.eprintln("ERR: ${e.message}"); return 1 }
             }
-            write_file_ensuring_parent(out_path, bytes) catch {
+            write_file_ensuring_parent(out_path, bytes, fast_write) catch {
                 e => { std.sys.Stdio.eprintln("ERR: failed writing '${e.path}'"); return 1 }
             }
         }
@@ -316,7 +331,7 @@ priv fn run_script_command(cmd: str, args: Vec<str>) -> u8 needs { std.sys.Fs, s
                     scalpta.render.PreviewOptions { size, view: view.clone(), mode, aa }
                 )
             }
-            write_file_ensuring_parent(rpath, png) catch {
+            write_file_ensuring_parent(rpath, png, fast_write) catch {
                 e => { std.sys.Stdio.eprintln("ERR: failed writing '${e.path}'"); return 1 }
             }
         }
@@ -324,7 +339,7 @@ priv fn run_script_command(cmd: str, args: Vec<str>) -> u8 needs { std.sys.Fs, s
         for dpath in draws {
             let title = if is_scene { "scene" } else if !names.is_empty() { names[0] } else { "part" }
             let svg = scalpta.render.draw_blueprint_svg(title, meshes, sc.unit)
-            write_file_ensuring_parent(dpath, svg) catch {
+            write_file_ensuring_parent(dpath, svg, fast_write) catch {
                 e => { std.sys.Stdio.eprintln("ERR: failed writing '${e.path}'"); return 1 }
             }
         }
@@ -410,6 +425,7 @@ priv fn run_convert(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let dialect: scalpta.lang.Dialect = .Pipe
     let as_json = false
     let outs: Vec<str> = []
+    let fast_write = false
     let pos: Vec<str> = []
     let i: u64 = 1
     while i < args.len() {
@@ -433,6 +449,7 @@ priv fn run_convert(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             i += 2
         } else if a == "--from-up" && i + 1 < args.len() { opts.from_up = args[i + 1].clone(); i += 2 }
         else if a == "--to-up" && i + 1 < args.len() { opts.to_up = args[i + 1].clone(); i += 2 }
+        else if a == "--fast-write" { fast_write = true; i += 1 }
         else if a == "--merge" { opts.merge = true; i += 1 }
         else if a == "--repair" { opts.repair = true; i += 1 }
         else if a == "--ascii" { opts.ascii = true; i += 1 }
@@ -488,7 +505,7 @@ priv fn run_convert(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             let bytes = scalpta.convert.export_by_format(to_fmt, names, meshes, out_unit, opts) catch {
                 e => { std.sys.Stdio.eprintln("ERR: ${e.message}"); return 1 }
             }
-            write_file_ensuring_parent(op, bytes) catch {
+            write_file_ensuring_parent(op, bytes, fast_write) catch {
                 e => { std.sys.Stdio.eprintln("ERR: failed writing '${e.path}'"); return 1 }
             }
         }
@@ -501,7 +518,7 @@ priv fn run_convert(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             let bytes = scalpta.convert.convert_bytes(raw.view_of(), from_fmt, to_fmt, opts) catch {
                 e => { std.sys.Stdio.eprintln("ERR: ${e.message}"); return 1 }
             }
-            write_file_ensuring_parent(op, bytes) catch {
+            write_file_ensuring_parent(op, bytes, fast_write) catch {
                 e => { std.sys.Stdio.eprintln("ERR: failed writing '${e.path}'"); return 1 }
             }
         }

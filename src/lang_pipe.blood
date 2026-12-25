@@ -1871,13 +1871,13 @@ pub fn eval_script(
             .Pipe => eval_pipe_inner(mut sc, src)?
             .Compact => eval_compact_inner(mut sc, src)?
         }
-        sc.verify_strict() catch { e => fail LangError.from_scene(e) }
+        sc.checked_observation() catch { e => fail LangError.from_scene(e) }
     }
 
     match run_res {
-        .Ok(_) => {
+        .Ok(obs) => {
             sc.undo_stack.push(move pre)
-            sc.observe()
+            obs
         }
         .Err(err) => {
             sc.restore_snapshot(pre)

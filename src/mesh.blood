@@ -430,6 +430,20 @@ pub fn PolyMesh.weld(mut m: PolyMesh, tol: f64) {
         let gx = std.f64.floor(p.x * inv).to_i64()
         let gy = std.f64.floor(p.y * inv).to_i64()
         let gz = std.f64.floor(p.z * inv).to_i64()
+        // Triangle soups repeat the exact same positions at shared corners.
+        // Welded representatives are separated by more than eps, so an
+        // exact match cannot compete with a different neighboring bucket.
+        if buckets.get_view((gx, gy, gz)) is .Some(list) {
+            let exact = for k in 0..list.len() {
+                let cand = list[k]
+                let q = new_verts[cand]
+                if p.x == q.x && p.y == q.y && p.z == q.z {
+                    remap.push(cand)
+                    break true
+                }
+            } else { false }
+            if exact { continue }
+        }
         let found: Option<u64> = .None
         for dx in -1i64..=1i64 {
             if found.is_some() { break }

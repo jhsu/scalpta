@@ -677,7 +677,6 @@ pub fn extrude_region_2d(reg: Region2d, z0_in: f64, z1_in: f64) -> scalpta.mesh.
 
         let merged_pts = outer.clone()
         let merged_top_ids = top_outer_ids.clone()
-        let merged_bot_ids = bot_outer_ids.clone()
 
         for entry in owned_holes {
             let (_, hi) = entry
@@ -703,10 +702,8 @@ pub fn extrude_region_2d(reg: Region2d, z0_in: f64, z1_in: f64) -> scalpta.mesh.
                 m.add_face(move wf)
             }
             let (np, nt) = merge_hole_into_outer(merged_pts, merged_top_ids, h, top_h_ids)
-            let (_, nb) = merge_hole_into_outer(merged_pts, merged_bot_ids, h, bot_h_ids)
             merged_pts = np
             merged_top_ids = nt
-            merged_bot_ids = nb
         }
 
         // Triangulate top and bottom caps using ear-clipping
@@ -715,11 +712,11 @@ pub fn extrude_region_2d(reg: Region2d, z0_in: f64, z1_in: f64) -> scalpta.mesh.
             let (a, b, c) = t
             m.add_face(scalpta.mesh.Face.tri(a, b, c, "top"))
         }
-        let bot_tris = ear_clip_2d(merged_pts, merged_bot_ids)
-        for t in bot_tris {
+        // Outer and hole vertices are inserted as consecutive (bottom, top)
+        // pairs. Mirror the same triangulation with reversed winding.
+        for t in top_tris {
             let (a, b, c) = t
-            // Reverse winding for bottom cap (-Z normal)
-            m.add_face(scalpta.mesh.Face.tri(a, c, b, "bottom"))
+            m.add_face(scalpta.mesh.Face.tri(a - 1, c - 1, b - 1, "bottom"))
         }
     }
 
