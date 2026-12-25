@@ -6,6 +6,93 @@
 
 Scalpta implements Sculta's declarative pipe language (`Scalpta-Pipe`), compact imperative dialect (`Scalpta-DSL`), double-precision polyhedral mesh kernel, semantic face/edge selectors, strict-by-default watertight CSG booleans, 2D parametric sketches, C¹ smooth SDF booleans, deterministic Layer A craftsmanship linting, multi-format 3D/2D I/O, zero-GPU PNG studio rendering, dimensioned 3-view SVG blueprints, and a stdio JSON-RPC 2.0 MCP server — compiled into a **~1.6 MiB native binary** with zero external package dependencies.
 
+## Install
+
+Use a [GitHub release](https://github.com/jhsu/scalpta/releases) for a standalone
+CLI and MCP server. No compiler or administrator access is needed. If there
+is no release for your platform yet, [build from source](#build-from-source).
+
+**macOS and Linux** (Apple Silicon or Intel on macOS 15+, x86-64 or ARM64 on
+Linux with glibc; Linux builds are tested on Ubuntu 24.04):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/jhsu/scalpta/main/install.sh | sh
+```
+
+The installer checks the archive's SHA-256 and installs `~/.local/bin/scalpta`.
+If needed, run `export PATH="$HOME/.local/bin:$PATH"` and add that line to
+your shell profile. It leaves your profile unchanged.
+
+**Windows 10/11 x64** (experimental, PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/jhsu/scalpta/main/install.ps1 | iex
+```
+
+The PowerShell installer checks SHA-256, installs `scalpta.exe` in
+`%LOCALAPPDATA%\Scalpta\bin`, and adds that folder to your user PATH.
+Restart other terminals and editors to pick up the change.
+
+**Verify** in either shell:
+
+```sh
+scalpta --version
+scalpta doctor
+echo "cube = box(1,1,1)" | scalpta eval --strict
+```
+
+Expect `WT=ok` and `vol=1.000`. See the [Quickstart](#quickstart) for a
+complete model or [copy a setup prompt](#install-with-an-ai-agent) for your agent.
+
+<details>
+<summary>Manual installation, upgrades, and removal</summary>
+
+- Review [install.sh](install.sh) or [install.ps1](install.ps1) before running.
+  Alternatively, download the archive matching your OS and CPU, compare its
+  SHA-256 with `SHA256SUMS`, extract it, and place `scalpta` or `scalpta.exe`
+  on PATH. On Unix use `chmod +x scalpta` if needed.
+- Rerun the installer to upgrade. Set `SCALPTA_VERSION` to a published tag
+  such as `v0.1.0` to pin a release, or `SCALPTA_INSTALL_DIR` to an absolute
+  directory to change the destination. Run a saved PowerShell installer with
+  `-NoPath` to skip PATH edits.
+- To uninstall, remove the executable and any PATH entry dedicated to Scalpta.
+  Keep shared directories such as `~/.local/bin`.
+
+</details>
+
+## Build from source
+
+Install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23)
+and its native build prerequisites. Use Xcode Command Line Tools on Apple
+Silicon, Clang 16+ on Linux, or the [Windows toolchain](https://github.com/anomalyco/blood/blob/v0.0.23/docs/windows-bootstrap.md).
+From a Scalpta checkout, build and install for your account:
+
+```sh
+sh install.sh --source
+```
+
+On Windows use `.\install.ps1 -Source`. Intel Mac binaries are cross-built on
+Apple Silicon. For a development build without installing, run `blood check`,
+`blood test`, and `blood build scalpta.main -o ./scalpta`, then use `./scalpta`
+in place of `scalpta`.
+
+## Install with an AI agent
+
+```text
+Install Scalpta from https://github.com/jhsu/scalpta for my user account.
+Check for an existing installation, then follow the README's Install section
+for my OS and CPU. Prefer an official release and verify the SHA-256 before
+running it. If no compatible release exists, use the source build instructions.
+Preserve existing PATH entries. Verify scalpta --version, scalpta doctor,
+and a strict evaluation of "cube = box(1,1,1)" outside the checkout.
+
+If my agent supports MCP, register a project-local stdio server with the
+installed executable's absolute path and arguments ["mcp", "--root",
+"<absolute project directory>"]. Substitute the actual directory, preserve
+other server entries, and check the tools list. Point me to the bundled
+skills/scalpta/SKILL.md and report the install path and verification results.
+```
+
 ## Credits and license
 
 [wrong-nebula](https://github.com/wrong-nebula) and the
@@ -48,7 +135,7 @@ extrusions directly for fully enclosed, separated through-holes. Blind,
 overlapping, or unsupported cuts use the general 3D boolean algorithm.
 
 **Method:** We compared the official Sculta macOS arm64 release with Scalpta
-built using Blood 0.0.23 and the Quickstart build command. Each
+built using Blood 0.0.23 and the development build command. Each
 time is the median wall time of 31 fresh CLI processes after 5 warm-ups per
 tool and workload, alternating launch order. Times include startup. Both
 tools read `cube = box(1, 1, 1)` or the Quickstart flange definition
@@ -85,48 +172,12 @@ versions rejected the torus union and the off-axis union and difference
 in strict mode, so those cases have no timings. Speedups vary with mesh
 density and overlap; ambiguous ray hits still use solid-angle classification.
 
-## Install with an AI agent
-
-Open this repository in your coding agent and paste the following prompt:
-
-```text
-Install Scalpta from this checkout and set it up for my user account.
-
-1. Check for the Blood CLI. If it's missing, follow the installation
-   instructions at https://github.com/anomalyco/blood.
-2. From the repository root, run these commands in order. Stop and
-   report any failure:
-   blood check
-   blood test
-   blood build scalpta.main -o ./scalpta
-3. Install the executable in a user-owned directory on my PATH.
-   If needed, add ~/.local/bin to my shell's PATH without duplicating entries.
-4. From outside the checkout, run scalpta --version and scalpta doctor.
-   Then pipe "cube = box(1, 1, 1)" into scalpta eval --strict and confirm
-   the cube passes validation.
-5. If this agent supports MCP, register Scalpta as a project-local stdio
-   server using the installed executable's absolute path and arguments
-   ["mcp", "--root", "<absolute project directory>"]. Substitute the real
-   directory path and preserve existing server entries.
-
-Report the installed path, verification results, MCP status, and any
-shell or agent restart needed.
-```
-
 ## Quickstart
-
-Build and test with [Blood](https://github.com/anomalyco/blood):
-
-```bash
-blood check
-blood test
-blood build scalpta.main -o ./scalpta
-```
 
 Evaluate a `Scalpta-Pipe` script and export `.glb`, `.step`, `.3mf`, a 4-view studio `.png`, and a 3-view `.svg` blueprint in one pass:
 
 ```bash
-./scalpta eval --strict \
+scalpta eval --strict \
   --out flange.glb,flange.step,flange.3mf \
   --render flange.png \
   --draw flange.svg <<'EOF'

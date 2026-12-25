@@ -7,3 +7,5 @@
 *.o
 *.obj
 /scalpta
+/dist/
+.DS_Store

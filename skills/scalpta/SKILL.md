@@ -25,7 +25,8 @@ if [ -x ./scalpta ]; then S="$PWD/scalpta"; fi
 "$S" --help
 ```
 
-If missing, build from the [Scalpta checkout](https://github.com/jhsu/scalpta)
+If missing, follow the [installation guide](https://github.com/jhsu/scalpta#install).
+Prefer the matching release and verify its SHA-256. If unavailable, build from the [Scalpta checkout](https://github.com/jhsu/scalpta)
 with the [Blood compiler](https://github.com/anomalyco/blood). From the directory
 containing `package.blood`, run `blood check && blood test && blood build scalpta.main -o ./scalpta`.
 Set `S="$PWD/scalpta"` before returning to the modeling directory. The skill
