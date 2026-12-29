@@ -23,7 +23,7 @@ MOCK
 chmod +x "$work/curl"
 export PATH="$work:$PATH"
 sh install.sh
-SCALPTA_VERSION=v0.1.0 sh install.sh
+SCALPTA_VERSION=v0.2.0 sh install.sh
 for archive in "$FIXTURES"/*.tar.gz; do printf 'invalid archive' > "$archive"; done
 if sh install.sh; then echo "Accepted corrupt archive" >&2; exit 1; fi
 "$SCALPTA_INSTALL_DIR/scalpta" doctor

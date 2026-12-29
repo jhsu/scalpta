@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace scalpta.render
+
+pub struct FitSpec {
+    pub nominal: Option<f64>
+    pub label: str
+}
+
+pub fn parse_fit(raw: str) -> Option<FitSpec> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let split = s.find("=") ?? (s.find(":") ?? s.len())
+    let nominal: Option<f64> = .None
+    let label = s.clone()
+    if split < s.len() {
+        let prefix = s[0..split].trim()
+        if prefix.starts_with("Ø") || prefix.starts_with("ø") { prefix = prefix[2..].trim() }
+        let d = std.num.parse_f64(prefix) ?? 0.0
+        if !d.is_finite() || d <= 0.0 { return .None }
+        nominal = .Some(d)
+        label = s[(split+1)..].trim()
+    }
+    if label.is_empty() { return .None }
+    .Some(FitSpec { nominal, label: label.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;") })
+}
+
+priv struct BoreGroup {
+    diameter: f64
+    points: Vec<scalpta.math.Vec2>
+}
+
+priv fn pitch_circle(pts: Vec<scalpta.math.Vec2>, min_radius: f64) -> Option<(scalpta.math.Vec2,f64)> {
+    if pts.len() < 3 { return .None }
+    let a = pts[0]
+    let u = pts[1].sub(a)
+    for i in 2..pts.len() {
+        let v = pts[i].sub(a)
+        let den = 2.0*u.cross(v)
+        if std.f64.abs(den) < 1e-10 { continue }
+        let center = a.add(scalpta.math.Vec2.new((u.dot(u)*v.y-v.dot(v)*u.y)/den, (u.x*v.dot(v)-v.x*u.dot(u))/den))
+        let radius = a.sub(center).len()
+        if radius <= min_radius { return .None }
+        for p in pts {
+            if std.f64.abs(p.sub(center).len()-radius) > radius*0.002 { return .None }
+        }
+        return .Some((center,radius))
+    }
+    .None
+}
+
+priv fn annotate_bores(mut svg: std.bytes.Bytes, cam: PanelCam, bores: Vec<scalpta.cad.CylinderFeature>, fits: Vec<FitSpec>) {
+    let groups: Vec<BoreGroup> = []
+    for bore in bores {
+        if !bore.concave_bore || bore.arc_deg < 350.0 || std.f64.abs(bore.axis.dot(cam.fwd)) < 0.999 { continue }
+        let (x,y,_) = project_point(cam,bore.center)
+        let p = scalpta.math.Vec2.new(x,y)
+        let index = groups.len()
+        for i in 0..groups.len() {
+            if std.f64.abs(groups[i].diameter-bore.diameter) <= bore.diameter*0.001 { index = i; break }
+        }
+        if index == groups.len() { groups.push(BoreGroup { diameter: bore.diameter, points: [] }) }
+        let duplicate = false
+        for q in groups[index].points { if p.sub(q).len() < 0.01 { duplicate = true; break } }
+        if !duplicate { groups[index].points.push(p) }
+    }
+    let primary = 0.0
+    for g in groups {
+        if g.diameter > primary && pitch_circle(g.points,g.diameter*cam.scale*0.5).is_none() { primary = g.diameter }
+    }
+    let row: u64 = 0
+    for g in groups {
+        let fit = ""
+        for spec in fits {
+            if spec.nominal is .Some(d) {
+                if std.f64.abs(d-g.diameter) <= d*0.002 { fit = " ${spec.label}"; break }
+            } else if primary == g.diameter { fit = " ${spec.label}" }
+        }
+        let n = g.points.len()
+        let d = scalpta.math.fmt_f64_trim(g.diameter,3)
+        let label = if n > 1 { "$n × Ø$d$fit" } else { "Ø$d$fit" }
+        let r = 0.5*g.diameter*cam.scale
+        if pitch_circle(g.points,r) is .Some((center,radius)) {
+            let pcd = scalpta.math.fmt_f64_trim(2.0*radius/cam.scale,3)
+            label = "$label on Ø$pcd bolt circle"
+            svg.push_str("<circle cx=\"${center.x}\" cy=\"${center.y}\" r=\"$radius\" fill=\"none\" stroke=\"#0e7490\" stroke-dasharray=\"6 3 1 3\"/>\n")
+        }
+        let x = g.points[0].x + r
+        let y = g.points[0].y
+        let tx = cam.px0 + cam.pw - 14
+        let ty = cam.py0 + 22 + 16*row
+        svg.push_str("<path d=\"M $x $y L $tx ${ty+4} h -78\" fill=\"none\" stroke=\"#0e7490\" marker-start=\"url(#arr)\"/>\n")
+        svg.push_str("<text x=\"$tx\" y=\"$ty\" text-anchor=\"end\" font-family=\"monospace\" font-size=\"12\" fill=\"#155e75\" stroke=\"#f8fafc\" stroke-width=\"3\" paint-order=\"stroke\">$label</text>\n")
+        row += 1
+    }
+}
+
+test "drawing fits are explicit and diameter targeted" {
+    assert parse_fit("Ø20:H7").is_some()
+    assert parse_fit("0:H7").is_none()
+    assert parse_fit("20=").is_none()
+    let .Some(spec) = parse_fit("2=H7") else { assert false; return }
+    let sc = scalpta.scene.Scene.new()
+    let _ = scalpta.lang.eval_script(mut sc,.Pipe,"p = box(20,20,2) | cut(cyl(1,4),at=[(5,0,0),(0,5,0),(-5,0,0),(0,-5,0)])",.None)?
+    let mesh = sc.get_part("p")?
+    let plain = std.text.from_utf8(draw_blueprint_svg("p",[mesh.clone()],.Millimeter)) ?? ""
+    let svg = std.text.from_utf8(draw_annotated_svg("p",[mesh],.Millimeter,[spec])) ?? ""
+    assert !plain.contains("bolt circle")
+    assert svg.contains("4 × Ø2 H7 on Ø10 bolt circle")
+}

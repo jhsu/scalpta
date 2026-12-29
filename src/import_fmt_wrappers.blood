@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scalpta contributors, 2026-12-28: public import wrappers for native codec formats.
+
+namespace scalpta.import
+
+priv fn raw_to_imported(
+    raw: scalpta.convert_fmt.RawImport,
+    unit: scalpta.units.Unit,
+    yup_override: Option<bool>
+) -> Vec<ImportedPart> fails { ImportError } {
+    let converted = scalpta.convert_fmt.raw_apply_axis_and_unit(raw, unit, yup_override) catch {
+        e => fail ImportError { message: e.message }
+    }
+    let out: Vec<ImportedPart> = Vec.with_capacity(converted.len())
+    for p in converted {
+        out.push(ImportedPart { name: p.name.clone(), mesh: p.mesh })
+    }
+    out
+}
+
+priv fn raw_to_single(
+    raw: scalpta.convert_fmt.RawImport,
+    unit: scalpta.units.Unit,
+    yup_override: Option<bool>
+) -> scalpta.mesh.PolyMesh fails { ImportError } {
+    let parts = raw_to_imported(raw, unit, yup_override)?
+    let out = scalpta.mesh.PolyMesh.new()
+    for p in parts { out.merge_from(p.mesh) }
+    out
+}
+
+/// Import JSON glTF 2.0 (.gltf) with embedded data-URI buffers as named parts.
+pub fn import_gltf_parts(raw: [u8], unit: scalpta.units.Unit, yup_override: Option<bool>) -> Vec<ImportedPart> fails { ImportError } {
+    let loaded = scalpta.convert_fmt.read_gltf_raw(raw) catch { e => fail ImportError { message: e.message } }
+    raw_to_imported(loaded, unit, yup_override)?
+}
+
+pub fn import_gltf_bytes(raw: [u8], unit: scalpta.units.Unit, yup_override: Option<bool>) -> scalpta.mesh.PolyMesh fails { ImportError } {
+    let loaded = scalpta.convert_fmt.read_gltf_raw(raw) catch { e => fail ImportError { message: e.message } }
+    raw_to_single(loaded, unit, yup_override)?
+}
+
+/// Import OpenUSD ASCII (.usda) as named parts.
+pub fn import_usda_parts(raw: [u8], unit: scalpta.units.Unit, yup_override: Option<bool>) -> Vec<ImportedPart> fails { ImportError } {
+    let loaded = scalpta.convert_fmt.read_usda_raw(raw) catch { e => fail ImportError { message: e.message } }
+    raw_to_imported(loaded, unit, yup_override)?
+}
+
+pub fn import_usda_bytes(raw: [u8], unit: scalpta.units.Unit, yup_override: Option<bool>) -> scalpta.mesh.PolyMesh fails { ImportError } {
+    let loaded = scalpta.convert_fmt.read_usda_raw(raw) catch { e => fail ImportError { message: e.message } }
+    raw_to_single(loaded, unit, yup_override)?
+}
+
+/// Import Apple USDZ (.usdz) archive containing a .usda layer as named parts.
+pub fn import_usdz_parts(raw: [u8], unit: scalpta.units.Unit, yup_override: Option<bool>) -> Vec<ImportedPart> fails { ImportError } {
+    let loaded = scalpta.convert_fmt.read_usdz_raw(raw) catch { e => fail ImportError { message: e.message } }
+    raw_to_imported(loaded, unit, yup_override)?
+}
+
+pub fn import_usdz_bytes(raw: [u8], unit: scalpta.units.Unit, yup_override: Option<bool>) -> scalpta.mesh.PolyMesh fails { ImportError } {
+    let loaded = scalpta.convert_fmt.read_usdz_raw(raw) catch { e => fail ImportError { message: e.message } }
+    raw_to_single(loaded, unit, yup_override)?
+}
+
+/// Import Collada (.dae) as named parts.
+pub fn import_dae_parts(raw: [u8], unit: scalpta.units.Unit, yup_override: Option<bool>) -> Vec<ImportedPart> fails { ImportError } {
+    let loaded = scalpta.convert_fmt.read_dae_raw(raw) catch { e => fail ImportError { message: e.message } }
+    raw_to_imported(loaded, unit, yup_override)?
+}
+
+pub fn import_dae_bytes(raw: [u8], unit: scalpta.units.Unit, yup_override: Option<bool>) -> scalpta.mesh.PolyMesh fails { ImportError } {
+    let loaded = scalpta.convert_fmt.read_dae_raw(raw) catch { e => fail ImportError { message: e.message } }
+    raw_to_single(loaded, unit, yup_override)?
+}
+
+/// Import Additive Manufacturing Format (.amf, plain or ZIP) as named parts.
+pub fn import_amf_parts(raw: [u8], unit: scalpta.units.Unit, yup_override: Option<bool>) -> Vec<ImportedPart> fails { ImportError } {
+    let loaded = scalpta.convert_fmt.read_amf_raw(raw) catch { e => fail ImportError { message: e.message } }
+    raw_to_imported(loaded, unit, yup_override)?
+}
+
+pub fn import_amf_bytes(raw: [u8], unit: scalpta.units.Unit, yup_override: Option<bool>) -> scalpta.mesh.PolyMesh fails { ImportError } {
+    let loaded = scalpta.convert_fmt.read_amf_raw(raw) catch { e => fail ImportError { message: e.message } }
+    raw_to_single(loaded, unit, yup_override)?
+}
+
+/// Import X3D (.x3d) as named parts.
+pub fn import_x3d_parts(raw: [u8], unit: scalpta.units.Unit, yup_override: Option<bool>) -> Vec<ImportedPart> fails { ImportError } {
+    let loaded = scalpta.convert_fmt.read_x3d_raw(raw) catch { e => fail ImportError { message: e.message } }
+    raw_to_imported(loaded, unit, yup_override)?
+}
+
+pub fn import_x3d_bytes(raw: [u8], unit: scalpta.units.Unit, yup_override: Option<bool>) -> scalpta.mesh.PolyMesh fails { ImportError } {
+    let loaded = scalpta.convert_fmt.read_x3d_raw(raw) catch { e => fail ImportError { message: e.message } }
+    raw_to_single(loaded, unit, yup_override)?
+}
+
+/// Import VRML 2.0 / VRML97 (.wrl) as named parts.
+pub fn import_wrl_parts(raw: [u8], unit: scalpta.units.Unit, yup_override: Option<bool>) -> Vec<ImportedPart> fails { ImportError } {
+    let loaded = scalpta.convert_fmt.read_wrl_raw(raw) catch { e => fail ImportError { message: e.message } }
+    raw_to_imported(loaded, unit, yup_override)?
+}
+
+pub fn import_wrl_bytes(raw: [u8], unit: scalpta.units.Unit, yup_override: Option<bool>) -> scalpta.mesh.PolyMesh fails { ImportError } {
+    let loaded = scalpta.convert_fmt.read_wrl_raw(raw) catch { e => fail ImportError { message: e.message } }
+    raw_to_single(loaded, unit, yup_override)?
+}
+
+/// Import MagicaVoxel .vox as named parts.
+pub fn import_vox_parts(raw: [u8], unit: scalpta.units.Unit, yup_override: Option<bool>) -> Vec<ImportedPart> fails { ImportError } {
+    let loaded = scalpta.convert_fmt.read_vox_raw(raw) catch { e => fail ImportError { message: e.message } }
+    raw_to_imported(loaded, unit, yup_override)?
+}
+
+pub fn import_vox_bytes(raw: [u8], unit: scalpta.units.Unit, yup_override: Option<bool>) -> scalpta.mesh.PolyMesh fails { ImportError } {
+    let loaded = scalpta.convert_fmt.read_vox_raw(raw) catch { e => fail ImportError { message: e.message } }
+    raw_to_single(loaded, unit, yup_override)?
+}
+
+/// Import Autodesk FBX (binary 7.1-7.7 or ASCII) as named parts.
+pub fn import_fbx_parts(raw: [u8], unit: scalpta.units.Unit, yup_override: Option<bool>) -> Vec<ImportedPart> fails { ImportError } {
+    let loaded = scalpta.convert_fmt.read_fbx_raw(raw) catch { e => fail ImportError { message: e.message } }
+    raw_to_imported(loaded, unit, yup_override)?
+}
+
+pub fn import_fbx_bytes(raw: [u8], unit: scalpta.units.Unit, yup_override: Option<bool>) -> scalpta.mesh.PolyMesh fails { ImportError } {
+    let loaded = scalpta.convert_fmt.read_fbx_raw(raw) catch { e => fail ImportError { message: e.message } }
+    raw_to_single(loaded, unit, yup_override)?
+}
+
+/// Import 3MF preserving named build objects and declared units.
+pub fn import_3mf_parts(raw: [u8]) -> (scalpta.units.Unit, Vec<ImportedPart>) fails { ImportError } {
+    let loaded = scalpta.convert_fmt.read_3mf_raw(raw) catch { e => fail ImportError { message: e.message } }
+    let out: Vec<ImportedPart> = Vec.with_capacity(loaded.parts.len())
+    for p in loaded.parts {
+        out.push(ImportedPart { name: p.name.clone(), mesh: p.mesh })
+    }
+    let u = loaded.unit ?? .Millimeter
+    (u, out)
+}

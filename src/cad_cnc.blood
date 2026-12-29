@@ -1,0 +1,1136 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scalpta contributors, 2026-12-28: pure-Blood port of sculta-cad subtractive CNC DFM checks
+// and 3-axis ray-cast face accessibility / minimum setup cover analysis.
+
+namespace scalpta.cad
+
+@derive(Copy, Eq, Show)
+pub enum CncMachine {
+    ThreeAxis
+    FiveAxis
+    Lathe
+}
+
+pub fn CncMachine.parse(s: str) -> CncMachine fails { CadError } {
+    let low = scalpta.units.to_ascii_lower(s.trim())
+    match low {
+        "3axis" | "3-axis" | "vmc" | "mill" => .ThreeAxis
+        "5axis" | "5-axis" | "trunnion" => .FiveAxis
+        "lathe" | "turning" | "swiss" => .Lathe
+        _ => fail CadError { message: "unknown CNC machine '$low' (use 3axis, 5axis, or lathe)", usage: true }
+    }
+}
+
+pub fn CncMachine.label(m: CncMachine) -> str {
+    match m {
+        .ThreeAxis => "3-axis VMC"
+        .FiveAxis => "5-axis Mill"
+        .Lathe => "CNC Lathe"
+    }
+}
+
+pub fn CncMachine.json_name(m: CncMachine) -> str {
+    match m {
+        .ThreeAxis => "three_axis"
+        .FiveAxis => "five_axis"
+        .Lathe => "lathe"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CncMaterial {
+    Alu6061
+    Steel304
+    Brass360
+    Delrin
+}
+
+pub fn CncMaterial.parse(s: str) -> CncMaterial fails { CadError } {
+    let low = scalpta.units.to_ascii_lower(s.trim())
+    match low {
+        "alu6061" | "al6061" | "aluminum" | "aluminium" => .Alu6061
+        "steel304" | "steel" | "ss304" => .Steel304
+        "brass360" | "brass" => .Brass360
+        "delrin" | "pom" | "acetal" | "plastic" => .Delrin
+        _ => fail CadError { message: "unknown CNC material '$low' (use alu6061, steel304, brass360, or delrin)", usage: true }
+    }
+}
+
+pub fn CncMaterial.min_wall_mm(m: CncMaterial) -> f64 {
+    match m {
+        .Steel304 => 0.5
+        .Alu6061 | .Brass360 => 0.8
+        .Delrin => 1.5
+    }
+}
+
+pub fn CncMaterial.json_name(m: CncMaterial) -> str {
+    match m {
+        .Alu6061 => "alu6061"
+        .Steel304 => "steel304"
+        .Brass360 => "brass360"
+        .Delrin => "delrin"
+    }
+}
+
+pub fn CncMaterial.debug_name(m: CncMaterial) -> str {
+    match m {
+        .Alu6061 => "Alu6061"
+        .Steel304 => "Steel304"
+        .Brass360 => "Brass360"
+        .Delrin => "Delrin"
+    }
+}
+
+pub struct CncOptions {
+    pub machine: CncMachine = .ThreeAxis
+    pub material: CncMaterial = .Alu6061
+    pub min_endmill_radius_mm: f64 = 1.0
+    pub scale_to_mm: f64 = 1.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum CncCheckStatus {
+    Pass
+    Warn
+    Fail
+}
+
+pub fn CncCheckStatus.json_name(s: CncCheckStatus) -> str {
+    match s {
+        .Pass => "pass"
+        .Warn => "warn"
+        .Fail => "fail"
+    }
+}
+
+pub fn CncCheckStatus.badge(s: CncCheckStatus) -> str {
+    match s {
+        .Pass => "PASS"
+        .Warn => "WARN"
+        .Fail => "FAIL"
+    }
+}
+
+pub struct CncCheck {
+    pub id: str
+    pub status: CncCheckStatus
+    pub summary: str
+    pub hint: Option<str>
+}
+
+pub struct AccessibilityReport {
+    pub machined_face_rule: str
+    pub total_faces: u64
+    pub stock_envelope_faces: u64
+    pub machined_faces: u64
+    pub accessible_faces: u64
+    pub undercut_faces: u64
+    pub total_machined_area_mm2: f64
+    pub inaccessible_area_mm2: f64
+    pub setup_directions: Vec<u8>
+    pub face_masks: Vec<FaceAccessibility>
+}
+
+@derive(Copy)
+pub struct FaceAccessibility {
+    pub face_index: u64
+    pub area_mm2: f64
+    pub inaccessible_area_mm2: f64
+    pub dir_mask: u8
+    pub is_undercut: bool
+}
+
+pub struct CncReport {
+    pub part_name: str
+    pub machine: CncMachine
+    pub material: CncMaterial
+    pub overall: CncCheckStatus
+    pub size_mm: [f64; 3]
+    pub bore_count: u64
+    pub estimated_setups: u64
+    pub undercut_area_mm2: f64
+    pub accessibility: Option<AccessibilityReport>
+    pub checks: Vec<CncCheck>
+}
+
+// Approach directions encoded 0..5 = +Z,-Z,+X,-X,+Y,-Y
+pub fn approach_label(d: u8) -> str {
+    match d {
+        0u8 => "+Z"
+        1u8 => "-Z"
+        2u8 => "+X"
+        3u8 => "-X"
+        4u8 => "+Y"
+        _ => "-Y"
+    }
+}
+
+priv fn approach_vec(d: u8) -> scalpta.math.Vec3 {
+    match d {
+        0u8 => scalpta.math.Vec3.new(0.0, 0.0, 1.0)
+        1u8 => scalpta.math.Vec3.new(0.0, 0.0, -1.0)
+        2u8 => scalpta.math.Vec3.new(1.0, 0.0, 0.0)
+        3u8 => scalpta.math.Vec3.new(-1.0, 0.0, 0.0)
+        4u8 => scalpta.math.Vec3.new(0.0, 1.0, 0.0)
+        _ => scalpta.math.Vec3.new(0.0, -1.0, 0.0)
+    }
+}
+
+priv fn approach_axis_sign(d: u8) -> (u64, bool) {
+    match d {
+        2u8 => (0, true)
+        3u8 => (0, false)
+        4u8 => (1, true)
+        5u8 => (1, false)
+        0u8 => (2, true)
+        _ => (2, false)
+    }
+}
+
+priv fn popcount6(x: u8) -> u64 {
+    let c: u64 = 0
+    for i in 0..6 {
+        if (x & (1u8 << i.to_u8())) != 0 { c += 1 }
+    }
+    c
+}
+
+// --- cylinder features for internal checks -----------------------------------
+
+priv fn bores_from_features(features: Vec<CylinderFeature>) -> Vec<CylinderFeature> {
+    let out: Vec<CylinderFeature> = []
+    for cf in features {
+        if cf.kind == "bore" { out.push(cf.clone()) }
+    }
+    out
+}
+
+priv fn min_concave_fillet_radius(mesh: scalpta.mesh.PolyMesh, meta: CadPartMeta, features: Vec<CylinderFeature>) -> Option<f64> {
+    let best: Option<f64> = .None
+    if meta.surfaces.len() > 0 {
+        for fi in 0..mesh.faces.len() {
+            if part_meta_face_surface(meta, fi) is .Some(pair) {
+                if !pair.1 {
+                    match pair.0 {
+                        AnalyticSurface.Cylinder { radius, .. } => {
+                            if std.f64.is_finite(radius) && radius > 1e-6 {
+                                if best is .Some(cur) {
+                                    if radius < cur { best = .Some(radius) }
+                                } else { best = .Some(radius) }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    if best.is_none() {
+        for cf in features {
+            if cf.concave_bore && std.f64.is_finite(cf.radius) && cf.radius > 1e-6 {
+                if best is .Some(cur) {
+                    if cf.radius < cur { best = .Some(cf.radius) }
+                } else { best = .Some(cf.radius) }
+            }
+        }
+    }
+    best
+}
+
+priv fn count_sharp_concave_internal_edges(mesh: scalpta.mesh.PolyMesh, meta: CadPartMeta, features: Vec<CylinderFeature>) -> u64 {
+    let curved: Vec<bool> = Vec.filled(mesh.faces.len(), false)
+    for cf in features {
+        for fi in cf.face_indices {
+            if fi < curved.len() { curved[fi] = true }
+        }
+    }
+    let adj: Map<str, Vec<u64>> = Map.new()
+    for fi in 0..mesh.faces.len() {
+        let f = mesh.faces[fi]
+        let n = f.verts.len()
+        if n < 2 { continue }
+        for i in 0..n {
+            let u = f.verts[i]
+            let v = f.verts[(i + 1) % n]
+            if u == v { continue }
+            let a = if u < v { u } else { v }
+            let b = if u < v { v } else { u }
+            let key = "$a,$b"
+            if adj.lookup(key) is .None { adj.insert(key.clone(), []) }
+            let lst = adj.get_cloned(key) ?? []
+            lst.push(fi)
+            adj.insert(key, move lst)
+        }
+    }
+    let count: u64 = 0
+    for inc in adj.values_view() {
+        if inc.len() != 2 { continue }
+        let f0 = inc[0]
+        let f1 = inc[1]
+        // Only bony-plate-like face pairs (skip curved tessellation edges via tag/feature test)
+        if curved[f0] || curved[f1] { continue }
+        let t0 = if mesh.faces[f0].tags.len() > 0 { mesh.faces[f0].tags[0] } else { "" }
+        let t1 = if mesh.faces[f1].tags.len() > 0 { mesh.faces[f1].tags[0] } else { "" }
+        if t0 == "surface" || t0 == "side" || t1 == "surface" || t1 == "side" { continue }
+        let n0 = mesh.face_normal(f0)
+        let n1 = mesh.face_normal(f1)
+        if n0.dot(n1) > 0.35 { continue }
+        // concavity check using edge endpoint from face 0 and face 1 centroid
+        let mid = mesh.face_centroid(f0)
+        let c1 = mesh.face_centroid(f1)
+        if c1.sub(mid).dot(n0) > 1e-4 {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn is_standard_metric_drill(diameter_mm: f64) -> bool {
+    if !std.f64.is_finite(diameter_mm) || diameter_mm <= 0.0 { return false }
+    let step = if diameter_mm <= 25.0 { 0.5 } else { 1.0 }
+    let nearest = std.f64.round(diameter_mm / step) * step
+    if std.f64.abs(diameter_mm - nearest) <= 0.02 { return true }
+    let taps: [f64; 10] = [1.6, 2.05, 2.5, 3.3, 4.2, 5.0, 6.8, 8.5, 10.2, 12.0]
+    for d in taps {
+        if std.f64.abs(diameter_mm - d) <= 0.03 { return true }
+    }
+    false
+}
+
+priv fn count_distinct_bore_axes(bores: Vec<CylinderFeature>) -> u64 {
+    let axes: Vec<scalpta.math.Vec3> = []
+    for b in bores {
+        let a = b.axis.normalized()
+        let seen = false
+        for prev in axes {
+            if std.f64.abs(prev.dot(a)) > 0.995 { seen = true }
+        }
+        if !seen { axes.push(a) }
+    }
+    axes.len()
+}
+
+// --- wall thickness raycast screen ------------------------------------------
+
+priv fn wall_thickness_estimate(mesh: scalpta.mesh.PolyMesh) -> Option<(f64, f64, f64)> {
+    let bb = mesh.aabb()
+    let diag = bb.size().len()
+    if diag <= 1e-12 { return .None }
+    // Collect triangles
+    let ta: Vec<scalpta.math.Vec3> = []
+    let tb: Vec<scalpta.math.Vec3> = []
+    let tc: Vec<scalpta.math.Vec3> = []
+    let tf: Vec<u64> = []
+    for fi in 0..mesh.faces.len() {
+        let tris = scalpta.mesh.triangulate_face_indices(mesh, fi)
+        for t in tris {
+            let a = mesh.verts[t.0]
+            let b = mesh.verts[t.1]
+            let c = mesh.verts[t.2]
+            let cr = b.sub(a).cross(c.sub(a))
+            if cr.len() <= 1e-14 { continue }
+            ta.push(a)
+            tb.push(b)
+            tc.push(c)
+            tf.push(fi)
+        }
+    }
+    if ta.len() == 0 { return .None }
+    let samples: Vec<f64> = []
+    for fi in 0..mesh.faces.len() {
+        if mesh.faces[fi].verts.len() < 3 { continue }
+        let n = mesh.face_normal(fi)
+        if n.len_sq() < 0.5 { continue }
+        let p = mesh.face_centroid(fi).add(n.scale(1e-6 * diag))
+        let dir = n.scale(-1.0)
+        let best_t = std.f64.INFINITY
+        for ti in 0..ta.len() {
+            if tf[ti] == fi { continue }
+            let a = ta[ti]
+            let b = tb[ti]
+            let c = tc[ti]
+            let e1 = b.sub(a)
+            let e2 = c.sub(a)
+            let h = dir.cross(e2)
+            let det = e1.dot(h)
+            if std.f64.abs(det) < 1e-12 { continue }
+            let inv = 1.0 / det
+            let s = p.sub(a)
+            let u = inv * s.dot(h)
+            if u < -1e-9 || u > 1.0 + 1e-9 { continue }
+            let q = s.cross(e1)
+            let v = inv * dir.dot(q)
+            if v < -1e-9 || u + v > 1.0 + 1e-9 { continue }
+            let t = inv * e2.dot(q)
+            if t > 1e-6 * diag && t < best_t { best_t = t }
+        }
+        if std.f64.is_finite(best_t) { samples.push(best_t) }
+    }
+    if samples.len() < 4 { return .None }
+    // insertion sort
+    let n = samples.len()
+    for i in 1..n {
+        let x = samples[i]
+        let j = i
+        while j > 0 && samples[j - 1] > x {
+            samples[j] = samples[j - 1]
+            j -= 1
+        }
+        samples[j] = x
+    }
+    let min_v = samples[0]
+    let pi = ((n - 1).to_f64() * 0.01).to_u64()
+    let p01 = samples[pi]
+    let med = samples[n / 2]
+    .Some((min_v, p01, med))
+}
+
+// --- 3-axis accessibility ----------------------------------------------------
+
+@derive(Copy)
+struct HitTri {
+    a: scalpta.math.Vec3
+    b: scalpta.math.Vec3
+    c: scalpta.math.Vec3
+    face_idx: u64
+}
+
+@derive(Copy)
+struct SampleTri {
+    a: scalpta.math.Vec3
+    b: scalpta.math.Vec3
+    c: scalpta.math.Vec3
+    normal: scalpta.math.Vec3
+    area: f64
+    face_idx: u64
+}
+
+priv fn is_stock_envelope_face(mesh: scalpta.mesh.PolyMesh, fi: u64, normal: scalpta.math.Vec3, bb: scalpta.math.Aabb, tol: f64) -> bool {
+    let NORMAL_COS = 0.999
+    let f = mesh.faces[fi]
+    if f.verts.len() < 3 { return false }
+    if normal.x >= NORMAL_COS {
+        for vi in f.verts { if std.f64.abs(mesh.verts[vi].x - bb.max.x) > tol { return false } }
+        return true
+    }
+    if normal.x <= -NORMAL_COS {
+        for vi in f.verts { if std.f64.abs(mesh.verts[vi].x - bb.min.x) > tol { return false } }
+        return true
+    }
+    if normal.y >= NORMAL_COS {
+        for vi in f.verts { if std.f64.abs(mesh.verts[vi].y - bb.max.y) > tol { return false } }
+        return true
+    }
+    if normal.y <= -NORMAL_COS {
+        for vi in f.verts { if std.f64.abs(mesh.verts[vi].y - bb.min.y) > tol { return false } }
+        return true
+    }
+    if normal.z >= NORMAL_COS {
+        for vi in f.verts { if std.f64.abs(mesh.verts[vi].z - bb.max.z) > tol { return false } }
+        return true
+    }
+    if normal.z <= -NORMAL_COS {
+        for vi in f.verts { if std.f64.abs(mesh.verts[vi].z - bb.min.z) > tol { return false } }
+        return true
+    }
+    false
+}
+
+priv fn axis_ray_hits_tri(origin: scalpta.math.Vec3, axis: u64, positive: bool, t_min: f64, tri: HitTri) -> bool {
+    let BARY_EPS = 1e-9
+    let ou: f64 = 0.0
+    let ov: f64 = 0.0
+    let ow: f64 = 0.0
+    let au: f64 = 0.0
+    let av: f64 = 0.0
+    let aw: f64 = 0.0
+    let bu: f64 = 0.0
+    let bv: f64 = 0.0
+    let bw: f64 = 0.0
+    let cu: f64 = 0.0
+    let cv: f64 = 0.0
+    let cw: f64 = 0.0
+    if axis == 0 {
+        ou = origin.y
+        ov = origin.z
+        ow = origin.x
+        au = tri.a.y
+        av = tri.a.z
+        aw = tri.a.x
+        bu = tri.b.y
+        bv = tri.b.z
+        bw = tri.b.x
+        cu = tri.c.y
+        cv = tri.c.z
+        cw = tri.c.x
+    } else if axis == 1 {
+        ou = origin.z
+        ov = origin.x
+        ow = origin.y
+        au = tri.a.z
+        av = tri.a.x
+        aw = tri.a.y
+        bu = tri.b.z
+        bv = tri.b.x
+        bw = tri.b.y
+        cu = tri.c.z
+        cv = tri.c.x
+        cw = tri.c.y
+    } else {
+        ou = origin.x
+        ov = origin.y
+        ow = origin.z
+        au = tri.a.x
+        av = tri.a.y
+        aw = tri.a.z
+        bu = tri.b.x
+        bv = tri.b.y
+        bw = tri.b.z
+        cu = tri.c.x
+        cv = tri.c.y
+        cw = tri.c.z
+    }
+    let area2 = (bu - au) * (cv - av) - (bv - av) * (cu - au)
+    if std.f64.abs(area2) < 1e-18 { return false }
+    let e0 = (bu - au) * (ov - av) - (bv - av) * (ou - au)
+    let e1 = (cu - bu) * (ov - bv) - (cv - bv) * (ou - bu)
+    let e2 = (au - cu) * (ov - cv) - (av - cv) * (ou - cu)
+    let tol = BARY_EPS * std.f64.abs(area2)
+    let inside = if area2 > 0.0 {
+        e0 >= -tol && e1 >= -tol && e2 >= -tol
+    } else {
+        e0 <= tol && e1 <= tol && e2 <= tol
+    }
+    if !inside { return false }
+    let w_hit = (e1 * aw + e2 * bw + e0 * cw) / area2
+    let t = if positive { w_hit - ow } else { ow - w_hit }
+    t > t_min
+}
+
+priv fn sample_visibility_mask(p: scalpta.math.Vec3, n: scalpta.math.Vec3, self_face_idx: u64, origin_tris: Vec<HitTri>, normal_eps: f64, t_min: f64) -> u8 {
+    let OVERHANG_COS = -1e-3
+    let origin = p.add(n.scale(normal_eps))
+    let mask: u8 = 0
+    for dir in 0u8..6u8 {
+        let dv = approach_vec(dir)
+        if n.dot(dv) < OVERHANG_COS { continue }
+        let asg = approach_axis_sign(dir)
+        let axis = asg.0
+        let positive = asg.1
+        let blocked = false
+        for tri in origin_tris {
+            if tri.face_idx == self_face_idx { continue }
+            if axis_ray_hits_tri(origin, axis, positive, t_min, tri) {
+                blocked = true
+                break
+            }
+        }
+        if !blocked { mask = mask | (1u8 << dir) }
+    }
+    mask
+}
+
+priv fn solve_exact_min_setup_cover(mask_present: Vec<bool>) -> Vec<u8> {
+    let any = false
+    for m in 1u8..64u8 {
+        if mask_present[m] { any = true }
+    }
+    if !any { return [0u8] }
+    for k in 1u8..=6u8 {
+        for combo in 1u8..64u8 {
+            if popcount6(combo) != k.to_u64() { continue }
+            let covers = true
+            for m in 1u8..64u8 {
+                if mask_present[m] && (m & combo) == 0 { covers = false
+                break }
+            }
+            if covers {
+                let out: Vec<u8> = []
+                for d in 0u8..6u8 {
+                    if (combo & (1u8 << d)) != 0 { out.push(d) }
+                }
+                return out
+            }
+        }
+    }
+    [0u8]
+}
+
+pub fn analyze_3axis_accessibility(mesh: scalpta.mesh.PolyMesh) -> AccessibilityReport {
+    let RULE = "non-stock faces (excludes outer bounding-box envelope faces whose vertices lie on the part AABB with matching outward normal)"
+    let total_faces = mesh.faces.len()
+    let bb = mesh.aabb()
+    let diag = std.f64.max(bb.size().len(), 1e-6)
+    let stock_tol = std.f64.clamp(1e-3 * diag, 1e-4, 0.05)
+    let normal_eps = std.f64.clamp(1e-4 * diag, 1e-5, 2e-3)
+    let t_min = 0.25 * normal_eps
+
+    let is_machined_face: Vec<bool> = Vec.filled(total_faces, false)
+    let stock_envelope_faces: u64 = 0
+    let machined_faces: u64 = 0
+    let face_sample_ranges: Vec<(u64, u64)> = Vec.filled(total_faces, (0u64, 0u64))
+    let hit_tris: Vec<HitTri> = []
+    let sample_tris: Vec<SampleTri> = []
+    let total_machined_area: f64 = 0.0
+
+    for fi in 0..total_faces {
+        let f = mesh.faces[fi]
+        let nverts = f.verts.len()
+        if nverts < 3 { continue }
+        let s_start = sample_tris.len()
+        if nverts == 3 {
+            let a = mesh.verts[f.verts[0]]
+            let b = mesh.verts[f.verts[1]]
+            let c = mesh.verts[f.verts[2]]
+            let cross = b.sub(a).cross(c.sub(a))
+            let len = cross.len()
+            if len <= 1e-14 { continue }
+            let n = cross.div(len)
+            let stock = is_stock_envelope_face(mesh, fi, n, bb, stock_tol)
+            if stock {
+                stock_envelope_faces += 1
+            } else {
+                is_machined_face[fi] = true
+                machined_faces += 1
+                let area = 0.5 * len
+                total_machined_area += area
+                sample_tris.push(SampleTri { a, b, c, normal: n, area, face_idx: fi })
+            }
+            hit_tris.push(HitTri { a, b, c, face_idx: fi })
+        } else {
+            let fn_raw = mesh.face_normal(fi)
+            let fn_len = fn_raw.len()
+            if fn_len <= 1e-14 { continue }
+            let f_normal = fn_raw.div(fn_len)
+            let stock = is_stock_envelope_face(mesh, fi, f_normal, bb, stock_tol)
+            if stock {
+                stock_envelope_faces += 1
+            } else {
+                is_machined_face[fi] = true
+                machined_faces += 1
+            }
+            for t in scalpta.mesh.triangulate_face_indices(mesh, fi) {
+                let a = mesh.verts[t.0]
+                let b = mesh.verts[t.1]
+                let c = mesh.verts[t.2]
+                let cross = b.sub(a).cross(c.sub(a))
+                let len = cross.len()
+                if len <= 1e-14 { continue }
+                let area = 0.5 * len
+                hit_tris.push(HitTri { a, b, c, face_idx: fi })
+                if !stock {
+                    total_machined_area += area
+                    sample_tris.push(SampleTri { a, b, c, normal: cross.div(len), area, face_idx: fi })
+                }
+            }
+        }
+        face_sample_ranges[fi] = (s_start, sample_tris.len())
+    }
+
+    if hit_tris.len() == 0 || machined_faces == 0 {
+        return AccessibilityReport {
+            machined_face_rule: RULE
+            total_faces
+            stock_envelope_faces
+            machined_faces: 0
+            accessible_faces: 0
+            undercut_faces: 0
+            total_machined_area_mm2: 0.0
+            inaccessible_area_mm2: 0.0
+            setup_directions: [0u8]
+            face_masks: []
+        }
+    }
+
+    let adaptive_subdiv = hit_tris.len() <= 2000 && total_machined_area > 1e-12
+    let target_cell_area = 0.002 * total_machined_area
+    let mask_present: Vec<bool> = Vec.filled(64, false)
+    let face_masks: Vec<FaceAccessibility> = []
+    let accessible_faces: u64 = 0
+    let undercut_faces: u64 = 0
+    let total_inaccessible_area: f64 = 0.0
+
+    for fi in 0..total_faces {
+        if !is_machined_face[fi] { continue }
+        let range = face_sample_ranges[fi]
+        if range.0 == range.1 { continue }
+        let face_area: f64 = 0.0
+        let face_inacc_area: f64 = 0.0
+        let common_mask: u8 = 0x3F
+        let union_mask: u8 = 0
+        let any_accessible = false
+        for ti in range.0..range.1 {
+            let tri = sample_tris[ti]
+            face_area += tri.area
+            let k: u64 = 1
+            if adaptive_subdiv && tri.area > target_cell_area {
+                k = std.num.clamp(std.f64.ceil(std.f64.sqrt(tri.area / target_cell_area)).to_u64(), 1, 8)
+            }
+            if k == 1 {
+                let c = tri.a.add(tri.b).add(tri.c).div(3.0)
+                let m = sample_visibility_mask(c, tri.normal, tri.face_idx, hit_tris.clone(), normal_eps, t_min)
+                if m == 0 {
+                    face_inacc_area += tri.area
+                } else {
+                    any_accessible = true
+                    common_mask &= m
+                    union_mask |= m
+                    mask_present[m.to_u64()] = true
+                }
+            } else {
+                let kf = k.to_f64()
+                let sub_area = tri.area / (kf * kf)
+                for i in 0..k {
+                    for j in 0..(k - i) {
+                        let u = (i.to_f64() + 1.0 / 3.0) / kf
+                        let v = (j.to_f64() + 1.0 / 3.0) / kf
+                        let w = 1.0 - u - v
+                        let p = tri.a.scale(w).add(tri.b.scale(u)).add(tri.c.scale(v))
+                        let m = sample_visibility_mask(p, tri.normal, tri.face_idx, hit_tris.clone(), normal_eps, t_min)
+                        if m == 0 {
+                            face_inacc_area += sub_area
+                        } else {
+                            any_accessible = true
+                            common_mask &= m
+                            union_mask |= m
+                            mask_present[m.to_u64()] = true
+                        }
+                        if j + 1 < k - i {
+                            let u2 = (i.to_f64() + 2.0 / 3.0) / kf
+                            let v2 = (j.to_f64() + 2.0 / 3.0) / kf
+                            let w2 = 1.0 - u2 - v2
+                            let p2 = tri.a.scale(w2).add(tri.b.scale(u2)).add(tri.c.scale(v2))
+                            let m2 = sample_visibility_mask(p2, tri.normal, tri.face_idx, hit_tris.clone(), normal_eps, t_min)
+                            if m2 == 0 {
+                                face_inacc_area += sub_area
+                            } else {
+                                any_accessible = true
+                                common_mask &= m2
+                                union_mask |= m2
+                                mask_present[m2.to_u64()] = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let dir_mask: u8 = if !any_accessible {
+            0
+        } else if common_mask != 0 {
+            common_mask
+        } else {
+            union_mask
+        }
+        let is_undercut = face_inacc_area > 1e-4 * std.f64.max(face_area, 1e-6)
+        if is_undercut { undercut_faces += 1 } else { accessible_faces += 1 }
+        total_inaccessible_area += face_inacc_area
+        face_masks.push(FaceAccessibility {
+            face_index: fi
+            area_mm2: face_area
+            inaccessible_area_mm2: face_inacc_area
+            dir_mask
+            is_undercut
+        })
+    }
+    let setup_directions = solve_exact_min_setup_cover(mask_present)
+    AccessibilityReport {
+        machined_face_rule: RULE
+        total_faces
+        stock_envelope_faces
+        machined_faces
+        accessible_faces
+        undercut_faces
+        total_machined_area_mm2: total_machined_area
+        inaccessible_area_mm2: total_inaccessible_area
+        setup_directions
+        face_masks
+    }
+}
+
+// --- main audit --------------------------------------------------------------
+
+pub fn audit_cnc_mesh_with_meta(part_name: str, mesh: scalpta.mesh.PolyMesh, meta: CadPartMeta, opts: CncOptions) -> CncReport fails { CadError } {
+    if mesh.verts.len() == 0 || mesh.faces.len() == 0 {
+        fail CadError { message: "cannot run CNC DFM on empty mesh '$part_name'", usage: false }
+    }
+    let scaled = mesh.clone()
+    if std.f64.is_finite(opts.scale_to_mm) && opts.scale_to_mm > 0.0 && std.f64.abs(opts.scale_to_mm - 1.0) > 1e-12 {
+        scaled.scale_xyz(opts.scale_to_mm, opts.scale_to_mm, opts.scale_to_mm)
+    }
+    let inv = scalpta.invariants.compute(scaled)
+    let features = mesh_cylinder_features(scaled, meta.clone())
+    let bores = bores_from_features(features.clone())
+    let checks: Vec<CncCheck> = []
+
+    // 1. watertight
+    if inv.is_valid_solid() {
+        checks.push(CncCheck {
+            id: "watertight_solid"
+            status: .Pass
+            summary: "closed manifold solid (V=${scaled.verts.len()}, F=${scaled.faces.len()})".clone()
+            hint: .None
+        })
+    } else {
+        checks.push(CncCheck {
+            id: "watertight_solid"
+            status: .Fail
+            summary: "non-watertight mesh (boundary=${inv.boundary_edges}, non_manifold=${inv.non_manifold_edges})".clone()
+            hint: .Some("CAM toolpaths require a watertight closed solid; repair open seams first")
+        })
+    }
+
+    // 2. bore L/D
+    let max_ld: f64 = 0.0
+    let worst_desc = ""
+    for b in bores {
+        if b.diameter > 1e-6 {
+            let ld = b.height / b.diameter
+            if ld > max_ld {
+                max_ld = ld
+                worst_desc = "O${scalpta.math.fmt_f64(b.diameter, 2)}mm x ${scalpta.math.fmt_f64(b.height, 2)}mm deep (L/D=${scalpta.math.fmt_f64(ld, 1)})".clone()
+            }
+        }
+    }
+    if bores.len() == 0 {
+        checks.push(CncCheck { id: "bore_depth_ratio", status: .Pass, summary: "no drilled bores detected", hint: .None })
+    } else if max_ld <= 4.0 {
+        checks.push(CncCheck {
+            id: "bore_depth_ratio"
+            status: .Pass
+            summary: "${bores.len()} bore(s), max L/D=${scalpta.math.fmt_f64(max_ld, 2)} (${worst_desc})".clone()
+            hint: .None
+        })
+    } else if max_ld <= 8.0 {
+        checks.push(CncCheck {
+            id: "bore_depth_ratio"
+            status: .Warn
+            summary: "deep bore detected: ${worst_desc}".clone()
+            hint: .Some("L/D > 4 requires peck drilling or parabolic flute drills; keep <= 4x where possible")
+        })
+    } else {
+        checks.push(CncCheck {
+            id: "bore_depth_ratio"
+            status: .Fail
+            summary: "excessive bore aspect ratio: ${worst_desc}".clone()
+            hint: .Some("widen bore diameter, reduce depth, or drill from both sides")
+        })
+    }
+
+    // 3. internal corner radius
+    let min_concave_r = min_concave_fillet_radius(scaled, meta.clone(), features.clone())
+    let sharp_edges = count_sharp_concave_internal_edges(scaled, meta.clone(), features.clone())
+    if min_concave_r is .Some(r) {
+        if r + 1e-4 >= opts.min_endmill_radius_mm {
+            checks.push(CncCheck {
+                id: "internal_corner_radius"
+                status: .Pass
+                summary: "smallest internal concave fillet R=${scalpta.math.fmt_f64(r, 2)}mm >= min tool R=${scalpta.math.fmt_f64(opts.min_endmill_radius_mm, 2)}mm".clone()
+                hint: .None
+            })
+        } else {
+            checks.push(CncCheck {
+                id: "internal_corner_radius"
+                status: .Warn
+                summary: "tight internal fillet R=${scalpta.math.fmt_f64(r, 2)}mm < target endmill R=${scalpta.math.fmt_f64(opts.min_endmill_radius_mm, 2)}mm".clone()
+                hint: .Some("increase internal corner radius to >= ${scalpta.math.fmt_f64(opts.min_endmill_radius_mm, 2)}mm or use a smaller micro-endmill".clone())
+            })
+        }
+    } else if sharp_edges > 0 && opts.machine != .Lathe {
+        checks.push(CncCheck {
+            id: "internal_corner_radius"
+            status: .Warn
+            summary: "${sharp_edges} sharp internal concave edge(s) with R=0mm detected".clone()
+            hint: .Some("add vertical pocket fillets R >= ${scalpta.math.fmt_f64(opts.min_endmill_radius_mm, 2)}mm (or dogbone relief) because rotating endmills cannot cut sharp 90 degree internal corners".clone())
+        })
+    } else {
+        checks.push(CncCheck { id: "internal_corner_radius", status: .Pass, summary: "no tight or sharp internal pocket corners detected", hint: .None })
+    }
+
+    // 4. thin wall
+    let min_wall_req = opts.material.min_wall_mm()
+    let wt = wall_thickness_estimate(scaled)
+    if wt is .Some(w3) {
+        let p01 = w3.1
+        let med = w3.2
+        let mat_debug = opts.material.debug_name()
+        if p01 < min_wall_req * 0.7 {
+            checks.push(CncCheck {
+                id: "thin_wall_chatter"
+                status: .Fail
+                summary: "wall_p01=${scalpta.math.fmt_f64(p01, 2)}mm is below ${mat_debug} CNC minimum ${scalpta.math.fmt_f64(min_wall_req, 2)}mm".clone()
+                hint: .Some("thicken walls to >= ${scalpta.math.fmt_f64(min_wall_req, 2)}mm to avoid deflection and machining chatter".clone())
+            })
+        } else if p01 < min_wall_req {
+            checks.push(CncCheck {
+                id: "thin_wall_chatter"
+                status: .Warn
+                summary: "thin wall_p01=${scalpta.math.fmt_f64(p01, 2)}mm approaches ${mat_debug} floor ${scalpta.math.fmt_f64(min_wall_req, 2)}mm".clone()
+                hint: .Some("target >= ${scalpta.math.fmt_f64(min_wall_req, 2)}mm wall thickness for rigid milling".clone())
+            })
+        } else {
+            checks.push(CncCheck {
+                id: "thin_wall_chatter"
+                status: .Pass
+                summary: "wall_p01=${scalpta.math.fmt_f64(p01, 2)}mm (med=${scalpta.math.fmt_f64(med, 2)}mm) >= ${mat_debug} floor ${scalpta.math.fmt_f64(min_wall_req, 2)}mm".clone()
+                hint: .None
+            })
+        }
+    } else {
+        checks.push(CncCheck {
+            id: "thin_wall_chatter"
+            status: .Pass
+            summary: "wall thickness check skipped (insufficient opposing faces)"
+            hint: .None
+        })
+    }
+
+    // 5. standard drill size
+    let non_std: Vec<str> = []
+    for b in bores {
+        if !is_standard_metric_drill(b.diameter) {
+            non_std.push("O${scalpta.math.fmt_f64(b.diameter, 3)}mm".clone())
+        }
+    }
+    if non_std.len() == 0 {
+        let sum = if bores.len() == 0 { "no bores to check" } else { "all ${bores.len()} bore(s) match standard metric drill/ream sizes".clone() }
+        checks.push(CncCheck { id: "standard_drill_size", status: .Pass, summary: sum, hint: .None })
+    } else {
+        checks.push(CncCheck {
+            id: "standard_drill_size"
+            status: .Warn
+            summary: "non-standard bore diameter(s): ${std.text.join(non_std, ", ")}".clone()
+            hint: .Some("use standard 0.5mm/1.0mm drill increments or plan helical interpolation / boring bar")
+        })
+    }
+
+    // 6. setup accessibility
+    let estimated_setups: u64 = 1
+    let undercut_area_mm2: f64 = 0.0
+    let accessibility: Option<AccessibilityReport> = .None
+    if opts.machine == .ThreeAxis {
+        let acc = analyze_3axis_accessibility(scaled)
+        let setups = std.num.max(acc.setup_directions.len(), 1)
+        let dirs: Vec<str> = []
+        for d in acc.setup_directions { dirs.push(approach_label(d)) }
+        let dirs_joined = std.text.join(dirs, ", ")
+        let mlabel = opts.machine.label()
+        let scope_desc = "${acc.machined_faces} machined face(s) excluding ${acc.stock_envelope_faces} stock-envelope face(s)".clone()
+        if acc.undercut_faces > 0 {
+            checks.push(CncCheck {
+                id: "setup_accessibility"
+                status: .Fail
+                summary: "undercut detected on ${mlabel}: ${acc.undercut_faces} face(s), ${scalpta.math.fmt_f64(acc.inaccessible_area_mm2, 2)} mm2 inaccessible from +-X/+-Y/+-Z; ${setups} setup(s) [${dirs_joined}] for remaining ${acc.accessible_faces}/${acc.machined_faces} machined faces (${scope_desc})".clone()
+                hint: .Some("eliminate internal overhangs/undercuts, add T-slot/lollipop tooling, or switch to 5-axis machining")
+            })
+        } else if setups <= 2 {
+            checks.push(CncCheck {
+                id: "setup_accessibility"
+                status: .Pass
+                summary: "${setups} setup(s) on ${mlabel} [${dirs_joined}] (${scope_desc}; 0 undercuts)".clone()
+                hint: .None
+            })
+        } else {
+            checks.push(CncCheck {
+                id: "setup_accessibility"
+                status: .Warn
+                summary: "${setups} setups required on ${mlabel} [${dirs_joined}] (${scope_desc}; 0 undercuts)".clone()
+                hint: .Some("align pockets/features to fewer orthogonal faces or switch to 5-axis indexing")
+            })
+        }
+        estimated_setups = setups
+        undercut_area_mm2 = acc.inaccessible_area_mm2
+        accessibility = .Some(acc)
+    } else {
+        let approach_axes = count_distinct_bore_axes(bores)
+        let setups = if opts.machine == .FiveAxis {
+            if approach_axes > 3 { 2 } else { 1 }
+        } else {
+            std.num.max(approach_axes, 1)
+        }
+        let mlabel = opts.machine.label()
+        if setups <= 2 {
+            checks.push(CncCheck {
+                id: "setup_accessibility"
+                status: .Pass
+                summary: "${setups} estimated setup(s) on ${mlabel} (${approach_axes} bore axis/axes)".clone()
+                hint: .None
+            })
+        } else {
+            checks.push(CncCheck {
+                id: "setup_accessibility"
+                status: .Warn
+                summary: "${setups} setups required on ${mlabel} (${approach_axes} distinct bore axes)".clone()
+                hint: .Some("align features to fewer orthogonal faces or switch to 5-axis indexing")
+            })
+        }
+        estimated_setups = setups
+    }
+
+    let overall: CncCheckStatus = .Pass
+    for c in checks {
+        if c.status == .Fail { overall = .Fail
+        break }
+        if c.status == .Warn { overall = .Warn }
+    }
+    let size_mm: [f64; 3] = [inv.size.x, inv.size.y, inv.size.z]
+    CncReport {
+        part_name: part_name.clone()
+        machine: opts.machine
+        material: opts.material
+        overall
+        size_mm
+        bore_count: bores.len()
+        estimated_setups
+        undercut_area_mm2
+        accessibility
+        checks
+    }
+}
+
+pub fn audit_cnc_mesh(part_name: str, mesh: scalpta.mesh.PolyMesh, opts: CncOptions) -> CncReport fails { CadError } {
+    let r = audit_cnc_mesh_with_meta(part_name, mesh, CadPartMeta.empty(), opts)?
+    r
+}
+
+pub fn audit_cnc_scene_with_metas(scene: scalpta.scene.Scene, metas: Vec<CadPartMeta>, opts_in: CncOptions) -> Vec<CncReport> fails { CadError } {
+    let opts = opts_in
+    if std.f64.abs(opts.scale_to_mm - 1.0) <= 1e-12 && scene.unit != .Millimeter {
+        opts.scale_to_mm = scene.unit.meters_per_unit() * 1000.0
+    }
+    let reports: Vec<CncReport> = []
+    let (names, meshes) = scene.all_parts()
+    for i in 0..names.len() {
+        if meshes[i].verts.len() == 0 || meshes[i].faces.len() == 0 { continue }
+        let meta = if i < metas.len() { metas[i].clone() } else { CadPartMeta.empty() }
+        reports.push(audit_cnc_mesh_with_meta(names[i], meshes[i], meta, opts)?)
+    }
+    if reports.len() == 0 {
+        fail CadError { message: "scene contains no parts", usage: false }
+    }
+    reports
+}
+
+pub fn audit_cnc_scene(scene: scalpta.scene.Scene, opts: CncOptions) -> Vec<CncReport> fails { CadError } {
+    let r = audit_cnc_scene_with_metas(scene, [], opts)?
+    r
+}
+
+// --- JSON serialization ------------------------------------------------------
+
+pub fn cnc_report_json(r: CncReport) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n  \"part_name\": ")
+    b.push_str(jstr(r.part_name))
+    b.push_str(",\n  \"machine\": ")
+    b.push_str(jstr(r.machine.json_name()))
+    b.push_str(",\n  \"material\": ")
+    b.push_str(jstr(r.material.json_name()))
+    b.push_str(",\n  \"overall\": ")
+    b.push_str(jstr(r.overall.json_name()))
+    b.push_str(",\n  \"size_mm\": [")
+    b.push_str(jnum(r.size_mm[0]))
+    b.push_str(", ")
+    b.push_str(jnum(r.size_mm[1]))
+    b.push_str(", ")
+    b.push_str(jnum(r.size_mm[2]))
+    b.push_str("],\n  \"bore_count\": ${r.bore_count}")
+    b.push_str(",\n  \"estimated_setups\": ${r.estimated_setups}")
+    b.push_str(",\n  \"undercut_area_mm2\": ")
+    b.push_str(jnum(r.undercut_area_mm2))
+    if r.accessibility is .Some(acc) {
+        b.push_str(",\n  \"accessibility\": ")
+        b.push_str(accessibility_json(acc))
+    }
+    b.push_str(",\n  \"checks\": [")
+    for i in 0..r.checks.len() {
+        if i > 0 { b.push_str(", ") }
+        let c = r.checks[i]
+        b.push_str("{\"id\": ")
+        b.push_str(jstr(c.id))
+        b.push_str(", \"status\": ")
+        b.push_str(jstr(c.status.json_name()))
+        b.push_str(", \"summary\": ")
+        b.push_str(jstr(c.summary))
+        if c.hint is .Some(h) {
+            b.push_str(", \"hint\": ")
+            b.push_str(jstr(h))
+        }
+        b.push_str("}")
+    }
+    b.push_str("]\n}")
+    b.to_str() ?? "{}"
+}
+
+priv fn accessibility_json(a: AccessibilityReport) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n    \"machined_face_rule\": ")
+    b.push_str(jstr(a.machined_face_rule))
+    b.push_str(",\n    \"total_faces\": ${a.total_faces}")
+    b.push_str(",\n    \"stock_envelope_faces\": ${a.stock_envelope_faces}")
+    b.push_str(",\n    \"machined_faces\": ${a.machined_faces}")
+    b.push_str(",\n    \"accessible_faces\": ${a.accessible_faces}")
+    b.push_str(",\n    \"undercut_faces\": ${a.undercut_faces}")
+    b.push_str(",\n    \"total_machined_area_mm2\": ")
+    b.push_str(jnum(a.total_machined_area_mm2))
+    b.push_str(",\n    \"inaccessible_area_mm2\": ")
+    b.push_str(jnum(a.inaccessible_area_mm2))
+    b.push_str(",\n    \"setup_directions\": [")
+    for i in 0..a.setup_directions.len() {
+        if i > 0 { b.push_str(", ") }
+        b.push_str(jstr(approach_label(a.setup_directions[i])))
+    }
+    b.push_str("],\n    \"face_masks\": [")
+    for i in 0..a.face_masks.len() {
+        if i > 0 { b.push_str(", ") }
+        let m = a.face_masks[i]
+        b.push_str("{\"face_index\": ${m.face_index}, \"area_mm2\": ")
+        b.push_str(jnum(m.area_mm2))
+        b.push_str(", \"inaccessible_area_mm2\": ")
+        b.push_str(jnum(m.inaccessible_area_mm2))
+        b.push_str(", \"dir_mask\": ${m.dir_mask}, \"is_undercut\": ${if m.is_undercut { "true" } else { "false" }}}")
+    }
+    b.push_str("]\n  }")
+    b.to_str() ?? "{}"
+}
+
+pub fn cnc_parts_json(reports: Vec<CncReport>) -> str {
+    let all_ok = true
+    for r in reports {
+        if r.overall == .Fail { all_ok = false }
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n  \"machinable\": ${if all_ok { "true" } else { "false" }},\n  \"parts\": [")
+    for i in 0..reports.len() {
+        if i > 0 { b.push_str(", ") }
+        b.push_str(cnc_report_json(reports[i].clone()))
+    }
+    b.push_str("]\n}")
+    b.to_str() ?? "{}"
+}
+
+test "cnc accessibility pocketed plate and hollow box" {
+    let sc = scalpta.scene.Scene.new()
+    let _ = scalpta.lang.eval_script(mut sc, .Pipe, "units(\"mm\")\nplate = box(60, 40, 10) | cut(box(30, 20, 6, at=(0, 0, 5)))\n", .None)?
+    let plate = sc.get_part("plate")?
+    let rep = audit_cnc_mesh("plate", plate, CncOptions {})?
+    assert rep.estimated_setups == 1
+    assert rep.undercut_area_mm2 == 0.0
+    assert rep.accessibility is .Some(acc) && acc.undercut_faces == 0
+}
+
+test "cnc deep bore fails and cradle detects undercuts" {
+    let sc = scalpta.scene.Scene.new()
+    let _ = scalpta.lang.eval_script(mut sc, .Pipe, "units(\"mm\")\nblock = box(30, 30, 40) | cut(cyl(1.5, 50, segs=32))\n", .None)?
+    let block = sc.get_part("block")?
+    let rep = audit_cnc_mesh("block", block, CncOptions {})?
+    assert rep.overall == .Fail
+    assert rep.bore_count >= 1
+    let hollow_script = "units(\"mm\")\nhollow = box(40, 40, 40) | cut(box(20, 20, 20))\n"
+    let sc2 = scalpta.scene.Scene.new()
+    let _ = scalpta.lang.eval_script(mut sc2, .Pipe, hollow_script, .None)?
+    let hollow = sc2.get_part("hollow")?
+    let rep2 = audit_cnc_mesh("hollow", hollow, CncOptions {})?
+    assert rep2.undercut_area_mm2 > 2300.0 && rep2.undercut_area_mm2 < 2500.0
+    assert rep2.overall == .Fail
+}

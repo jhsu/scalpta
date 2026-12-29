@@ -1,0 +1,508 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scalpta contributors, 2026-12-28: pure-Blood port of sculta-cad NURBS surface evaluator,
+// Coons patch construction, STEP B-spline curve sampling, and deterministic tessellation.
+
+namespace scalpta.cad
+
+pub const MAX_NURBS_DEGREE: u64 = 25
+
+pub struct NurbsTessOptions {
+    pub u_segs: u64 = 24
+    pub v_segs: u64 = 24
+    pub op_id: u64 = 1
+}
+
+pub struct NurbsSurface {
+    pub degree_u: u64
+    pub degree_v: u64
+    pub knots_u: Vec<f64>
+    pub knots_v: Vec<f64>
+    pub ctrl_pts: Vec<Vec<scalpta.math.Vec3>>
+    pub weights: Vec<Vec<f64>>
+}
+
+priv fn expand_step_knots(mults: Vec<u64>, unique: Vec<f64>, expected: u64) -> Vec<f64> fails { CadError } {
+    if mults.len() != unique.len() || mults.len() == 0 {
+        fail CadError { message: "STEP knot multiplicities and knot values must be non-empty with equal length", usage: false }
+    }
+    let total: u64 = 0
+    for i in 0..mults.len() {
+        let m = mults[i]
+        if m > 1000000000000 {
+            fail CadError { message: "STEP knot multiplicity sum overflow", usage: false }
+        }
+        if total > 1000000000000 - m {
+            fail CadError { message: "STEP knot multiplicity sum overflow", usage: false }
+        }
+        total += m
+    }
+    if total != expected {
+        fail CadError { message: "STEP knot multiplicity sum ${total} != expected knot count ${expected}", usage: false }
+    }
+    let out: Vec<f64> = Vec.with_capacity(total)
+    for i in 0..mults.len() {
+        for _ in 0..mults[i] {
+            out.push(unique[i])
+        }
+    }
+    out
+}
+
+priv fn uniform_clamped_knots(n_ctrl: u64, degree: u64) -> Vec<f64> {
+    let m = n_ctrl + degree + 1
+    let knots: Vec<f64> = Vec.filled(m, 0.0)
+    let internal = m - 2 * (degree + 1)
+    let denom = (if internal > 0 { internal + 1 } else { 1 }).to_f64()
+    for i in 0..m {
+        if i <= degree {
+            knots[i] = 0.0
+        } else if i >= m - degree - 1 {
+            knots[i] = 1.0
+        } else {
+            knots[i] = (i - degree).to_f64() / denom
+        }
+    }
+    knots
+}
+
+pub fn NurbsSurface.new(
+    degree_u: u64
+    degree_v: u64
+    knots_u: Vec<f64>
+    knots_v: Vec<f64>
+    ctrl_pts: Vec<Vec<scalpta.math.Vec3>>
+    weights: Option<Vec<Vec<f64>>>
+) -> NurbsSurface fails { CadError } {
+    let nu = ctrl_pts.len()
+    if nu < 2 {
+        fail CadError { message: "NURBS surface requires at least 2 control rows in U", usage: false }
+    }
+    let nv = ctrl_pts[0].len()
+    let rect = nv >= 2
+    for row in ctrl_pts {
+        if row.len() != nv { rect = false }
+    }
+    if nv < 2 || !rect {
+        fail CadError { message: "NURBS control net must be rectangular with at least 2 columns in V", usage: false }
+    }
+    if degree_u == 0 || degree_u >= nu || degree_u > MAX_NURBS_DEGREE
+        || degree_v == 0 || degree_v >= nv || degree_v > MAX_NURBS_DEGREE {
+        fail CadError {
+            message: "invalid NURBS degrees (${degree_u}, ${degree_v}) for control net ${nu}x${nv} (max degree ${MAX_NURBS_DEGREE})"
+            usage: false
+        }
+    }
+    if knots_u.len() != nu + degree_u + 1 {
+        fail CadError {
+            message: "knots_u length ${knots_u.len()} != nu (${nu}) + degree_u (${degree_u}) + 1"
+            usage: false
+        }
+    }
+    if knots_v.len() != nv + degree_v + 1 {
+        fail CadError {
+            message: "knots_v length ${knots_v.len()} != nv (${nv}) + degree_v (${degree_v}) + 1"
+            usage: false
+        }
+    }
+    for i in 0..(knots_u.len() - 1) {
+        if !std.f64.is_finite(knots_u[i]) || !std.f64.is_finite(knots_u[i + 1]) || knots_u[i + 1] < knots_u[i] {
+            fail CadError { message: "NURBS knot vectors must be finite and non-decreasing", usage: false }
+        }
+    }
+    for i in 0..(knots_v.len() - 1) {
+        if !std.f64.is_finite(knots_v[i]) || !std.f64.is_finite(knots_v[i + 1]) || knots_v[i + 1] < knots_v[i] {
+            fail CadError { message: "NURBS knot vectors must be finite and non-decreasing", usage: false }
+        }
+    }
+    let w_final: Vec<Vec<f64>> = []
+    if weights is .Some(w) {
+        let ok = w.len() == nu
+        for row in w {
+            if row.len() != nv { ok = false }
+            for v in row {
+                if !std.f64.is_finite(v) || v <= 0.0 { ok = false }
+            }
+        }
+        if !ok {
+            fail CadError { message: "NURBS weights must match control net and be finite and strictly positive", usage: false }
+        }
+        w_final = w.clone()
+    } else {
+        for _ in 0..nu {
+            w_final.push(Vec.filled(nv, 1.0))
+        }
+    }
+    NurbsSurface {
+        degree_u
+        degree_v
+        knots_u: knots_u.clone()
+        knots_v: knots_v.clone()
+        ctrl_pts: ctrl_pts.clone()
+        weights: w_final
+    }
+}
+
+pub fn NurbsSurface.from_step_knots(
+    degree_u: u64
+    degree_v: u64
+    mults_u: Vec<u64>
+    unique_knots_u: Vec<f64>
+    mults_v: Vec<u64>
+    unique_knots_v: Vec<f64>
+    ctrl_pts: Vec<Vec<scalpta.math.Vec3>>
+    weights: Option<Vec<Vec<f64>>>
+) -> NurbsSurface fails { CadError } {
+    let nu = ctrl_pts.len()
+    if nu < 2 {
+        fail CadError { message: "NURBS surface requires at least 2 control rows in U", usage: false }
+    }
+    let nv = ctrl_pts[0].len()
+    let rect = nv >= 2
+    for row in ctrl_pts {
+        if row.len() != nv { rect = false }
+    }
+    if nv < 2 || !rect {
+        fail CadError { message: "NURBS control net must be rectangular with at least 2 columns in V", usage: false }
+    }
+    if degree_u == 0 || degree_u >= nu || degree_u > MAX_NURBS_DEGREE
+        || degree_v == 0 || degree_v >= nv || degree_v > MAX_NURBS_DEGREE {
+        fail CadError {
+            message: "invalid NURBS degrees (${degree_u}, ${degree_v}) for control net ${nu}x${nv} (max degree ${MAX_NURBS_DEGREE})"
+            usage: false
+        }
+    }
+    let expected_u = nu + degree_u + 1
+    let expected_v = nv + degree_v + 1
+    let knots_u = expand_step_knots(mults_u, unique_knots_u, expected_u)?
+    let knots_v = expand_step_knots(mults_v, unique_knots_v, expected_v)?
+    let r = NurbsSurface.new(degree_u, degree_v, knots_u, knots_v, ctrl_pts, weights)?
+    r
+}
+
+pub fn NurbsSurface.clamped_uniform(
+    degree_u: u64
+    degree_v: u64
+    ctrl_pts: Vec<Vec<scalpta.math.Vec3>>
+    weights: Option<Vec<Vec<f64>>>
+) -> NurbsSurface fails { CadError } {
+    let nu = ctrl_pts.len()
+    if nu < 2 {
+        fail CadError { message: "control net must be at least 2x2", usage: false }
+    }
+    let nv = ctrl_pts[0].len()
+    if nv < 2 {
+        fail CadError { message: "control net must be at least 2x2", usage: false }
+    }
+    let du = std.num.clamp(degree_u, 1, nu - 1)
+    let dv = std.num.clamp(degree_v, 1, nv - 1)
+    let ku = uniform_clamped_knots(nu, du)
+    let kv = uniform_clamped_knots(nv, dv)
+    let r = NurbsSurface.new(du, dv, ku, kv, ctrl_pts, weights)?
+    r
+}
+
+pub fn NurbsSurface.bilinear_patch(p00: scalpta.math.Vec3, p10: scalpta.math.Vec3, p01: scalpta.math.Vec3, p11: scalpta.math.Vec3) -> NurbsSurface fails { CadError } {
+    let r = NurbsSurface.clamped_uniform(1, 1, [[p00, p01], [p10, p11]], .None)?
+    r
+}
+
+pub fn NurbsSurface.coons_patch(
+    u0_curve: Vec<scalpta.math.Vec3>
+    u1_curve: Vec<scalpta.math.Vec3>
+    v0_curve: Vec<scalpta.math.Vec3>
+    v1_curve: Vec<scalpta.math.Vec3>
+) -> NurbsSurface fails { CadError } {
+    let nv = u0_curve.len()
+    let nu = v0_curve.len()
+    if nv < 2 || u1_curve.len() != nv || nu < 2 || v1_curve.len() != nu {
+        fail CadError { message: "Coons patch opposing boundary curves must have matching lengths >= 2", usage: false }
+    }
+    let p00 = u0_curve[0]
+    let p01 = u0_curve[nv - 1]
+    let p10 = u1_curve[0]
+    let p11 = u1_curve[nv - 1]
+    let net: Vec<Vec<scalpta.math.Vec3>> = []
+    for i in 0..nu {
+        let u = i.to_f64() / (nu - 1).to_f64()
+        let row: Vec<scalpta.math.Vec3> = []
+        for j in 0..nv {
+            let v = j.to_f64() / (nv - 1).to_f64()
+            let lc = u0_curve[j].scale(1.0 - u).add(u1_curve[j].scale(u))
+            let ld = v0_curve[i].scale(1.0 - v).add(v1_curve[i].scale(v))
+            let bl = p00.scale((1.0 - u) * (1.0 - v))
+                .add(p10.scale(u * (1.0 - v)))
+                .add(p01.scale((1.0 - u) * v))
+                .add(p11.scale(u * v))
+            row.push(lc.add(ld).sub(bl))
+        }
+        net.push(row)
+    }
+    let du = if nu - 1 < 3 { nu - 1 } else { 3 }
+    let dv = if nv - 1 < 3 { nv - 1 } else { 3 }
+    let r = NurbsSurface.clamped_uniform(du, dv, net, .None)?
+    r
+}
+
+pub fn NurbsSurface.domain(s: NurbsSurface) -> ((f64, f64), (f64, f64)) {
+    let u0 = s.knots_u[s.degree_u]
+    let u1 = s.knots_u[s.ctrl_pts.len()]
+    let v0 = s.knots_v[s.degree_v]
+    let v1 = s.knots_v[s.ctrl_pts[0].len()]
+    ((u0, u1), (v0, v1))
+}
+
+pub fn NurbsSurface.eval_point(s: NurbsSurface, u: f64, v: f64) -> scalpta.math.Vec3 {
+    s.eval_point_and_partials(u, v).0
+}
+
+pub fn NurbsSurface.eval_point_and_partials(s: NurbsSurface, u: f64, v: f64) -> (scalpta.math.Vec3, scalpta.math.Vec3, scalpta.math.Vec3) {
+    let d = s.domain()
+    let uc = std.f64.clamp(u, d.0.0, d.0.1)
+    let vc = std.f64.clamp(v, d.1.0, d.1.1)
+    let nu = s.ctrl_pts.len()
+    let nv = s.ctrl_pts[0].len()
+    let span_u = find_knot_span(nu, s.degree_u, uc, s.knots_u.clone())
+    let span_v = find_knot_span(nv, s.degree_v, vc, s.knots_v.clone())
+    let bu_pair = basis_and_first_deriv(span_u, uc, s.degree_u, s.knots_u.clone())
+    let bv_pair = basis_and_first_deriv(span_v, vc, s.degree_v, s.knots_v.clone())
+    let bu = bu_pair.0
+    let dbu = bu_pair.1
+    let bv = bv_pair.0
+    let dbv = bv_pair.1
+    let a = scalpta.math.Vec3.zero()
+    let au = scalpta.math.Vec3.zero()
+    let av = scalpta.math.Vec3.zero()
+    let w: f64 = 0.0
+    let wu: f64 = 0.0
+    let wv: f64 = 0.0
+    for iu in 0..=s.degree_u {
+        let ci = span_u - s.degree_u + iu
+        for iv in 0..=s.degree_v {
+            let cj = span_v - s.degree_v + iv
+            let wt = s.weights[ci][cj]
+            let p = s.ctrl_pts[ci][cj]
+            let b_uv = bu[iu] * bv[iv] * wt
+            let du_v = dbu[iu] * bv[iv] * wt
+            let u_dv = bu[iu] * dbv[iv] * wt
+            a = a.add(p.scale(b_uv))
+            au = au.add(p.scale(du_v))
+            av = av.add(p.scale(u_dv))
+            w += b_uv
+            wu += du_v
+            wv += u_dv
+        }
+    }
+    let inv_w = if std.f64.abs(w) > 1e-15 { 1.0 / w } else { 1.0 }
+    let pos = a.scale(inv_w)
+    let su = au.sub(pos.scale(wu)).scale(inv_w)
+    let sv = av.sub(pos.scale(wv)).scale(inv_w)
+    (pos, su, sv)
+}
+
+pub fn NurbsSurface.eval_point_and_normal(s: NurbsSurface, u: f64, v: f64) -> (scalpta.math.Vec3, scalpta.math.Vec3) {
+    let p = s.eval_point_and_partials(u, v)
+    let n = p.1.cross(p.2)
+    let un = if n.len_sq() > 1e-24 { n.normalized() } else { scalpta.math.Vec3.unit_z() }
+    (p.0, un)
+}
+
+pub fn NurbsSurface.project_uv(s: NurbsSurface, target: scalpta.math.Vec3) -> (f64, f64) {
+    let d = s.domain()
+    let u0 = d.0.0; let u1 = d.0.1; let v0 = d.1.0; let v1 = d.1.1
+    let GRID: u64 = 16
+    let best_u = 0.5 * (u0 + u1)
+    let best_v = 0.5 * (v0 + v1)
+    let best_d2 = std.f64.INFINITY
+    for i in 0..=GRID {
+        let u = u0 + (u1 - u0) * (i.to_f64() / GRID.to_f64())
+        for j in 0..=GRID {
+            let v = v0 + (v1 - v0) * (j.to_f64() / GRID.to_f64())
+            let d2 = s.eval_point(u, v).sub(target).len_sq()
+            if d2 < best_d2 {
+                best_d2 = d2
+                best_u = u
+                best_v = v
+            }
+        }
+    }
+    let u = best_u
+    let v = best_v
+    for _ in 0..12 {
+        let pp = s.eval_point_and_partials(u, v)
+        let p = pp.0; let su = pp.1; let sv = pp.2
+        let r = p.sub(target)
+        let d2 = r.len_sq()
+        if d2 <= 1e-22 { break }
+        let a00 = su.dot(su)
+        let a01 = su.dot(sv)
+        let a11 = sv.dot(sv)
+        let det = a00 * a11 - a01 * a01
+        if std.f64.abs(det) <= 1e-24 { break }
+        let b0 = -su.dot(r)
+        let b1 = -sv.dot(r)
+        let du = (a11 * b0 - a01 * b1) / det
+        let dv = (a00 * b1 - a01 * b0) / det
+        let step: f64 = 1.0
+        let improved = false
+        let step_mag = 1.0
+        for _ in 0..5 {
+            let nu = std.f64.clamp(u + du * step, u0, u1)
+            let nv = std.f64.clamp(v + dv * step, v0, v1)
+            let nd2 = s.eval_point(nu, nv).sub(target).len_sq()
+            if nd2 < d2 {
+                u = nu
+                v = nv
+                improved = true
+                step_mag = step
+                break
+            }
+            step *= 0.5
+        }
+        if !improved || std.f64.max(std.f64.abs(du * step_mag), std.f64.abs(dv * step_mag)) <= 1e-11 {
+            break
+        }
+    }
+    (u, v)
+}
+
+pub fn NurbsSurface.tessellate(s: NurbsSurface, opts: NurbsTessOptions) -> scalpta.mesh.PolyMesh fails { CadError } {
+    let u_segs = std.num.clamp(opts.u_segs, 2, 256)
+    let v_segs = std.num.clamp(opts.v_segs, 2, 256)
+    let d = s.domain()
+    let u0 = d.0.0; let u1 = d.0.1; let v0 = d.1.0; let v1 = d.1.1
+    let m = scalpta.mesh.PolyMesh.new()
+    let grid: Vec<Vec<u64>> = []
+    for i in 0..=u_segs {
+        let u = u0 + (u1 - u0) * (i.to_f64() / u_segs.to_f64())
+        let row: Vec<u64> = []
+        for j in 0..=v_segs {
+            let v = v0 + (v1 - v0) * (j.to_f64() / v_segs.to_f64())
+            let p = s.eval_point(u, v)
+            if !p.is_finite() {
+                fail CadError { message: "non-finite point encountered during NURBS tessellation", usage: false }
+            }
+            row.push(m.add_vert(p))
+        }
+        grid.push(row)
+    }
+    for i in 0..u_segs {
+        for j in 0..v_segs {
+            let vs: Vec<u64> = [grid[i][j], grid[i + 1][j], grid[i + 1][j + 1], grid[i][j + 1]]
+            let f = scalpta.mesh.Face.new(move vs, ["nurbs"])
+            f.op_id = opts.op_id
+            m.add_face(move f)
+        }
+    }
+    m
+}
+
+/// Evaluate a 1D (possibly rational) STEP B_SPLINE_CURVE_WITH_KNOTS into segs + 1 points.
+pub fn eval_bspline_curve_step(
+    degree: u64
+    mults: Vec<u64>
+    unique_knots: Vec<f64>
+    ctrl_pts: Vec<scalpta.math.Vec3>
+    weights: Option<Vec<f64>>
+    segs: u64
+) -> Option<Vec<scalpta.math.Vec3>> {
+    let n = ctrl_pts.len()
+    if degree == 0 || degree >= n || degree > MAX_NURBS_DEGREE { return .None }
+    let expected = n + degree + 1
+    let knots = expand_step_knots(mults, unique_knots, expected) catch { _ => return .None }
+    if weights is .Some(ws) {
+        if ws.len() != n { return .None }
+        for w in ws {
+            if !std.f64.is_finite(w) || w <= 0.0 { return .None }
+        }
+    }
+    let t0 = knots[degree]
+    let t1 = knots[n]
+    if !std.f64.is_finite(t0) || !std.f64.is_finite(t1) || t1 <= t0 { return .None }
+    let steps = std.num.clamp(segs, 4, 64)
+    let out: Vec<scalpta.math.Vec3> = []
+    for i in 0..=steps {
+        let t = t0 + (t1 - t0) * (i.to_f64() / steps.to_f64())
+        let span = find_knot_span(n, degree, t, knots.clone())
+        let bpair = basis_and_first_deriv(span, t, degree, knots.clone())
+        let basis = bpair.0
+        let acc = scalpta.math.Vec3.zero()
+        let w_sum: f64 = 0.0
+        for j in 0..=degree {
+            let ci = span - degree + j
+            let wt = if weights is .Some(ws) { ws[ci] } else { 1.0 }
+            let b = basis[j] * wt
+            acc = acc.add(ctrl_pts[ci].scale(b))
+            w_sum += b
+        }
+        if std.f64.abs(w_sum) <= 1e-15 { return .None }
+        out.push(acc.div(w_sum))
+    }
+    .Some(out)
+}
+
+priv fn find_knot_span(n_ctrl: u64, p: u64, u: f64, knots: Vec<f64>) -> u64 {
+    if u >= knots[n_ctrl] { return n_ctrl - 1 }
+    if u <= knots[p] { return p }
+    let lo = p
+    let hi = n_ctrl
+    let mid = (lo + hi) / 2
+    while u < knots[mid] || u >= knots[mid + 1] {
+        if u < knots[mid] { hi = mid } else { lo = mid }
+        mid = (lo + hi) / 2
+        if hi - lo <= 1 { break }
+    }
+    mid
+}
+
+priv fn basis_and_first_deriv(span: u64, u: f64, p: u64, knots: Vec<f64>) -> (Vec<f64>, Vec<f64>) {
+    let ndu: Vec<Vec<f64>> = []
+    for _ in 0..=p { ndu.push(Vec.filled(p + 1, 0.0)) }
+    let left: Vec<f64> = Vec.filled(p + 1, 0.0)
+    let right: Vec<f64> = Vec.filled(p + 1, 0.0)
+    ndu[0][0] = 1.0
+    for j in 1..=p {
+        left[j] = u - knots[span + 1 - j]
+        right[j] = knots[span + j] - u
+        let saved: f64 = 0.0
+        for r in 0..j {
+            ndu[j][r] = right[r + 1] + left[j - r]
+            let temp = if std.f64.abs(ndu[j][r]) > 1e-15 { ndu[r][j - 1] / ndu[j][r] } else { 0.0 }
+            ndu[r][j] = saved + right[r + 1] * temp
+            saved = left[j - r] * temp
+        }
+        ndu[j][j] = saved
+    }
+    let n_vals: Vec<f64> = Vec.filled(p + 1, 0.0)
+    let d_vals: Vec<f64> = Vec.filled(p + 1, 0.0)
+    for j in 0..=p { n_vals[j] = ndu[j][p] }
+    let pf = p.to_f64()
+    for r in 0..=p {
+        let d: f64 = 0.0
+        if r >= 1 {
+            let denom = ndu[p][r - 1]
+            if std.f64.abs(denom) > 1e-15 { d += ndu[r - 1][p - 1] / denom }
+        }
+        if r < p {
+            let denom = ndu[p][r]
+            if std.f64.abs(denom) > 1e-15 { d -= ndu[r][p - 1] / denom }
+        }
+        d_vals[r] = pf * d
+    }
+    (n_vals, d_vals)
+}
+
+test "nurbs coons patch evaluates and tessellates" {
+    let u0: Vec<scalpta.math.Vec3> = [scalpta.math.Vec3.new(0.0, 0.0, 0.0), scalpta.math.Vec3.new(5.0, 0.0, 2.0), scalpta.math.Vec3.new(10.0, 0.0, 0.0)]
+    let u1: Vec<scalpta.math.Vec3> = [scalpta.math.Vec3.new(0.0, 10.0, 0.0), scalpta.math.Vec3.new(5.0, 10.0, 2.0), scalpta.math.Vec3.new(10.0, 10.0, 0.0)]
+    let v0: Vec<scalpta.math.Vec3> = [scalpta.math.Vec3.new(0.0, 0.0, 0.0), scalpta.math.Vec3.new(0.0, 5.0, 1.0), scalpta.math.Vec3.new(0.0, 10.0, 0.0)]
+    let v1: Vec<scalpta.math.Vec3> = [scalpta.math.Vec3.new(10.0, 0.0, 0.0), scalpta.math.Vec3.new(10.0, 5.0, 1.0), scalpta.math.Vec3.new(10.0, 10.0, 0.0)]
+    let patch = NurbsSurface.coons_patch(u0, u1, v0, v1)?
+    let (mid, n) = patch.eval_point_and_normal(0.5, 0.5)
+    assert std.f64.abs(mid.x - 5.0) < 1e-6 && std.f64.abs(mid.y - 5.0) < 1e-6
+    assert mid.z > 1.0 && std.f64.abs(n.z) > 0.9
+    let mesh = patch.tessellate(NurbsTessOptions { u_segs: 8, v_segs: 8, op_id: 1 })?
+    assert mesh.verts.len() == 81
+    assert mesh.faces.len() == 64
+    let err = try NurbsSurface.from_step_knots(1, 1, [1000000000, 2], [0.0, 1.0], [2, 2], [0.0, 1.0], [[scalpta.math.Vec3.zero(), scalpta.math.Vec3.unit_y()], [scalpta.math.Vec3.unit_x(), scalpta.math.Vec3.new(1.0, 1.0, 0.0)]], .None)
+    assert err.is_err()
+}

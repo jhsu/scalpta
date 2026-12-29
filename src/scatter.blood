@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace scalpta.lang
+
+@overflow(wrap)
+priv fn scatter_sample(seed: i64, i: u64, channel: u64) -> f64 {
+    let base = seed.to_u64()*0x9e3779b97f4a7c15u64 + i*0xbf58476d1ce4e5b9u64
+    let z = (base ^ channel) + 0x9e3779b97f4a7c15u64
+    z = (z ^ (z >> 30))*0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27))*0x94d049bb133111ebu64
+    ((z ^ (z >> 31)) >> 11).to_f64()/9007199254740992.0
+}
+
+priv fn scatter(args: EvalArgs) -> Value fails { LangError } {
+    let m = val_as_mesh(prim_arg(args,0,["part","mesh","p"]) ?? .UnitVal)?
+    let n = whole_count_arg(val_as_num(prim_arg(args,1,["count","n"]) ?? .UnitVal)?,"count","scatter")?
+    if n > 512 { fail LangError.msg("scatter count exceeds limit (512)") }
+    let seed = rand_arg(val_as_num(prim_arg(args,2,["seed"]) ?? .Num(0.0))?,"seed","scatter")?.to_i64()
+    if n == 0 { return .List([]) }
+    let faces: Vec<u64> = []
+    if prim_arg(args,3,["faces","tag"]) is .Some(v) {
+        let text = val_as_str(v)?; let sel = scalpta.selector.parse_face_selector(text) catch { e => fail LangError.msg(e.message) }
+        faces = scalpta.selector.select_faces(sel,m)
+    } else { for i in 0..m.faces.len() { faces.push(i) } }
+    let tris: Vec<(u64,u64,u64)> = []
+    let cdf: Vec<f64> = []
+    let total: f64 = 0.0
+    for fi in faces {
+        for t in scalpta.mesh.triangulate_face_indices(m,fi) {
+            let a = m.verts[t.0]
+            let area = m.verts[t.1].sub(a).cross(m.verts[t.2].sub(a)).len()*0.5
+            if area <= 1e-18 || !area.is_finite() { continue }
+            total += area
+            cdf.push(total)
+            tris.push(t)
+        }
+    }
+    if tris.is_empty() { fail LangError.msg("scatter: no selected surface area") }
+    let points: Vec<scalpta.math.Vec3> = []
+    for i in 0..n {
+        let area = scatter_sample(seed,i,1)*total
+        let lo: u64 = 0
+        let hi = tris.len()-1
+        while lo < hi {
+            let mid = (lo+hi)/2
+            if cdf[mid] < area { lo = mid+1 } else { hi = mid }
+        }
+        let t = tris[lo]
+        let r = std.f64.sqrt(scatter_sample(seed,i,2))
+        let s = scatter_sample(seed,i,3)
+        points.push(m.verts[t.0].scale(1.0-r).add(m.verts[t.1].scale(r*(1.0-s))).add(m.verts[t.2].scale(r*s)))
+    }
+    .List(vec3_list_to_val(points))
+}
+
+test "scatter samples selected faces deterministically" {
+    let sc = scalpta.scene.Scene.new()
+    let _ = eval_script(mut sc,.Pipe,"p=box(4,4,2)\na=scatter(p,12,seed=-2,faces=top)\nb=scatter(p,12,seed=-2,faces=top)\nassert len(a)==12\nassert a[0][2]==1\nassert a[0][0]==b[0][0]\ninst(sphere(0.1),at=a,name=\"pebble\")",.None)?
+    assert sc.total_instance_count() == 12
+}

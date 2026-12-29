@@ -1,0 +1,568 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scalpta contributors, 2026-12-28: 2D polygon/hole stitching and UV-trimmed triangulation
+// ported from sculta-cad step_import for pure-Blood STEP tessellation.
+
+namespace scalpta.cad
+
+pub struct HoleLoop2D {
+    pub uv: Vec<(f64, f64)>
+    pub vids: Vec<u64>
+}
+
+
+@derive(Copy)
+pub struct UvEval {
+    pub kind: u8
+    pub origin: scalpta.math.Vec3
+    pub axis: scalpta.math.Vec3
+    pub u: scalpta.math.Vec3
+    pub v: scalpta.math.Vec3
+    pub p1: f64
+    pub p2: f64
+    pub inv_scale: f64
+}
+
+pub fn eval_uv(e: UvEval, s: f64, z: f64) -> scalpta.math.Vec3 {
+    if e.kind == 0u8 {
+        // stereographic sphere: origin=center, axis=pole, p1=radius
+        let r2 = s * s + z * z
+        let inv = 1.0 / (1.0 + r2)
+        return e.origin.add(e.u.scale(2.0 * s * inv)).add(e.v.scale(2.0 * z * inv)).add(e.axis.scale((1.0 - r2) * inv)).scale(e.p1)
+    }
+    let a = s * e.inv_scale
+    let sc = std.f64.sin_cos(a)
+    let r = if e.kind == 1u8 {
+        e.p1
+    } else {
+        std.f64.max(0.0, e.p1 + z * e.p2)
+    }
+    e.origin.add(e.axis.scale(z)).add(e.u.scale(r * sc.1)).add(e.v.scale(r * sc.0))
+}
+
+pub fn signed_area_2d(pts: Vec<(f64, f64)>) -> f64 {
+    let n = pts.len()
+    let a: f64 = 0.0
+    for i in 0..n {
+        let x0 = pts[i].0
+        let y0 = pts[i].1
+        let x1 = pts[(i + 1) % n].0
+        let y1 = pts[(i + 1) % n].1
+        a += x0 * y1 - x1 * y0
+    }
+    0.5 * a
+}
+
+pub fn cross2d(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+
+pub fn in_left_material_cone(vp: (f64, f64), v: (f64, f64), vn: (f64, f64), q: (f64, f64)) -> bool {
+    let eps = 1e-11
+    let turn = cross2d(vp, v, vn)
+    let c_in = cross2d(vp, v, q)
+    let c_out = cross2d(v, vn, q)
+    if turn >= -eps {
+        c_in > eps && c_out > eps
+    } else {
+        c_in > eps || c_out > eps
+    }
+}
+
+pub fn point_on_open_segment_2d(a: (f64, f64), b: (f64, f64), p: (f64, f64)) -> bool {
+    let dx = b.0 - a.0
+    let dy = b.1 - a.1
+    let len2 = dx * dx + dy * dy
+    if len2 <= 1e-22 { return false }
+    let cross = (p.0 - a.0) * dy - (p.1 - a.1) * dx
+    if cross * cross > 1e-18 * len2 { return false }
+    let t = ((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2
+    t > 1e-9 && t < 1.0 - 1e-9
+}
+
+pub fn segments_block_bridge_2d(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
+    let near_ac = std.f64.abs(a.0 - c.0) <= 1e-9 && std.f64.abs(a.1 - c.1) <= 1e-9
+    let near_bc = std.f64.abs(b.0 - c.0) <= 1e-9 && std.f64.abs(b.1 - c.1) <= 1e-9
+    if near_ac || near_bc { return point_on_open_segment_2d(a, b, d) }
+    let near_ad = std.f64.abs(a.0 - d.0) <= 1e-9 && std.f64.abs(a.1 - d.1) <= 1e-9
+    let near_bd = std.f64.abs(b.0 - d.0) <= 1e-9 && std.f64.abs(b.1 - d.1) <= 1e-9
+    if near_ad || near_bd { return point_on_open_segment_2d(a, b, c) }
+    let eps = 1e-11
+    let c1 = cross2d(a, b, c)
+    let c2 = cross2d(a, b, d)
+    let c3 = cross2d(c, d, a)
+    let c4 = cross2d(c, d, b)
+    if ((c1 > eps && c2 < -eps) || (c1 < -eps && c2 > eps))
+        && ((c3 > eps && c4 < -eps) || (c3 < -eps && c4 > eps)) {
+        return true
+    }
+    point_on_open_segment_2d(a, b, c)
+        || point_on_open_segment_2d(a, b, d)
+        || point_on_open_segment_2d(c, d, a)
+        || point_on_open_segment_2d(c, d, b)
+}
+
+pub fn bridge_is_mutually_visible(
+    stitched: Vec<(f64, f64)>
+    o_idx: u64
+    hole: Vec<(f64, f64)>
+    h_idx: u64
+    remaining_holes: Vec<HoleLoop2D>
+) -> bool {
+    let a = hole[h_idx]
+    let b = stitched[o_idx]
+    if std.f64.hypot(b.0 - a.0, b.1 - a.1) <= 1e-10 { return false }
+    let hn = hole.len()
+    let hp_prev = hole[(h_idx + hn - 1) % hn]
+    let hp_next = hole[(h_idx + 1) % hn]
+    if !in_left_material_cone(hp_prev, a, hp_next, b) { return false }
+    let sn = stitched.len()
+    let sp_prev = stitched[(o_idx + sn - 1) % sn]
+    let sp_next = stitched[(o_idx + 1) % sn]
+    if !in_left_material_cone(sp_prev, b, sp_next, a) { return false }
+    for i in 0..sn {
+        let j = (i + 1) % sn
+        if segments_block_bridge_2d(a, b, stitched[i], stitched[j]) { return false }
+    }
+    for i in 0..hn {
+        let j = (i + 1) % hn
+        if segments_block_bridge_2d(a, b, hole[i], hole[j]) { return false }
+    }
+    for rh_pair in remaining_holes {
+        let rh = rh_pair.uv.clone()
+        let rn = rh.len()
+        for i in 0..rn {
+            let j = (i + 1) % rn
+            if segments_block_bridge_2d(a, b, rh[i], rh[j]) { return false }
+        }
+    }
+    true
+}
+
+pub fn eberly_bridge_candidate(stitched: Vec<(f64, f64)>, hp: (f64, f64)) -> Option<u64> {
+    let n = stitched.len()
+    let best_ix = std.f64.INFINITY
+    let hit_ei: Option<u64> = .None
+    let hit_ej: Option<u64> = .None
+    for i in 0..n {
+        let j = (i + 1) % n
+        let p0 = stitched[i]
+        let p1 = stitched[j]
+        if (p0.1 <= hp.1 && p1.1 >= hp.1) || (p1.1 <= hp.1 && p0.1 >= hp.1) {
+            let dy = p1.1 - p0.1
+            let ix: f64 = if std.f64.abs(dy) <= 1e-12 {
+                if std.f64.abs(p0.1 - hp.1) > 1e-12 { continue }
+                std.f64.min(p0.0, p1.0)
+            } else {
+                p0.0 + (hp.1 - p0.1) * (p1.0 - p0.0) / dy
+            }
+            if ix >= hp.0 - 1e-10 && ix < best_ix {
+                best_ix = ix
+                hit_ei = .Some(i)
+                hit_ej = .Some(j)
+            }
+        }
+    }
+    if hit_ei is .None { return .None }
+    let ei = hit_ei ?? 0u64
+    let ej = hit_ej ?? 0u64
+    let p0 = stitched[ei]
+    let p1 = stitched[ej]
+    let hit_pt = (best_ix, hp.1)
+    if std.f64.hypot(p0.0 - hit_pt.0, p0.1 - hit_pt.1) <= 1e-9 { return .Some(ei) }
+    if std.f64.hypot(p1.0 - hit_pt.0, p1.1 - hit_pt.1) <= 1e-9 { return .Some(ej) }
+    let p_idx = if p0.0 >= p1.0 { ei } else { ej }
+    let p_pt = stitched[p_idx]
+    let tri_sign = cross2d(hp, hit_pt, p_pt)
+    let best_reflex: Option<(u64, f64, f64)> = .None
+    for k in 0..n {
+        if k == p_idx { continue }
+        let prev = stitched[(k + n - 1) % n]
+        let curr = stitched[k]
+        let next = stitched[(k + 1) % n]
+        if cross2d(prev, curr, next) >= 1e-11 { continue }
+        let in_tri: bool = false
+        if tri_sign >= 0.0 {
+            in_tri = cross2d(hp, hit_pt, curr) >= -1e-10 && cross2d(hit_pt, p_pt, curr) >= -1e-10 && cross2d(p_pt, hp, curr) >= -1e-10
+        } else {
+            in_tri = cross2d(hp, hit_pt, curr) <= 1e-10 && cross2d(hit_pt, p_pt, curr) <= 1e-10 && cross2d(p_pt, hp, curr) <= 1e-10
+        }
+        if in_tri {
+            let dx = curr.0 - hp.0
+            let dy = curr.1 - hp.1
+            let dist = std.f64.hypot(dx, dy)
+            if dist <= 1e-10 { continue }
+            let ang = std.f64.atan2(std.f64.abs(dy), dx)
+            let better = if best_reflex is .Some(br) {
+                let ba = br.1
+                let bd = br.2
+                ang < ba - 1e-10 || (std.f64.abs(ang - ba) <= 1e-10 && dist < bd)
+            } else { true }
+            if better { best_reflex = .Some((k, ang, dist)) }
+        }
+    }
+    if best_reflex is .Some(br) { .Some(br.0) } else { .Some(p_idx) }
+}
+
+priv fn hole_max_x(h: HoleLoop2D) -> f64 {
+    let m = -std.f64.INFINITY
+    for p in h.uv { if p.0 > m { m = p.0 } }
+    m
+}
+
+pub fn stitch_holes_into_polygon(
+    stitched_2d_in: Vec<(f64, f64)>
+    stitched_v_in: Vec<u64>
+    holes_in: Vec<HoleLoop2D>
+) -> (Vec<(f64, f64)>, Vec<u64>) {
+    let stitched_2d = stitched_2d_in.clone()
+    let stitched_v = stitched_v_in.clone()
+    let holes = holes_in.clone()
+    // sort holes by max x descending
+    for i in 1..holes.len() {
+        let x = holes[i].clone()
+        let j = i
+        while j > 0 && hole_max_x(holes[j - 1]) < hole_max_x(x) {
+            holes[j] = holes[j - 1].clone()
+            j -= 1
+        }
+        holes[j] = x
+    }
+
+    for h_idx in 0..holes.len() {
+        let h2 = holes[h_idx].uv.clone()
+        let hv = holes[h_idx].vids.clone()
+        if h2.len() == 0 { continue }
+        let remaining: Vec<HoleLoop2D> = if h_idx + 1 < holes.len() { holes.slice(h_idx + 1, holes.len()) } else { [] }
+        let h_start = 0u64
+        let max_x = -std.f64.INFINITY
+        for k in 0..h2.len() {
+            if h2[k].0 > max_x { max_x = h2[k].0; h_start = k }
+        }
+        let hp = h2[h_start]
+        let chosen_oi: Option<u64> = .None
+        if eberly_bridge_candidate(stitched_2d.clone(), hp) is .Some(oi) {
+            if bridge_is_mutually_visible(stitched_2d.clone(), oi, h2.clone(), h_start, remaining.clone()) {
+                chosen_oi = .Some(oi)
+            }
+        }
+        if chosen_oi is .None {
+            let order: Vec<u64> = []
+            for i in 0..stitched_2d.len() { order.push(i) }
+            for i in 1..order.len() {
+                let x = order[i]
+                let j = i
+                while j > 0 {
+                    let pa = stitched_2d[order[j - 1]]
+                    let pb = stitched_2d[x]
+                    let a_right = pa.0 >= hp.0 - 1e-9
+                    let b_right = pb.0 >= hp.0 - 1e-9
+                    let da = std.f64.hypot(pa.0 - hp.0, pa.1 - hp.1)
+                    let db = std.f64.hypot(pb.0 - hp.0, pb.1 - hp.1)
+                    let swap = if b_right != a_right { b_right } else { db < da }
+                    if swap { order[j] = order[j - 1]; j -= 1 } else { break }
+                }
+                order[j] = x
+            }
+            for oi in order {
+                if bridge_is_mutually_visible(stitched_2d.clone(), oi, h2.clone(), h_start, remaining.clone()) {
+                    chosen_oi = .Some(oi)
+                    break
+                }
+            }
+        }
+        if chosen_oi is .None {
+            let best_hi = 0u64
+            let best_oi = 0u64
+            let best_d = std.f64.INFINITY
+            for hi in 0..h2.len() {
+                for oi in 0..stitched_2d.len() {
+                    let d = std.f64.hypot(stitched_2d[oi].0 - h2[hi].0, stitched_2d[oi].1 - h2[hi].1)
+                    if d >= best_d { continue }
+                    if bridge_is_mutually_visible(stitched_2d.clone(), oi, h2.clone(), hi, remaining.clone()) {
+                        best_d = d
+                        best_hi = hi
+                        best_oi = oi
+                    }
+                }
+            }
+            if std.f64.is_finite(best_d) {
+                h_start = best_hi
+                chosen_oi = .Some(best_oi)
+            }
+        }
+        let best_oi: u64 = if chosen_oi is .Some(oi) {
+            oi
+        } else {
+            let bi = 0u64
+            let bd = std.f64.INFINITY
+            for i in 0..stitched_2d.len() {
+                let d = std.f64.hypot(stitched_2d[i].0 - hp.0, stitched_2d[i].1 - hp.1)
+                if d < bd { bd = d; bi = i }
+            }
+            bi
+        }
+        let next_2d: Vec<(f64, f64)> = []
+        let next_v: Vec<u64> = []
+        for k in 0..=best_oi { next_2d.push(stitched_2d[k]); next_v.push(stitched_v[k]) }
+        for k in 0..=h2.len() {
+            let idx = (h_start + k) % h2.len()
+            next_2d.push(h2[idx])
+            next_v.push(hv[idx])
+        }
+        next_2d.push(stitched_2d[best_oi])
+        next_v.push(stitched_v[best_oi])
+        for k in (best_oi + 1)..stitched_2d.len() {
+            next_2d.push(stitched_2d[k])
+            next_v.push(stitched_v[k])
+        }
+        stitched_2d = next_2d
+        stitched_v = next_v
+    }
+    (stitched_2d, stitched_v)
+}
+
+pub fn ear_clip_simple(poly: Vec<(f64, f64)>, vids: Vec<u64>) -> Vec<[u64; 3]> {
+    let rem: Vec<u64> = []
+    for i in 0..poly.len() { rem.push(i) }
+    let tris: Vec<[u64; 3]> = []
+    let guard = poly.len() * poly.len() + 16
+    while rem.len() > 3 && guard > 0 {
+        guard -= 1
+        let m = rem.len()
+        let clipped = false
+        for i in 0..m {
+            let ip = rem[(i + m - 1) % m]
+            let ic = rem[i]
+            let inx = rem[(i + 1) % m]
+            let a = poly[ip]; let b = poly[ic]; let c = poly[inx]
+            if cross2d(a, b, c) <= 1e-11 { continue }
+            let any_in = false
+            for rk in 0..rem.len() {
+                let k = rem[rk]
+                if k == ip || k == ic || k == inx { continue }
+                let p = poly[k]
+                if (std.f64.abs(p.0 - a.0) < 1e-9 && std.f64.abs(p.1 - a.1) < 1e-9)
+                    || (std.f64.abs(p.0 - b.0) < 1e-9 && std.f64.abs(p.1 - b.1) < 1e-9)
+                    || (std.f64.abs(p.0 - c.0) < 1e-9 && std.f64.abs(p.1 - c.1) < 1e-9) {
+                    continue
+                }
+                if cross2d(a, b, p) >= -1e-10 && cross2d(b, c, p) >= -1e-10 && cross2d(c, a, p) >= -1e-10 {
+                    any_in = true
+                    break
+                }
+            }
+            if !any_in {
+                if vids[ip] != vids[ic] && vids[ic] != vids[inx] && vids[inx] != vids[ip] {
+                    tris.push([vids[ip], vids[ic], vids[inx]])
+                }
+                let _ = try rem.remove(i)
+                clipped = true
+                break
+            }
+        }
+        if !clipped {
+            let best_i = 0u64
+            let best_cross = -std.f64.INFINITY
+            for i in 0..m {
+                let ai = cross2d(poly[rem[(i + m - 1) % m]], poly[rem[i]], poly[rem[(i + 1) % m]])
+                if ai > best_cross { best_cross = ai; best_i = i }
+            }
+            let ip = rem[(best_i + m - 1) % m]
+            let ic = rem[best_i]
+            let inx = rem[(best_i + 1) % m]
+            if vids[ip] != vids[ic] && vids[ic] != vids[inx] && vids[inx] != vids[ip] {
+                tris.push([vids[ip], vids[ic], vids[inx]])
+            }
+            let _ = rem.remove(best_i) catch { _ => 0u64 }
+        }
+    }
+    if rem.len() == 3 {
+        let a = vids[rem[0]]
+        let b = vids[rem[1]]
+        let c = vids[rem[2]]
+        if a != b && b != c && c != a { tris.push([a, b, c]) }
+    }
+    tris
+}
+
+pub struct TrimmedUvInput {
+    pub all_uv: Vec<(f64, f64)>
+    pub all_vid: Vec<u64>
+    pub outer_uv: Vec<(f64, f64)>
+    pub outer_lid: Vec<u64>
+    pub holes: Vec<HoleLoop2D>
+    pub locked_edges: Set<(u64, u64)>
+    pub interior_candidates: Vec<(f64, f64)>
+    pub flip_winding: bool
+    pub mat_id: u64
+    pub op_id: u64
+    pub tag: str
+}
+
+pub fn triangulate_uv_trimmed(mut mesh: scalpta.mesh.PolyMesh, inp_in: TrimmedUvInput, eval: UvEval) -> bool {
+    let inp = inp_in.clone()
+    let stitched = if inp.holes.len() == 0 {
+        (inp.outer_uv.clone(), inp.outer_lid.clone())
+    } else {
+        stitch_holes_into_polygon(inp.outer_uv.clone(), inp.outer_lid.clone(), inp.holes.clone())
+    }
+    let stitched_uv = stitched.0
+    let stitched_lid = stitched.1
+    let tris = ear_clip_simple(stitched_uv, stitched_lid)
+    if tris.len() == 0 { return false }
+
+    for cand in inp.interior_candidates {
+        let u = cand.0
+        let v = cand.1
+        let hit_interior: Option<u64> = .None
+        let hit_edge: Option<(u64, u64, u64)> = .None
+        for ti in 0..tris.len() {
+            let tri = tris[ti]
+            let a = tri[0]; let b = tri[1]; let c = tri[2]
+            let pa = inp.all_uv[a]; let pb = inp.all_uv[b]; let pc = inp.all_uv[c]
+            let area2 = cross2d(pa, pb, pc)
+            if area2 <= 1e-12 { continue }
+            let l0 = cross2d(pb, pc, (u, v)) / area2
+            let l1 = cross2d(pc, pa, (u, v)) / area2
+            let l2 = cross2d(pa, pb, (u, v)) / area2
+            if l0 > 1e-3 && l1 > 1e-3 && l2 > 1e-3 {
+                hit_interior = .Some(ti)
+                break
+            }
+            if l0 >= -1e-6 && l1 >= -1e-6 && l2 >= -1e-6 {
+                let edge_pair: Option<(u64, u64)> = if l0 <= 1e-3 && l1 > 1e-3 && l2 > 1e-3 {
+                    .Some((b, c))
+                } else if l1 <= 1e-3 && l0 > 1e-3 && l2 > 1e-3 {
+                    .Some((c, a))
+                } else if l2 <= 1e-3 && l0 > 1e-3 && l1 > 1e-3 {
+                    .Some((a, b))
+                } else { .None }
+                if edge_pair is .Some(ep) {
+                    let key = if ep.0 < ep.1 { (ep.0, ep.1) } else { (ep.1, ep.0) }
+                    if !inp.locked_edges.contains(key) {
+                        hit_edge = .Some((ti, ep.0, ep.1))
+                    }
+                }
+            }
+        }
+        if hit_interior is .Some(ti) {
+            let p3 = eval_uv(eval, u, v)
+            if !p3.is_finite() { continue }
+            let lid = inp.all_uv.len()
+            inp.all_uv.push((u, v))
+            inp.all_vid.push(mesh.add_vert(p3))
+            let a = tris[ti][0]; let b = tris[ti][1]; let c = tris[ti][2]
+            tris[ti] = [a, b, lid]
+            tris.push([b, c, lid])
+            tris.push([c, a, lid])
+        } else if hit_edge is .Some(he) {
+            let t0 = he.0
+            let eu = he.1
+            let ev = he.2
+            let opp_t: Option<(u64, u64)> = .None
+            for tj in 0..tris.len() {
+                if tj == t0 { continue }
+                let tri = tris[tj]
+                for k in 0..3 {
+                    if tri[k] == ev && tri[(k + 1) % 3] == eu {
+                        opp_t = .Some((tj, tri[(k + 2) % 3]))
+                        break
+                    }
+                }
+                if opp_t is .Some(_) { break }
+            }
+            if opp_t is .Some(ot) {
+                let t1 = ot.0
+                let d1 = ot.1
+                let d0 = if tris[t0][0] != eu && tris[t0][0] != ev { tris[t0][0] }
+                    else if tris[t0][1] != eu && tris[t0][1] != ev { tris[t0][1] }
+                    else { tris[t0][2] }
+                let p3 = eval_uv(eval, u, v)
+                if p3.is_finite() {
+                    let lid = inp.all_uv.len()
+                    inp.all_uv.push((u, v))
+                    inp.all_vid.push(mesh.add_vert(p3))
+                    tris[t0] = [eu, lid, d0]
+                    tris.push([lid, ev, d0])
+                    tris[t1] = [ev, lid, d1]
+                    tris.push([lid, eu, d1])
+                }
+            }
+        }
+    }
+
+    // Lawson Delaunay flips on non-locked edges, deterministic edge order.
+    for _ in 0..24 {
+        let keys: Vec<(u64, u64)> = []
+        let edge_map: Map<(u64, u64), Vec<(u64, u64)>> = Map.new()
+        for ti in 0..tris.len() {
+            let tri = tris[ti]
+            for k in 0..3 {
+                let a = tri[k]
+                let b = tri[(k + 1) % 3]
+                let opp = tri[(k + 2) % 3]
+                let key = if a < b { (a, b) } else { (b, a) }
+                if edge_map.lookup(key) is .None {
+                    edge_map.insert(key, [])
+                    keys.push(key)
+                }
+                let lst = edge_map.get_cloned(key) ?? []
+                lst.push((ti, opp))
+                edge_map.insert(key, move lst)
+            }
+        }
+        keys.sort()
+        let flipped_any = false
+        let touched: Vec<bool> = Vec.filled(tris.len(), false)
+        for key in keys {
+            let inc = edge_map.get_cloned(key) ?? []
+            if inc.len() != 2 || inp.locked_edges.contains(key) { continue }
+            let t0 = inc[0].0
+            let d0 = inc[0].1
+            let t1 = inc[1].0
+            let d1 = inc[1].1
+            if touched[t0] || touched[t1] { continue }
+            let u = key.0
+            let v = key.1
+            let tri0 = tris[t0]
+            let t0_has_uv = false
+            for k in 0..3 {
+                if tri0[k] == u && tri0[(k + 1) % 3] == v { t0_has_uv = true }
+            }
+            let a = if t0_has_uv { u } else { v }
+            let b = if t0_has_uv { v } else { u }
+            let c = d0
+            let d = d1
+            let pa = inp.all_uv[a]; let pb = inp.all_uv[b]; let pc = inp.all_uv[c]; let pd = inp.all_uv[d]
+            if cross2d(pc, pa, pd) <= 1e-12 || cross2d(pd, pb, pc) <= 1e-12 { continue }
+            let ax = pa.0 - pd.0; let ay = pa.1 - pd.1
+            let bx = pb.0 - pd.0; let by = pb.1 - pd.1
+            let cx = pc.0 - pd.0; let cy = pc.1 - pd.1
+            let incircle = (ax * ax + ay * ay) * (bx * cy - cx * by)
+                - (bx * bx + by * by) * (ax * cy - cx * ay)
+                + (cx * cx + cy * cy) * (ax * by - bx * ay)
+            if incircle > 1e-12 {
+                tris[t0] = [a, d, c]
+                tris[t1] = [d, b, c]
+                touched[t0] = true
+                touched[t1] = true
+                flipped_any = true
+            }
+        }
+        if !flipped_any { break }
+    }
+
+    let emitted = false
+    for tri in tris {
+        let a = tri[0]; let b = tri[1]; let c = tri[2]
+        let va = inp.all_vid[a]; let vb = inp.all_vid[b]; let vc = inp.all_vid[c]
+        if va == vb || vb == vc || vc == va { continue }
+        let verts: Vec<u64> = if inp.flip_winding { [va, vc, vb] } else { [va, vb, vc] }
+        let f = scalpta.mesh.Face.new(move verts, [inp.tag.clone()])
+        f.material_id = inp.mat_id
+        f.op_id = inp.op_id
+        mesh.add_face(move f)
+        emitted = true
+    }
+    emitted
+}

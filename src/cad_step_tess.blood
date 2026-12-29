@@ -1,0 +1,1577 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scalpta contributors, 2026-12-28: analytic/NURBS/extrusion face tessellation for
+// the pure-Blood STEP importer.
+
+namespace scalpta.cad
+
+pub fn add_step_face(mut mesh: scalpta.mesh.PolyMesh, verts_in: Vec<u64>, tag: str, mat_id: u64, op_id: u64) -> u64 {
+    let f = scalpta.mesh.Face.new(verts_in.clone(), [tag.clone()])
+    f.material_id = mat_id
+    f.op_id = op_id
+    mesh.add_face(move f)
+    mesh.faces.len() - 1
+}
+
+pub fn reverse_faces_range(mut mesh: scalpta.mesh.PolyMesh, from: u64, to: u64) {
+    for fi in from..to {
+        mesh.faces[fi].verts.reverse()
+    }
+}
+
+priv fn collect_chain_pts(pts: Vec<scalpta.math.Vec3>, start: u64, end: u64) -> Vec<scalpta.math.Vec3> {
+    let n = pts.len()
+    let out: Vec<scalpta.math.Vec3> = []
+    let cur = start
+    loop {
+        out.push(pts[cur])
+        if cur == end { break }
+        cur = (cur + 1) % n
+    }
+    out
+}
+
+pub struct StepBand {
+    pub same_sense: bool
+    pub mat_id: u64
+    pub op_id: u64
+    pub tag: str
+}
+
+pub fn StepBand.face(b: StepBand, mut mesh: scalpta.mesh.PolyMesh, indices: Vec<u64>) {
+    let verts = indices.clone()
+    if !b.same_sense { verts.reverse() }
+    let _ = add_step_face(mut mesh, verts, b.tag.clone(), b.mat_id, b.op_id)
+}
+
+pub fn StepBand.add_rim(b: StepBand, mut mesh: scalpta.mesh.PolyMesh, rim: Vec<(f64, scalpta.math.Vec3)>) -> Vec<(f64, u64)> {
+    let _ = b
+    let out: Vec<(f64, u64)> = []
+    for item in rim {
+        out.push((item.0, mesh.add_vert(item.1)))
+    }
+    out
+}
+
+pub fn StepBand.stitch(b: StepBand, mut mesh: scalpta.mesh.PolyMesh, lower: Vec<(f64, u64)>, upper: Vec<(f64, u64)>) {
+    let l = lower[lower.len() - 1].1
+    let h = upper[upper.len() - 1].1
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < lower.len() || j < upper.len() {
+        let lo = if i < lower.len() { lower[i].0 } else { std.f64.INFINITY }
+        let hi = if j < upper.len() { upper[j].0 } else { std.f64.INFINITY }
+        if std.f64.abs(lo - hi) < 1e-7 {
+            b.face(mut mesh, [l, lower[i].1, upper[j].1, h])
+            l = lower[i].1
+            h = upper[j].1
+            i += 1
+            j += 1
+        } else if lo < hi {
+            b.face(mut mesh, [l, lower[i].1, h])
+            l = lower[i].1
+            i += 1
+        } else {
+            b.face(mut mesh, [l, upper[j].1, h])
+            h = upper[j].1
+            j += 1
+        }
+    }
+}
+
+pub fn ordered_rim(points: Vec<scalpta.math.Vec3>, origin: scalpta.math.Vec3, axis: scalpta.math.Vec3) -> Option<Vec<(f64, scalpta.math.Vec3)>> {
+    let fb = if std.f64.abs(axis.x) < 0.9 { scalpta.math.Vec3.unit_x() } else { scalpta.math.Vec3.unit_y() }
+    let u = axis.cross(fb).normalized()
+    let v = axis.cross(u).normalized()
+    let rim: Vec<(f64, scalpta.math.Vec3)> = []
+    for p in points {
+        let d = p.sub(origin)
+        rim.push((std.f64.atan2(d.dot(v), d.dot(u)), p))
+    }
+    if rim.len() < 3 { return .None }
+    let start = 0u64
+    let min_a = std.f64.INFINITY
+    for i in 0..rim.len() {
+        if rim[i].0 < min_a { min_a = rim[i].0; start = i }
+    }
+    // rotate left by start
+    let ordered: Vec<(f64, scalpta.math.Vec3)> = []
+    for k in 0..rim.len() { ordered.push(rim[(start + k) % rim.len()]) }
+    if ordered[1].0 > ordered[ordered.len() - 1].0 {
+        let tail: Vec<(f64, scalpta.math.Vec3)> = ordered.slice(1, ordered.len())
+        tail.reverse()
+        for k in 0..tail.len() { ordered[1 + k] = tail[k] }
+    }
+    for i in 0..ordered.len() {
+        let next = if i + 1 == ordered.len() { ordered[0].0 + scalpta.math.TAU } else { ordered[i + 1].0 }
+        if !(next > ordered[i].0 && next - ordered[i].0 < scalpta.math.PI) { return .None }
+    }
+    .Some(ordered)
+}
+
+pub fn rim_center(points: Vec<scalpta.math.Vec3>) -> scalpta.math.Vec3 {
+    let sum = scalpta.math.Vec3.zero()
+    let length: f64 = 0.0
+    for i in 0..points.len() {
+        let a = points[i]
+        let b = points[(i + 1) % points.len()]
+        let edge = b.sub(a).len()
+        sum = sum.add(a.add(b).scale(0.5 * edge))
+        length += edge
+    }
+    if length > 1e-15 { sum.div(length) } else { sum }
+}
+
+pub fn StepBand.bridge(b: StepBand, mut mesh: scalpta.mesh.PolyMesh, loops: Vec<(Vec<scalpta.math.Vec3>, bool)>, origin: scalpta.math.Vec3, axis: scalpta.math.Vec3) -> Option<()> {
+    if loops.len() != 2 { return .None }
+    let a = loops[0].0
+    let bb = loops[1].0
+    let dz = rim_center(bb.clone()).sub(rim_center(a.clone())).dot(axis)
+    if std.f64.abs(dz) <= 1e-9 { return .None }
+    let bottom = if dz > 0.0 { a } else { bb }
+    let top = if dz > 0.0 { bb } else { a }
+    let lower_rim = ordered_rim(bottom, origin, axis)?
+    let upper_rim = ordered_rim(top, origin, axis)?
+    let lower = b.add_rim(mut mesh, lower_rim)
+    let upper = b.add_rim(mut mesh, upper_rim)
+    b.stitch(mut mesh, lower, upper)
+    .Some(())
+}
+
+pub fn tessellate_planar_face(mut mesh: scalpta.mesh.PolyMesh, origin: scalpta.math.Vec3, normal_in: scalpta.math.Vec3, loops: Vec<(Vec<scalpta.math.Vec3>, bool)>, mat_id: u64, op_id: u64) {
+    if loops.len() == 0 { return }
+    let normal = normal_in.normalized()
+    let fb = if std.f64.abs(normal.x) < 0.9 { scalpta.math.Vec3.unit_x() } else { scalpta.math.Vec3.unit_y() }
+    let u = normal.cross(fb).normalized()
+    let v = normal.cross(u).normalized()
+
+    let outer_idx = 0u64
+    let outer_area = -std.f64.INFINITY
+    let has_outer = false
+    for li in 0..loops.len() {
+        if loops[li].1 { outer_idx = li; has_outer = true; break }
+    }
+    if !has_outer {
+        for li in 0..loops.len() {
+            let pts: Vec<(f64, f64)> = []
+            for p in loops[li].0 {
+                let d = p.sub(origin)
+                pts.push((d.dot(u), d.dot(v)))
+            }
+            let ar = scalpta.math.abs_f64(signed_area_2d(pts))
+            if ar > outer_area {
+                outer_area = ar
+                outer_idx = li
+            }
+        }
+    }
+    let outer_2d: Vec<(f64, f64)> = []
+    let outer_3d: Vec<scalpta.math.Vec3> = []
+    for p in loops[outer_idx].0 {
+        let d = p.sub(origin)
+        outer_2d.push((d.dot(u), d.dot(v)))
+        outer_3d.push(p)
+    }
+    if signed_area_2d(outer_2d.clone()) < 0.0 {
+        outer_2d.reverse()
+        outer_3d.reverse()
+    }
+    let outer_vids: Vec<u64> = []
+    for p in outer_3d { outer_vids.push(mesh.add_vert(p)) }
+
+    if loops.len() == 1 {
+        for tri in ear_clip_simple(outer_2d, outer_vids) {
+            let _ = add_step_face(mut mesh, [tri[0], tri[1], tri[2]], "step_plane", mat_id, op_id)
+        }
+        return
+    }
+    let holes: Vec<HoleLoop2D> = []
+    for li in 0..loops.len() {
+        if li == outer_idx { continue }
+        let h2: Vec<(f64, f64)> = []
+        let h3: Vec<scalpta.math.Vec3> = []
+        for p in loops[li].0 {
+            let d = p.sub(origin)
+            h2.push((d.dot(u), d.dot(v)))
+            h3.push(p)
+        }
+        if signed_area_2d(h2.clone()) > 0.0 {
+            h2.reverse()
+            h3.reverse()
+        }
+        let hv: Vec<u64> = []
+        for p in h3 { hv.push(mesh.add_vert(p)) }
+        holes.push(HoleLoop2D { uv: h2, vids: hv })
+    }
+    let stitched = stitch_holes_into_polygon(outer_2d, outer_vids, holes)
+    for tri in ear_clip_simple(stitched.0, stitched.1) {
+        let _ = add_step_face(mut mesh, [tri[0], tri[1], tri[2]], "step_plane", mat_id, op_id)
+    }
+}
+
+pub fn tessellate_nurbs_face(mut mesh: scalpta.mesh.PolyMesh, nurbs: NurbsSurface, loops: Vec<(Vec<scalpta.math.Vec3>, bool)>, same_sense: bool, mat_id: u64, op_id: u64) -> () fails { CadError } {
+    if loops.len() == 0 {
+        let patch = nurbs.tessellate(NurbsTessOptions { u_segs: 16, v_segs: 16, op_id })?
+        let v_off = mesh.verts.len()
+        for v in patch.verts { mesh.verts.push(v) }
+        for f in patch.faces {
+            let verts: Vec<u64> = []
+            for v in f.verts { verts.push(v + v_off) }
+            if !same_sense { verts.reverse() }
+            let _ = add_step_face(mut mesh, verts, "nurbs", mat_id, op_id)
+        }
+        return
+    }
+    let all_uv: Vec<(f64, f64)> = []
+    let all_vid: Vec<u64> = []
+    let uv_loops: Vec<(Vec<(f64, f64)>, Vec<scalpta.math.Vec3>, bool)> = []
+    for li in 0..loops.len() {
+        let pts = loops[li].0.clone()
+        let uvs: Vec<(f64, f64)> = []
+        for p in pts { uvs.push(nurbs.project_uv(p)) }
+        uv_loops.push((uvs, pts.clone(), loops[li].1))
+    }
+    let outer_idx_candidates = 0u64
+    let outer_idx = 0u64
+    let has_outer = false
+    for i in 0..uv_loops.len() {
+        if uv_loops[i].2 { outer_idx = i; has_outer = true; break }
+    }
+    if !has_outer {
+        let best_area = -1.0
+        for i in 0..uv_loops.len() {
+            let ar = std.f64.abs(signed_area_2d(uv_loops[i].0.clone()))
+            if ar > best_area { best_area = ar; outer_idx = i }
+        }
+    }
+    let outer_uv: Vec<(f64, f64)> = uv_loops[outer_idx].0.clone()
+    let outer_3d: Vec<scalpta.math.Vec3> = uv_loops[outer_idx].1.clone()
+    let orig_outer_uv_area = signed_area_2d(outer_uv.clone())
+    if orig_outer_uv_area < 0.0 {
+        outer_uv.reverse()
+        outer_3d.reverse()
+    }
+    let boundary_edges: Set<(u64, u64)> = Set.new()
+    let outer_lid: Vec<u64> = []
+    for k in 0..outer_uv.len() {
+        let lid = all_uv.len()
+        all_uv.push(outer_uv[k])
+        all_vid.push(mesh.add_vert(outer_3d[k]))
+        outer_lid.push(lid)
+    }
+    for k in 0..outer_lid.len() {
+        let a = outer_lid[k]
+        let b = outer_lid[(k + 1) % outer_lid.len()]
+        let _ = boundary_edges.insert(if a < b { (a, b) } else { (b, a) })
+    }
+    let stitched_uv = outer_uv.clone()
+    let stitched_lid = outer_lid.clone()
+    let holes: Vec<HoleLoop2D> = []
+    for li in 0..uv_loops.len() {
+        if li == outer_idx { continue }
+        let h_uv = uv_loops[li].0.clone()
+        let h_3d = uv_loops[li].1.clone()
+        if signed_area_2d(h_uv.clone()) > 0.0 {
+            h_uv.reverse()
+            h_3d.reverse()
+        }
+        let h_lid: Vec<u64> = []
+        for k in 0..h_uv.len() {
+            let lid = all_uv.len()
+            all_uv.push(h_uv[k])
+            all_vid.push(mesh.add_vert(h_3d[k]))
+            h_lid.push(lid)
+        }
+        for k in 0..h_lid.len() {
+            let a = h_lid[k]
+            let b = h_lid[(k + 1) % h_lid.len()]
+            let _ = boundary_edges.insert(if a < b { (a, b) } else { (b, a) })
+        }
+        holes.push(HoleLoop2D { uv: h_uv, vids: h_lid })
+    }
+    let stitched = if holes.len() > 0 { stitch_holes_into_polygon(stitched_uv, stitched_lid, holes) } else { (stitched_uv, stitched_lid) }
+    let tris = ear_clip_simple(stitched.0, stitched.1)
+    if tris.len() == 0 { return }
+    // interior refinement grid
+    let u_min = std.f64.INFINITY
+    let u_max = -std.f64.INFINITY
+    let v_min = std.f64.INFINITY
+    let v_max = -std.f64.INFINITY
+    for uv in outer_uv {
+        if uv.0 < u_min { u_min = uv.0 }
+        if uv.0 > u_max { u_max = uv.0 }
+        if uv.1 < v_min { v_min = uv.1 }
+        if uv.1 > v_max { v_max = uv.1 }
+    }
+    let INTERIOR_SEGS: u64 = 12
+    let is_flat_bilinear = nurbs.degree_u == 1 && nurbs.degree_v == 1
+    if !is_flat_bilinear && u_max - u_min > 1e-9 && v_max - v_min > 1e-9 {
+        let candidates: Vec<(f64, f64)> = []
+        for i in 1..INTERIOR_SEGS {
+            let uu = u_min + (u_max - u_min) * (i.to_f64() / INTERIOR_SEGS.to_f64())
+            for j in 1..INTERIOR_SEGS {
+                let vv = v_min + (v_max - v_min) * (j.to_f64() / INTERIOR_SEGS.to_f64())
+                candidates.push((uu, vv))
+            }
+        }
+        for cand in candidates {
+            let hit: Option<u64> = .None
+            for ti in 0..tris.len() {
+                let tri = tris[ti]
+                let pa = all_uv[tri[0]]; let pb = all_uv[tri[1]]; let pc = all_uv[tri[2]]
+                let area2 = cross2d(pa, pb, pc)
+                if area2 <= 1e-12 { continue }
+                let l0 = cross2d(pb, pc, cand) / area2
+                let l1 = cross2d(pc, pa, cand) / area2
+                let l2 = cross2d(pa, pb, cand) / area2
+                if l0 > 1e-3 && l1 > 1e-3 && l2 > 1e-3 {
+                    hit = .Some(ti)
+                    break
+                }
+            }
+            if hit is .Some(ti) {
+                let p3 = nurbs.eval_point(cand.0, cand.1)
+                if !p3.is_finite() { continue }
+                let lid = all_uv.len()
+                all_uv.push(cand)
+                all_vid.push(mesh.add_vert(p3))
+                let tri = tris[ti]
+                tris[ti] = [tri[0], tri[1], lid]
+                tris.push([tri[1], tri[2], lid])
+                tris.push([tri[2], tri[0], lid])
+            }
+        }
+        for _ in 0..24 {
+            let keys: Vec<(u64, u64)> = []
+            let edge_map: Map<(u64, u64), Vec<(u64, u64)>> = Map.new()
+            for ti in 0..tris.len() {
+                let tri = tris[ti]
+                for k in 0..3 {
+                    let a = tri[k]
+                    let b = tri[(k + 1) % 3]
+                    let opp = tri[(k + 2) % 3]
+                    let key = if a < b { (a, b) } else { (b, a) }
+                    if edge_map.lookup(key) is .None {
+                        edge_map.insert(key, [])
+                        keys.push(key)
+                    }
+                    let lst = edge_map.get_cloned(key) ?? []
+                    lst.push((ti, opp))
+                    edge_map.insert(key, move lst)
+                }
+            }
+            keys.sort()
+            let flipped_any = false
+            let touched: Vec<bool> = Vec.filled(tris.len(), false)
+            for key in keys {
+                if boundary_edges.contains(key) { continue }
+                let inc = edge_map.get_cloned(key) ?? []
+                if inc.len() != 2 { continue }
+                let t0 = inc[0].0; let d0 = inc[0].1; let t1 = inc[1].0; let d1 = inc[1].1
+                if touched[t0] || touched[t1] { continue }
+                let u = key.0; let v = key.1
+                let tri0 = tris[t0]
+                let t0_has_uv = false
+                for k in 0..3 { if tri0[k] == u && tri0[(k + 1) % 3] == v { t0_has_uv = true } }
+                let a = if t0_has_uv { u } else { v }
+                let b = if t0_has_uv { v } else { u }
+                let c = d0; let d = d1
+                let pa = all_uv[a]; let pb = all_uv[b]; let pc = all_uv[c]; let pd = all_uv[d]
+                if cross2d(pc, pa, pd) <= 1e-12 || cross2d(pd, pb, pc) <= 1e-12 { continue }
+                let ax = pa.0 - pd.0; let ay = pa.1 - pd.1
+                let bx = pb.0 - pd.0; let by = pb.1 - pd.1
+                let cx = pc.0 - pd.0; let cy = pc.1 - pd.1
+                let incircle = (ax * ax + ay * ay) * (bx * cy - cx * by)
+                    - (bx * bx + by * by) * (ax * cy - cx * ay)
+                    + (cx * cx + cy * cy) * (ax * by - bx * ay)
+                if incircle > 1e-12 {
+                    tris[t0] = [a, d, c]
+                    tris[t1] = [d, b, c]
+                    touched[t0] = true; touched[t1] = true
+                    flipped_any = true
+                }
+            }
+            if !flipped_any { break }
+        }
+    }
+    let flip = orig_outer_uv_area < 0.0
+    for tri in tris {
+        let verts: Vec<u64> = if flip { [all_vid[tri[0]], all_vid[tri[2]], all_vid[tri[1]]] } else { [all_vid[tri[0]], all_vid[tri[1]], all_vid[tri[2]]] }
+        let _ = add_step_face(mut mesh, verts, "nurbs", mat_id, op_id)
+    }
+}
+
+pub fn open_transverse_arc_params(pts: Vec<scalpta.math.Vec3>, ax: scalpta.math.Vec3) -> Vec<f64> {
+    let cum: Vec<f64> = [0.0]
+    for i in 0..(pts.len() - 1) {
+        let d = pts[i + 1].sub(pts[i])
+        let perp = d.sub(ax.scale(d.dot(ax))).len()
+        cum.push(cum[cum.len() - 1] + perp)
+    }
+    let total = cum[cum.len() - 1]
+    if total > 1e-12 {
+        for s in mut cum { s = s / total }
+    } else if pts.len() > 1 {
+        let denom = (pts.len() - 1).to_f64()
+        for i in 0..cum.len() { cum[i] = i.to_f64() / denom }
+    }
+    cum
+}
+
+pub fn closed_transverse_arc_params(pts: Vec<scalpta.math.Vec3>, ax: scalpta.math.Vec3) -> Vec<f64> {
+    let n = pts.len()
+    let cum: Vec<f64> = [0.0]
+    for i in 0..n {
+        let d = pts[(i + 1) % n].sub(pts[i])
+        let perp = d.sub(ax.scale(d.dot(ax))).len()
+        cum.push(cum[cum.len() - 1] + perp)
+    }
+    let total = cum[cum.len() - 1]
+    if total > 1e-12 {
+        for i in 0..cum.len() { cum[i] = cum[i] / total }
+    } else if n > 0 {
+        let denom = n.to_f64()
+        for i in 0..cum.len() { cum[i] = i.to_f64() / denom }
+    }
+    cum
+}
+
+pub fn tessellate_linear_extrusion_face(mut mesh: scalpta.mesh.PolyMesh, dir_in: scalpta.math.Vec3, loops: Vec<(Vec<scalpta.math.Vec3>, bool)>, mat_id: u64, op_id: u64) {
+    let ax = dir_in.normalized()
+    if ax.len_sq() < 0.5 || loops.len() == 0 { return }
+    if loops.len() == 2 && loops[0].0.len() >= 3 && loops[1].0.len() >= 3 {
+        let a = loops[0].0.clone()
+        let bb = loops[1].0.clone()
+        let b_rev: Vec<scalpta.math.Vec3> = bb
+        b_rev.reverse()
+        let a0_perp = a[0].sub(ax.scale(a[0].dot(ax)))
+        let start_b = 0u64
+        let best_d = std.f64.INFINITY
+        for i in 0..b_rev.len() {
+            let p_perp = b_rev[i].sub(ax.scale(b_rev[i].dot(ax)))
+            let d = p_perp.sub(a0_perp).len_sq()
+            if d < best_d { best_d = d; start_b = i }
+        }
+        let rotated_a: Vec<scalpta.math.Vec3> = a
+        let rotated_b: Vec<scalpta.math.Vec3> = []
+        for k in 0..b_rev.len() { rotated_b.push(b_rev[(start_b + k) % b_rev.len()]) }
+        let sa = closed_transverse_arc_params(rotated_a.clone(), ax)
+        let sb = closed_transverse_arc_params(rotated_b.clone(), ax)
+        let va: Vec<u64> = []
+        for p in rotated_a { va.push(mesh.add_vert(p)) }
+        let vb: Vec<u64> = []
+        for p in rotated_b { vb.push(mesh.add_vert(p)) }
+        let na = va.len(); let nb = vb.len()
+        let i: u64 = 0
+        let j: u64 = 0
+        while i < na || j < nb {
+            let pa = if i < na { sa[i + 1] } else { std.f64.INFINITY }
+            let pb = if j < nb { sb[j + 1] } else { std.f64.INFINITY }
+            let ai = va[i % na]
+            let bj = vb[j % nb]
+            if std.f64.abs(pa - pb) < 1e-4 && i < na && j < nb {
+                let ai1 = va[(i + 1) % na]
+                let bj1 = vb[(j + 1) % nb]
+                let _ = add_step_face(mut mesh, [ai, ai1, bj1, bj], "step_extrude", mat_id, op_id)
+                i += 1; j += 1
+            } else if pa < pb && i < na {
+                let ai1 = va[(i + 1) % na]
+                let _ = add_step_face(mut mesh, [ai, ai1, bj], "step_extrude", mat_id, op_id)
+                i += 1
+            } else if j < nb {
+                let bj1 = vb[(j + 1) % nb]
+                let _ = add_step_face(mut mesh, [ai, bj1, bj], "step_extrude", mat_id, op_id)
+                j += 1
+            } else { break }
+        }
+        return
+    }
+    if loops.len() == 1 {
+        let pts = loops[0].0.clone()
+        let n = pts.len()
+        if n >= 4 {
+            let is_ruling: Vec<bool> = []
+            for k in 0..n {
+                let d = pts[(k + 1) % n].sub(pts[k])
+                let len = d.len()
+                if len <= 1e-9 { is_ruling.push(false); continue }
+                let dt = std.f64.abs(d.dot(ax))
+                let d_perp = d.sub(ax.scale(d.dot(ax))).len()
+                is_ruling.push(dt > 1e-7 && d_perp <= 1e-3 * len)
+            }
+            let first_non_ruling: Option<u64> = .None
+            for i in 0..n { if !is_ruling[i] { first_non_ruling = .Some(i); break } }
+            if first_non_ruling is .Some(base) {
+                let runs: Vec<(u64, u64)> = []
+                let offset: u64 = 0
+                while offset < n {
+                    let idx = (base + offset) % n
+                    if is_ruling[idx] {
+                        let start = idx
+                        let run_len: u64 = 0
+                        while offset < n && is_ruling[(base + offset) % n] {
+                            run_len += 1
+                            offset += 1
+                        }
+                        runs.push((start, run_len))
+                    } else {
+                        offset += 1
+                    }
+                }
+                if runs.len() == 2 && runs[0].1 == 1 && runs[1].1 == 1 {
+                    let r0 = runs[0].0
+                    let r1 = runs[1].0
+                    let chain_a = collect_chain_pts(pts.clone(), (r1 + 1) % n, r0)
+                    let chain_b_raw = collect_chain_pts(pts.clone(), (r0 + 1) % n, r1)
+                    let chain_b = chain_b_raw.clone()
+                    chain_b.reverse()
+                    if chain_a.len() >= 2 && chain_b.len() >= 2 {
+                        let va: Vec<u64> = []
+                        for p in chain_a.clone() { va.push(mesh.add_vert(p)) }
+                        let vb: Vec<u64> = []
+                        for p in chain_b.clone() { vb.push(mesh.add_vert(p)) }
+                        let sa = open_transverse_arc_params(chain_a, ax)
+                        let sb = open_transverse_arc_params(chain_b, ax)
+                        let na = va.len() - 1
+                        let nb = vb.len() - 1
+                        let i: u64 = 0
+                        let j: u64 = 0
+                        while i < na || j < nb {
+                            let pa = if i < na { sa[i + 1] } else { std.f64.INFINITY }
+                            let pb = if j < nb { sb[j + 1] } else { std.f64.INFINITY }
+                            if std.f64.abs(pa - pb) < 1e-4 && i < na && j < nb {
+                                let _ = add_step_face(mut mesh, [va[i], va[i + 1], vb[j + 1], vb[j]], "step_extrude", mat_id, op_id)
+                                i += 1; j += 1
+                            } else if pa < pb && i < na {
+                                let _ = add_step_face(mut mesh, [va[i], va[i + 1], vb[j]], "step_extrude", mat_id, op_id)
+                                i += 1
+                            } else if j < nb {
+                                let _ = add_step_face(mut mesh, [va[i], vb[j + 1], vb[j]], "step_extrude", mat_id, op_id)
+                                j += 1
+                            } else { break }
+                        }
+                        return
+                    }
+                }
+            }
+        }
+    }
+    // fallback planar projection + ear clipping
+    let all_pts: Vec<scalpta.math.Vec3> = []
+    for lp in loops { for p in lp.0 { all_pts.push(p) } }
+    if all_pts.len() < 3 { return }
+    let fb = if std.f64.abs(ax.x) < 0.9 { scalpta.math.Vec3.unit_x() } else { scalpta.math.Vec3.unit_y() }
+    let u = ax.cross(fb).normalized()
+    let v = ax.cross(u).normalized()
+    let span_u_min = std.f64.INFINITY; let span_u_max = -std.f64.INFINITY
+    let span_v_min = std.f64.INFINITY; let span_v_max = -std.f64.INFINITY
+    for p in all_pts {
+        let du = p.dot(u); let dv = p.dot(v)
+        if du < span_u_min { span_u_min = du }
+        if du > span_u_max { span_u_max = du }
+        if dv < span_v_min { span_v_min = dv }
+        if dv > span_v_max { span_v_max = dv }
+    }
+    let s_ax = if span_u_max - span_u_min >= span_v_max - span_v_min { u } else { v }
+    let outer_idx = 0u64
+    let has_outer = false
+    for i in 0..loops.len() { if loops[i].1 { outer_idx = i; has_outer = true; break } }
+    let _ = has_outer
+    let outer_2d: Vec<(f64, f64)> = []
+    let outer_3d: Vec<scalpta.math.Vec3> = []
+    for p in loops[outer_idx].0 {
+        outer_2d.push((p.dot(s_ax), p.dot(ax)))
+        outer_3d.push(p)
+    }
+    let orig_area = signed_area_2d(outer_2d.clone())
+    if orig_area < 0.0 {
+        outer_2d.reverse()
+        outer_3d.reverse()
+    }
+    let outer_vids: Vec<u64> = []
+    for p in outer_3d { outer_vids.push(mesh.add_vert(p)) }
+    let holes: Vec<HoleLoop2D> = []
+    for li in 0..loops.len() {
+        if li == outer_idx { continue }
+        let h2: Vec<(f64, f64)> = []
+        let h3: Vec<scalpta.math.Vec3> = []
+        for p in loops[li].0 {
+            h2.push((p.dot(s_ax), p.dot(ax)))
+            h3.push(p)
+        }
+        if signed_area_2d(h2.clone()) > 0.0 {
+            h2.reverse(); h3.reverse()
+        }
+        let hv: Vec<u64> = []
+        for p in h3 { hv.push(mesh.add_vert(p)) }
+        holes.push(HoleLoop2D { uv: h2, vids: hv })
+    }
+    let stitched = stitch_holes_into_polygon(outer_2d, outer_vids, holes)
+    let flip = orig_area < 0.0
+    for tri in ear_clip_simple(stitched.0, stitched.1) {
+        if flip {
+            let _ = add_step_face(mut mesh, [tri[0], tri[2], tri[1]], "step_extrude", mat_id, op_id)
+        } else {
+            let _ = add_step_face(mut mesh, [tri[0], tri[1], tri[2]], "step_extrude", mat_id, op_id)
+        }
+    }
+}
+
+pub fn sphere_zone(mut mesh: scalpta.mesh.PolyMesh, band: StepBand, loops: Vec<(Vec<scalpta.math.Vec3>, bool)>, center: scalpta.math.Vec3, radius: f64) -> Option<()> {
+    if loops.len() != 2 { return .None }
+    let a = loops[0].0.clone()
+    let bb = loops[1].0.clone()
+    let ca = rim_center(a.clone())
+    let cb = rim_center(bb.clone())
+    let axis = cb.sub(ca).normalized()
+    let origin = ca.add(cb).scale(0.5)
+    let offset = origin.sub(center)
+    let radius_sq_remaining = radius * radius - offset.len_sq()
+    if radius_sq_remaining <= 0.0 || axis.len_sq() == 0.0 { return .None }
+    let lower = ordered_rim(a.clone(), origin, axis)?
+    let upper = ordered_rim(bb.clone(), origin, axis)?
+    for p in a { if p.sub(origin).dot(axis) >= 0.0 { return .None } }
+    for p in bb { if p.sub(origin).dot(axis) <= 0.0 { return .None } }
+    let STEPS: i64 = 6
+    let lower_v = band.add_rim(mut mesh, lower.clone())
+    let prev = lower_v
+    for idx in (1 - STEPS)..STEPS {
+        let src = if idx <= 0 { lower.clone() } else { upper.clone() }
+        let t = std.f64.abs(idx.to_f64()) / STEPS.to_f64()
+        let next: Vec<(f64, u64)> = []
+        for item in src {
+            let d = item.1.sub(origin)
+            let z = d.dot(axis)
+            let radial = d.sub(axis.scale(z))
+            let sc = std.f64.sin_cos(std.f64.atan2(z, radial.len()) * t)
+            let ray = radial.normalized().scale(sc.1).add(axis.scale(sc.0))
+            let h = offset.dot(ray)
+            next.push((item.0, mesh.add_vert(origin.add(ray.scale(std.f64.sqrt(h * h + radius_sq_remaining) - h)))))
+        }
+        band.stitch(mut mesh, prev, next.clone())
+        prev = next
+    }
+    let upper_v = band.add_rim(mut mesh, upper)
+    band.stitch(mut mesh, prev, upper_v)
+    .Some(())
+}
+
+priv fn revolved_raw_ang(origin: scalpta.math.Vec3, ax: scalpta.math.Vec3, u: scalpta.math.Vec3, v: scalpta.math.Vec3, p: scalpta.math.Vec3) -> (f64, f64) {
+    let d = p.sub(origin)
+    (std.f64.atan2(d.dot(v), d.dot(u)), d.dot(ax))
+}
+
+priv fn revolved_wrap_delta(da_in: f64) -> f64 {
+    let da = da_in
+    while da > scalpta.math.PI { da -= scalpta.math.TAU }
+    while da <= -scalpta.math.PI { da += scalpta.math.TAU }
+    da
+}
+
+pub fn unwrap_revolved_loop(pts: Vec<scalpta.math.Vec3>, origin: scalpta.math.Vec3, ax: scalpta.math.Vec3, u: scalpta.math.Vec3, v: scalpta.math.Vec3) -> Option<(Vec<f64>, Vec<f64>, f64)> {
+    if pts.len() < 3 { return .None }
+    let angles: Vec<f64> = []
+    let zs: Vec<f64> = []
+    let first = revolved_raw_ang(origin, ax, u, v, pts[0])
+    let a0 = first.0
+    let z0 = first.1
+    angles.push(a0)
+    zs.push(z0)
+    let cur = a0
+    let prev_raw = a0
+    for i in 1..pts.len() {
+        let rp = revolved_raw_ang(origin, ax, u, v, pts[i])
+        let ra = rp.0
+        let z = rp.1
+        cur += revolved_wrap_delta(ra - prev_raw)
+        prev_raw = ra
+        angles.push(cur)
+        zs.push(z)
+    }
+    let close_cur = cur + revolved_wrap_delta(a0 - prev_raw)
+    let net_winding = close_cur - a0
+    .Some((angles, zs, net_winding))
+}
+
+pub fn widest_angular_gap(forbidden: Vec<(f64, f64)>) -> Option<(f64, f64)> {
+    let tau = scalpta.math.TAU
+    let segs: Vec<(f64, f64)> = []
+    for item in forbidden {
+        let lo = item.0
+        let hi = item.1
+        let span = hi - lo
+        if span >= tau - 1e-4 { return .None }
+        let s = std.f64.rem_euclid(lo, tau)
+        let e = s + span
+        if e <= tau {
+            segs.push((s, e))
+        } else {
+            segs.push((s, tau))
+            segs.push((0.0, e - tau))
+        }
+    }
+    if segs.len() == 0 { return .Some((0.0, tau)) }
+    // sort by start
+    for i in 1..segs.len() {
+        let x = segs[i]
+        let j = i
+        while j > 0 && segs[j - 1].0 > x.0 {
+            segs[j] = segs[j - 1]
+            j -= 1
+        }
+        segs[j] = x
+    }
+    let merged: Vec<(f64, f64)> = []
+    for seg in segs {
+        if merged.len() > 0 {
+            let last = merged.len() - 1
+            if seg.0 <= merged[last].1 + 1e-6 {
+                if seg.1 > merged[last].1 { merged[last].1 = seg.1 }
+                continue
+            }
+        }
+        merged.push(seg)
+    }
+    let best: Option<(f64, f64)> = .None
+    for i in 0..merged.len() {
+        let g_start = merged[i].1
+        let g_end = if i + 1 < merged.len() { merged[i + 1].0 } else { merged[0].0 + tau }
+        let g_len = g_end - g_start
+        if g_len > 1e-3 {
+            if best is .Some(bl) {
+                if g_len > bl.1 { best = .Some((g_start, g_len)) }
+            } else {
+                best = .Some((g_start, g_len))
+            }
+        }
+    }
+    best
+}
+
+priv fn revolved_in_gap(a: f64, gap_start: f64, gap_len: f64) -> bool {
+    let x = std.f64.rem_euclid(a, scalpta.math.TAU)
+    let xx = if x < gap_start { x + scalpta.math.TAU } else { x }
+    xx > gap_start + 1e-4 && xx < gap_start + gap_len - 1e-4
+}
+
+priv fn revolved_ang_dist(a: f64, b: f64) -> f64 {
+    let d = std.f64.rem_euclid(a - b, scalpta.math.TAU)
+    if d > scalpta.math.PI { scalpta.math.TAU - d } else { d }
+}
+
+priv fn revolved_pick_seam_idx(rim: Vec<(f64, scalpta.math.Vec3)>, gap_start: f64, gap_len: f64, theta_cut: f64) -> Option<u64> {
+    let best_in_gap: Option<u64> = .None
+    let best_d = std.f64.INFINITY
+    for i in 0..rim.len() {
+        if revolved_in_gap(rim[i].0, gap_start, gap_len) {
+            let d = revolved_ang_dist(rim[i].0, theta_cut)
+            if d < best_d { best_d = d; best_in_gap = .Some(i) }
+        }
+    }
+    if best_in_gap is .Some(v) { return .Some(v) }
+    let bi = 0u64
+    let bd = std.f64.INFINITY
+    for i in 0..rim.len() {
+        let d = revolved_ang_dist(rim[i].0, theta_cut)
+        if d < bd { bd = d; bi = i }
+    }
+    .Some(bi)
+}
+
+pub fn tessellate_revolved_trimmed(
+    mut mesh: scalpta.mesh.PolyMesh
+    origin: scalpta.math.Vec3
+    ax: scalpta.math.Vec3
+    r_scale: f64
+    loops: Vec<(Vec<scalpta.math.Vec3>, bool)>
+    band: StepBand
+    eval: UvEval
+) -> bool {
+    if loops.len() == 0 || !std.f64.is_finite(r_scale) || r_scale <= 1e-9 { return false }
+    let tau = scalpta.math.TAU
+    let fb = if std.f64.abs(ax.x) < 0.9 { scalpta.math.Vec3.unit_x() } else { scalpta.math.Vec3.unit_y() }
+    let u = ax.cross(fb).normalized()
+    let v = ax.cross(u).normalized()
+    let rims: Vec<u64> = []
+    let non_rims: Vec<(u64, Vec<f64>, Vec<f64>)> = []
+    for li in 0..loops.len() {
+        let pts = loops[li].0.clone()
+        let uw = unwrap_revolved_loop(pts.clone(), origin, ax, u, v)
+        if uw is .None { return false }
+        let keys = uw ?? ([], [], 0.0)
+        let angs = keys.0
+        let zs = keys.1
+        let winding = keys.2
+        if std.f64.abs(winding) > scalpta.math.PI && ordered_rim(pts, origin, ax) is .Some(_) {
+            rims.push(li)
+        } else if std.f64.abs(winding) < 0.25 {
+            non_rims.push((li, angs, zs))
+        } else {
+            return false
+        }
+    }
+    if rims.len() == 2 && non_rims.len() > 0 {
+        let ra = loops[rims[0]].0.clone()
+        let rb = loops[rims[1]].0.clone()
+        let dz = rim_center(rb.clone()).sub(rim_center(ra.clone())).dot(ax)
+        if std.f64.abs(dz) <= 1e-9 { return false }
+        let bot_pts = if dz > 0.0 { ra.clone() } else { rb.clone() }
+        let top_pts = if dz > 0.0 { rb.clone() } else { ra.clone() }
+        let lower_opt = ordered_rim(bot_pts, origin, ax)
+        if lower_opt is .None { return false }
+        let upper_opt = ordered_rim(top_pts, origin, ax)
+        if upper_opt is .None { return false }
+        let lower = lower_opt ?? []
+        let upper = upper_opt ?? []
+        for i in 0..lower.len() {
+            let d = lower[i].1.sub(origin)
+            lower[i].0 = std.f64.atan2(d.dot(v), d.dot(u))
+        }
+        for i in 0..upper.len() {
+            let d = upper[i].1.sub(origin)
+            upper[i].0 = std.f64.atan2(d.dot(v), d.dot(u))
+        }
+        let start = 0u64
+        let min_a = std.f64.INFINITY
+        for i in 0..lower.len() { if lower[i].0 < min_a { min_a = lower[i].0; start = i } }
+        let lcopy = lower.clone()
+        for k in 0..lcopy.len() { lower[k] = lcopy[(start + k) % lcopy.len()] }
+        if lower.len() < 3 { return false }
+        if lower[1].0 > lower[lower.len() - 1].0 {
+            let tail_l = lower.slice(1, lower.len())
+            tail_l.reverse()
+            for k in 0..tail_l.len() { lower[1 + k] = tail_l[k] }
+        }
+        start = 0u64
+        min_a = std.f64.INFINITY
+        for i in 0..upper.len() { if upper[i].0 < min_a { min_a = upper[i].0; start = i } }
+        let ucopy = upper.clone()
+        for k in 0..ucopy.len() { upper[k] = ucopy[(start + k) % ucopy.len()] }
+        if upper.len() < 3 { return false }
+        if upper[1].0 > upper[upper.len() - 1].0 {
+            let tail_u = upper.slice(1, upper.len())
+            tail_u.reverse()
+            for k in 0..tail_u.len() { upper[1 + k] = tail_u[k] }
+        }
+        let forbidden: Vec<(f64, f64)> = []
+        let hole_ranges: Vec<(f64, f64)> = []
+        for ni in 0..non_rims.len() {
+            let angs = non_rims[ni].1.clone()
+            let a_min = std.f64.INFINITY
+            let a_max = -std.f64.INFINITY
+            for a in angs {
+                if a < a_min { a_min = a }
+                if a > a_max { a_max = a }
+            }
+            if a_max - a_min >= tau - 1e-3 { return false }
+            hole_ranges.push((a_min, a_max))
+            forbidden.push((a_min - 1e-3, a_max + 1e-3))
+        }
+        let gap_opt = widest_angular_gap(forbidden)
+        if gap_opt is .None { return false }
+        let gap = gap_opt ?? (0.0, 0.0)
+        let gap_start = gap.0
+        let gap_len = gap.1
+        let theta_cut = std.f64.rem_euclid(gap_start + 0.5 * gap_len, tau)
+        let b_idx_opt = revolved_pick_seam_idx(lower.clone(), gap_start, gap_len, theta_cut)
+        if b_idx_opt is .None { return false }
+        let t_idx_opt = revolved_pick_seam_idx(upper.clone(), gap_start, gap_len, theta_cut)
+        if t_idx_opt is .None { return false }
+        let b_idx = b_idx_opt ?? 0u64
+        let t_idx = t_idx_opt ?? 0u64
+        let lcopy2 = lower.clone()
+        for k in 0..lcopy2.len() { lower[k] = lcopy2[(b_idx + k) % lcopy2.len()] }
+        let ucopy2 = upper.clone()
+        for k in 0..ucopy2.len() { upper[k] = ucopy2[(t_idx + k) % ucopy2.len()] }
+        let a_b0 = lower[0].0
+        for k in 1..lower.len() {
+            while lower[k].0 < lower[k - 1].0 - 1e-9 { lower[k].0 += tau }
+        }
+        while upper[0].0 - a_b0 > scalpta.math.PI { upper[0].0 -= tau }
+        while upper[0].0 - a_b0 < -scalpta.math.PI { upper[0].0 += tau }
+        let a_t0 = upper[0].0
+        for k in 1..upper.len() {
+            while upper[k].0 < upper[k - 1].0 - 1e-9 { upper[k].0 += tau }
+        }
+        let z_b0 = lower[0].1.sub(origin).dot(ax)
+        let z_t0 = upper[0].1.sub(origin).dot(ax)
+        let lower_vids: Vec<u64> = []
+        for k in 0..lower.len() { lower_vids.push(mesh.add_vert(lower[k].1)) }
+        let upper_vids: Vec<u64> = []
+        for k in 0..upper.len() { upper_vids.push(mesh.add_vert(upper[k].1)) }
+
+        let SEAM_SEGS: u64 = 6
+        let seam_mid: Vec<(f64, f64, u64)> = []
+        for s in 1..SEAM_SEGS {
+            let frac = s.to_f64() / SEAM_SEGS.to_f64()
+            let a_s = a_b0 + (a_t0 - a_b0) * frac
+            let z_s = z_b0 + (z_t0 - z_b0) * frac
+            let p_s = eval_uv(eval, r_scale * a_s, z_s)
+            seam_mid.push((a_s, z_s, mesh.add_vert(p_s)))
+        }
+        let all_uv: Vec<(f64, f64)> = []
+        let all_vid: Vec<u64> = []
+        let locked_edges: Set<(u64, u64)> = Set.new()
+        let outer_lid: Vec<u64> = []
+        for k in 0..lower.len() {
+            let lid = all_uv.len()
+            all_uv.push((r_scale * lower[k].0, lower[k].1.sub(origin).dot(ax)))
+            all_vid.push(lower_vids[k])
+            outer_lid.push(lid)
+        }
+        // lower[0] at a_b0 + tau
+        let lid = all_uv.len()
+        all_uv.push((r_scale * (a_b0 + tau), z_b0))
+        all_vid.push(lower_vids[0])
+        outer_lid.push(lid)
+        for item in seam_mid.clone() {
+            lid = all_uv.len()
+            all_uv.push((r_scale * (item.0 + tau), item.1))
+            all_vid.push(item.2)
+            outer_lid.push(lid)
+        }
+        lid = all_uv.len()
+        all_uv.push((r_scale * (a_t0 + tau), z_t0))
+        all_vid.push(upper_vids[0])
+        outer_lid.push(lid)
+        for kk in 1..upper.len() {
+            let k = upper.len() - kk
+            lid = all_uv.len()
+            all_uv.push((r_scale * upper[k].0, upper[k].1.sub(origin).dot(ax)))
+            all_vid.push(upper_vids[k])
+            outer_lid.push(lid)
+        }
+        lid = all_uv.len()
+        all_uv.push((r_scale * a_t0, z_t0))
+        all_vid.push(upper_vids[0])
+        outer_lid.push(lid)
+        for kk in 0..seam_mid.len() {
+            let item = seam_mid[seam_mid.len() - 1 - kk]
+            lid = all_uv.len()
+            all_uv.push((r_scale * item.0, item.1))
+            all_vid.push(item.2)
+            outer_lid.push(lid)
+        }
+        let outer_uv: Vec<(f64, f64)> = []
+        for id in outer_lid { outer_uv.push(all_uv[id]) }
+        for i in 0..outer_lid.len() {
+            let a = outer_lid[i]
+            let b = outer_lid[(i + 1) % outer_lid.len()]
+            let _ = locked_edges.insert(if a < b { (a, b) } else { (b, a) })
+        }
+        let seam_left_max = std.f64.max(a_b0, a_t0)
+        let seam_right_min = std.f64.min(a_b0, a_t0) + tau
+        let holes: Vec<HoleLoop2D> = []
+        for ni in 0..non_rims.len() {
+            let li = non_rims[ni].0
+            let angs = non_rims[ni].1.clone()
+            let zs = non_rims[ni].2.clone()
+            let a_min = hole_ranges[ni].0
+            let a_max = hole_ranges[ni].1
+            let mid = 0.5 * (a_min + a_max)
+            let target_mid = 0.5 * (seam_left_max + seam_right_min)
+            let k_shift = std.f64.round((target_mid - mid) / tau)
+            let shift = k_shift * tau
+            let shifted_min = a_min + shift
+            let shifted_max = a_max + shift
+            if shifted_min <= seam_left_max + 1e-5 || shifted_max >= seam_right_min - 1e-5 { return false }
+            let h_pts = loops[li].0.clone()
+            let h_uv: Vec<(f64, f64)> = []
+            for k in 0..angs.len() { h_uv.push((r_scale * (angs[k] + shift), zs[k])) }
+            let h_3d = h_pts
+            if signed_area_2d(h_uv.clone()) > 0.0 { h_uv.reverse(); h_3d.reverse() }
+            let h_lid: Vec<u64> = []
+            for k in 0..h_uv.len() {
+                let lid = all_uv.len()
+                all_uv.push(h_uv[k])
+                all_vid.push(mesh.add_vert(h_3d[k]))
+                h_lid.push(lid)
+            }
+            for k in 0..h_lid.len() {
+                let a = h_lid[k]
+                let b = h_lid[(k + 1) % h_lid.len()]
+                let _ = locked_edges.insert(if a < b { (a, b) } else { (b, a) })
+            }
+            holes.push(HoleLoop2D { uv: h_uv, vids: h_lid })
+        }
+        let s_min = std.f64.INFINITY
+        let s_max = -std.f64.INFINITY
+        let z_min = std.f64.INFINITY
+        let z_max = -std.f64.INFINITY
+        for uv in outer_uv.clone() {
+            if uv.0 < s_min { s_min = uv.0 }
+            if uv.0 > s_max { s_max = uv.0 }
+            if uv.1 < z_min { z_min = uv.1 }
+            if uv.1 > z_max { z_max = uv.1 }
+        }
+        let interior_candidates: Vec<(f64, f64)> = []
+        let U_GRID: u64 = 20
+        let V_GRID: u64 = 8
+        for i in 1..U_GRID {
+            let s = s_min + (s_max - s_min) * (i.to_f64() / U_GRID.to_f64())
+            for j in 1..V_GRID {
+                let z = z_min + (z_max - z_min) * (j.to_f64() / V_GRID.to_f64())
+                interior_candidates.push((s, z))
+            }
+        }
+        return triangulate_uv_trimmed(mut mesh, TrimmedUvInput {
+            all_uv
+            all_vid
+            outer_uv
+            outer_lid
+            holes
+            locked_edges
+            interior_candidates
+            flip_winding: !band.same_sense
+            mat_id: band.mat_id
+            op_id: band.op_id
+            tag: band.tag.clone()
+        }, eval)
+    }
+    if rims.len() == 0 && non_rims.len() > 0 {
+        let uv_loops: Vec<(Vec<(f64, f64)>, Vec<scalpta.math.Vec3>, bool, f64)> = []
+        for ni in 0..non_rims.len() {
+            let li = non_rims[ni].0
+            let angs = non_rims[ni].1.clone()
+            let zs = non_rims[ni].2.clone()
+            let sum_a: f64 = 0.0
+            for a in angs.clone() { sum_a += a }
+            let mean_a = sum_a / angs.len().to_f64()
+            let uvs: Vec<(f64, f64)> = []
+            for k in 0..angs.len() { uvs.push((r_scale * angs[k], zs[k])) }
+            uv_loops.push((uvs, loops[li].0.clone(), loops[li].1, mean_a))
+        }
+        let outer_idx = 0u64
+        let has_outer = false
+        for i in 0..uv_loops.len() {
+            if uv_loops[i].2 { outer_idx = i; has_outer = true; break }
+        }
+        if !has_outer {
+            let best_area = -1.0
+            for i in 0..uv_loops.len() {
+                let ar = std.f64.abs(signed_area_2d(uv_loops[i].0.clone()))
+                if ar > best_area { best_area = ar; outer_idx = i }
+            }
+        }
+        let ref_a = uv_loops[outer_idx].3
+        for li in 0..uv_loops.len() {
+            if li == outer_idx { continue }
+            let k_shift = std.f64.round((ref_a - uv_loops[li].3) / tau)
+            if k_shift != 0.0 {
+                let ds = r_scale * k_shift * tau
+                for k in 0..uv_loops[li].0.len() { uv_loops[li].0[k].0 += ds }
+            }
+        }
+        let outer_uv = uv_loops[outer_idx].0.clone()
+        let outer_3d = uv_loops[outer_idx].1.clone()
+        let orig_area = signed_area_2d(outer_uv.clone())
+        if std.f64.abs(orig_area) <= 1e-12 { return false }
+        if orig_area < 0.0 { outer_uv.reverse(); outer_3d.reverse() }
+        let all_uv: Vec<(f64, f64)> = []
+        let all_vid: Vec<u64> = []
+        let locked_edges: Set<(u64, u64)> = Set.new()
+        let outer_lid: Vec<u64> = []
+        for k in 0..outer_uv.len() {
+            let lid = all_uv.len()
+            all_uv.push(outer_uv[k])
+            all_vid.push(mesh.add_vert(outer_3d[k]))
+            outer_lid.push(lid)
+        }
+        for k in 0..outer_lid.len() {
+            let a = outer_lid[k]
+            let b = outer_lid[(k + 1) % outer_lid.len()]
+            let _ = locked_edges.insert(if a < b { (a, b) } else { (b, a) })
+        }
+        let holes: Vec<HoleLoop2D> = []
+        for li in 0..uv_loops.len() {
+            if li == outer_idx { continue }
+            let h_uv = uv_loops[li].0.clone()
+            let h_3d = uv_loops[li].1.clone()
+            if signed_area_2d(h_uv.clone()) > 0.0 { h_uv.reverse(); h_3d.reverse() }
+            let h_lid: Vec<u64> = []
+            for k in 0..h_uv.len() {
+                let lid = all_uv.len()
+                all_uv.push(h_uv[k])
+                all_vid.push(mesh.add_vert(h_3d[k]))
+                h_lid.push(lid)
+            }
+            for k in 0..h_lid.len() {
+                let a = h_lid[k]
+                let b = h_lid[(k + 1) % h_lid.len()]
+                let _ = locked_edges.insert(if a < b { (a, b) } else { (b, a) })
+            }
+            holes.push(HoleLoop2D { uv: h_uv, vids: h_lid })
+        }
+        let s_min = std.f64.INFINITY
+        let s_max = -std.f64.INFINITY
+        let z_min = std.f64.INFINITY
+        let z_max = -std.f64.INFINITY
+        for uv in outer_uv {
+            if uv.0 < s_min { s_min = uv.0 }
+            if uv.0 > s_max { s_max = uv.0 }
+            if uv.1 < z_min { z_min = uv.1 }
+            if uv.1 > z_max { z_max = uv.1 }
+        }
+        let interior_candidates: Vec<(f64, f64)> = []
+        let u_steps = std.num.clamp(std.f64.ceil((s_max - s_min) / (r_scale * tau) * 24.0).to_u64(), 4, 24)
+        let v_steps: u64 = 8
+        for i in 1..u_steps {
+            let s = s_min + (s_max - s_min) * (i.to_f64() / u_steps.to_f64())
+            for j in 1..v_steps {
+                let z = z_min + (z_max - z_min) * (j.to_f64() / v_steps.to_f64())
+                interior_candidates.push((s, z))
+            }
+        }
+        return triangulate_uv_trimmed(mut mesh, TrimmedUvInput {
+            all_uv
+            all_vid
+            outer_uv
+            outer_lid
+            holes
+            locked_edges
+            interior_candidates
+            flip_winding: orig_area < 0.0
+            mat_id: band.mat_id
+            op_id: band.op_id
+            tag: band.tag.clone()
+        }, eval)
+    }
+    false
+}
+
+pub fn tessellate_cylinder_face(mut mesh: scalpta.mesh.PolyMesh, origin: scalpta.math.Vec3, axis: scalpta.math.Vec3, radius: f64, loops: Vec<(Vec<scalpta.math.Vec3>, bool)>, same_sense: bool, mat_id: u64, op_id: u64) {
+    let ax = axis.normalized()
+    let band = StepBand { same_sense, mat_id, op_id, tag: "step_cyl" }
+    if band.bridge(mut mesh, loops.clone(), origin, ax) is .Some(_) { return }
+    let fb = if std.f64.abs(ax.x) < 0.9 { scalpta.math.Vec3.unit_x() } else { scalpta.math.Vec3.unit_y() }
+    let u = ax.cross(fb).normalized()
+    let v = ax.cross(u).normalized()
+    let eval = UvEval { kind: 1u8, origin, axis: ax, u, v, p1: radius, p2: 0.0, inv_scale: 1.0 / radius }
+    let _ = tessellate_revolved_trimmed(mut mesh, origin, ax, radius, loops, band, eval)
+}
+
+pub fn tessellate_cone_face(mut mesh: scalpta.mesh.PolyMesh, origin: scalpta.math.Vec3, axis: scalpta.math.Vec3, base_radius: f64, semi_angle: f64, loops: Vec<(Vec<scalpta.math.Vec3>, bool)>, same_sense: bool, mat_id: u64, op_id: u64) {
+    let ax = axis.normalized()
+    let band = StepBand { same_sense, mat_id, op_id, tag: "step_cone" }
+    if band.bridge(mut mesh, loops.clone(), origin, ax) is .Some(_) { return }
+    if loops.len() == 0 { return }
+    let tan_a = std.f64.tan(semi_angle)
+    let z_min = std.f64.INFINITY
+    let z_max = -std.f64.INFINITY
+    for lp in loops.clone() {
+        for p in lp.0 {
+            let z = p.sub(origin).dot(ax)
+            if z < z_min { z_min = z }
+            if z > z_max { z_max = z }
+        }
+    }
+    if z_max - z_min <= 1e-6 && std.f64.abs(tan_a) > 1e-9 {
+        let z_apex = -base_radius / tan_a
+        if loops.len() == 1 {
+            let rim_opt = ordered_rim(loops[0].0.clone(), origin, ax)
+            if rim_opt is .Some(rim0) {
+                let rim = rim0.clone()
+                if z_apex < z_min { rim.reverse() }
+                let tip = mesh.add_vert(origin.add(ax.scale(z_apex)))
+                let start = mesh.verts.len()
+                for item in rim.clone() { mesh.add_vert(item.1) }
+                for i in 0..rim.len() {
+                    band.face(mut mesh, [start + i, start + ((i + 1) % rim.len()), tip])
+                }
+                return
+            }
+        }
+    }
+    let fb = if std.f64.abs(ax.x) < 0.9 { scalpta.math.Vec3.unit_x() } else { scalpta.math.Vec3.unit_y() }
+    let u = ax.cross(fb).normalized()
+    let v = ax.cross(u).normalized()
+    let avg_r = std.f64.max(std.f64.abs(base_radius + 0.5 * (z_min + z_max) * tan_a), 1e-3)
+    let eval = UvEval { kind: 2u8, origin, axis: ax, u, v, p1: base_radius, p2: tan_a, inv_scale: 1.0 / avg_r }
+    let _ = tessellate_revolved_trimmed(mut mesh, origin, ax, avg_r, loops, band, eval)
+}
+
+pub fn tessellate_sphere_face(mut mesh: scalpta.mesh.PolyMesh, center: scalpta.math.Vec3, axis: scalpta.math.Vec3, ref_dir: scalpta.math.Vec3, radius: f64, loops: Vec<(Vec<scalpta.math.Vec3>, bool)>, same_sense: bool, mat_id: u64, op_id: u64) {
+    if !std.f64.is_finite(radius) || radius <= 1e-9 { return }
+    let band = StepBand { same_sense, mat_id, op_id, tag: "step_sphere" }
+    if loops.len() == 0 {
+        let z = axis.normalized()
+        let x = ref_dir.sub(z.scale(ref_dir.dot(z))).normalized()
+        let y = z.cross(x).normalized()
+        let u_segs: u64 = 24
+        let v_segs: u64 = 8
+        let rings: Vec<Vec<u64>> = []
+        for j in 0..=v_segs {
+            let phi = -scalpta.math.PI * 0.5 + scalpta.math.PI * (j.to_f64() / v_segs.to_f64())
+            let sp = std.f64.sin_cos(phi)
+            let ring: Vec<u64> = []
+            for i in 0..u_segs {
+                let theta = scalpta.math.TAU * (i.to_f64() / u_segs.to_f64())
+                let st = std.f64.sin_cos(theta)
+                let p = center.add(x.scale(sp.1 * st.1).add(y.scale(sp.1 * st.0)).add(z.scale(sp.0)).scale(radius))
+                ring.push(mesh.add_vert(p))
+            }
+            rings.push(ring)
+        }
+        for j in 0..v_segs {
+            for i in 0..u_segs {
+                let ni = (i + 1) % u_segs
+                band.face(mut mesh, [rings[j][i], rings[j][ni], rings[j + 1][ni], rings[j + 1][i]])
+            }
+        }
+        return
+    }
+    if sphere_zone(mut mesh, band, loops.clone(), center, radius) is .Some(_) { return }
+    let outer_idx = 0u64
+    let has_outer = false
+    for i in 0..loops.len() { if loops[i].1 { outer_idx = i; has_outer = true; break } }
+    let _ = has_outer
+    let outer_pts = loops[outer_idx].0.clone()
+    if outer_pts.len() < 3 { return }
+    let c_vec = rim_center(outer_pts.clone()).sub(center)
+    let area_vec = scalpta.math.Vec3.zero()
+    for i in 0..outer_pts.len() {
+        let a = outer_pts[i].sub(center)
+        let b = outer_pts[(i + 1) % outer_pts.len()].sub(center)
+        area_vec = area_vec.add(a.cross(b))
+    }
+    let c_dir: scalpta.math.Vec3 = if c_vec.len() > 1e-5 * radius {
+        c_vec.normalized()
+    } else if area_vec.len() > 1e-12 {
+        area_vec.normalized()
+    } else { axis.normalized() }
+    let raw_sweep = area_vec.dot(c_dir)
+    let pole = if (raw_sweep >= 0.0) == same_sense { c_dir } else { c_dir.scale(-1.0) }
+    let min_dot = std.f64.INFINITY
+    for lp in loops.clone() {
+        for p in lp.0 {
+            let d = p.sub(center).normalized().dot(pole)
+            if d < min_dot { min_dot = d }
+        }
+    }
+    if min_dot <= -0.995 {
+        let alt_min = std.f64.INFINITY
+        for lp in loops.clone() {
+            for p in lp.0 {
+                let d = p.sub(center).normalized().dot(pole.scale(-1.0))
+                if d < alt_min { alt_min = d }
+            }
+        }
+        if alt_min > -0.995 { pole = pole.scale(-1.0) } else { return }
+    }
+    let fb = if std.f64.abs(pole.x) < 0.9 { scalpta.math.Vec3.unit_x() } else { scalpta.math.Vec3.unit_y() }
+    let u = pole.cross(fb).normalized()
+    let v = pole.cross(u).normalized()
+    let uv_loops: Vec<(Vec<(f64, f64)>, Vec<scalpta.math.Vec3>, bool)> = []
+    for li in 0..loops.len() {
+        let uvs: Vec<(f64, f64)> = []
+        for p in loops[li].0.clone() {
+            let d = p.sub(center).normalized()
+            let denom = std.f64.max(1.0 + d.dot(pole), 1e-6)
+            uvs.push((d.dot(u) / denom, d.dot(v) / denom))
+        }
+        uv_loops.push((uvs, loops[li].0.clone(), loops[li].1))
+    }
+    let outer_idx2 = 0u64
+    let has_outer2 = false
+    for i in 0..uv_loops.len() { if uv_loops[i].2 { outer_idx2 = i; has_outer2 = true; break } }
+    if !has_outer2 {
+        let best_area = -1.0
+        for i in 0..uv_loops.len() {
+            let ar = std.f64.abs(signed_area_2d(uv_loops[i].0.clone()))
+            if ar > best_area { best_area = ar; outer_idx2 = i }
+        }
+    }
+    let outer_uv = uv_loops[outer_idx2].0.clone()
+    let outer_3d = uv_loops[outer_idx2].1.clone()
+    let orig_area = signed_area_2d(outer_uv.clone())
+    if std.f64.abs(orig_area) <= 1e-12 { return }
+    if orig_area < 0.0 { outer_uv.reverse(); outer_3d.reverse() }
+    let all_uv: Vec<(f64, f64)> = []
+    let all_vid: Vec<u64> = []
+    let locked_edges: Set<(u64, u64)> = Set.new()
+    let outer_lid: Vec<u64> = []
+    for k in 0..outer_uv.len() {
+        let lid = all_uv.len()
+        all_uv.push(outer_uv[k])
+        all_vid.push(mesh.add_vert(outer_3d[k]))
+        outer_lid.push(lid)
+    }
+    for k in 0..outer_lid.len() {
+        let a = outer_lid[k]
+        let b = outer_lid[(k + 1) % outer_lid.len()]
+        let _ = locked_edges.insert(if a < b { (a, b) } else { (b, a) })
+    }
+    let holes: Vec<HoleLoop2D> = []
+    for li in 0..uv_loops.len() {
+        if li == outer_idx2 { continue }
+        let h_uv = uv_loops[li].0.clone()
+        let h_3d = uv_loops[li].1.clone()
+        if signed_area_2d(h_uv.clone()) > 0.0 { h_uv.reverse(); h_3d.reverse() }
+        let h_lid: Vec<u64> = []
+        for k in 0..h_uv.len() {
+            let lid = all_uv.len()
+            all_uv.push(h_uv[k])
+            all_vid.push(mesh.add_vert(h_3d[k]))
+            h_lid.push(lid)
+        }
+        for k in 0..h_lid.len() {
+            let a = h_lid[k]
+            let b = h_lid[(k + 1) % h_lid.len()]
+            let _ = locked_edges.insert(if a < b { (a, b) } else { (b, a) })
+        }
+        holes.push(HoleLoop2D { uv: h_uv, vids: h_lid })
+    }
+    let u_min = std.f64.INFINITY; let u_max = -std.f64.INFINITY
+    let v_min = std.f64.INFINITY; let v_max = -std.f64.INFINITY
+    for uv in outer_uv.clone() {
+        if uv.0 < u_min { u_min = uv.0 }
+        if uv.0 > u_max { u_max = uv.0 }
+        if uv.1 < v_min { v_min = uv.1 }
+        if uv.1 > v_max { v_max = uv.1 }
+    }
+    let interior_candidates: Vec<(f64, f64)> = [(0.0, 0.0)]
+    let GRID: u64 = 10
+    for i in 1..GRID {
+        let sx = u_min + (u_max - u_min) * (i.to_f64() / GRID.to_f64())
+        for j in 1..GRID {
+            let sy = v_min + (v_max - v_min) * (j.to_f64() / GRID.to_f64())
+            if std.f64.hypot(sx, sy) > 1e-3 { interior_candidates.push((sx, sy)) }
+        }
+    }
+    let eval = UvEval { kind: 0u8, origin: center, axis: pole, u, v, p1: radius, p2: 0.0, inv_scale: 1.0 }
+    let _ = triangulate_uv_trimmed(mut mesh, TrimmedUvInput {
+        all_uv
+        all_vid
+        outer_uv
+        outer_lid
+        holes
+        locked_edges
+        interior_candidates
+        flip_winding: orig_area < 0.0
+        mat_id
+        op_id
+        tag: band.tag.clone()
+    }, eval)
+}
+
+pub fn angular_span(angles: Vec<f64>) -> (f64, f64, bool) {
+    if angles.len() < 2 { return (0.0, scalpta.math.TAU, true) }
+    let sorted = angles.clone()
+    for i in 1..sorted.len() {
+        let x = sorted[i]
+        let j = i
+        while j > 0 && sorted[j - 1] > x {
+            sorted[j] = sorted[j - 1]
+            j -= 1
+        }
+        sorted[j] = x
+    }
+    let max_gap: f64 = 0.0
+    let max_i: u64 = 0
+    for i in 0..sorted.len() {
+        let gap = if i + 1 < sorted.len() {
+            sorted[i + 1] - sorted[i]
+        } else {
+            scalpta.math.TAU + sorted[0] - sorted[i]
+        }
+        if gap > max_gap { max_gap = gap; max_i = i }
+    }
+    if max_gap < 0.7 {
+        (0.0, scalpta.math.TAU, true)
+    } else {
+        let start = sorted[(max_i + 1) % sorted.len()]
+        let sweep = std.f64.max(scalpta.math.TAU - max_gap, 0.05)
+        (start, sweep, false)
+    }
+}
+
+pub fn tessellate_torus_face(mut mesh: scalpta.mesh.PolyMesh, center: scalpta.math.Vec3, axis: scalpta.math.Vec3, ref_dir: scalpta.math.Vec3, major_r: f64, minor_r: f64, same_sense: bool, loops: Vec<(Vec<scalpta.math.Vec3>, bool)>, mat_id: u64, op_id: u64) {
+    let z = axis.normalized()
+    let x = ref_dir.sub(z.scale(ref_dir.dot(z))).normalized()
+    let y = z.cross(x).normalized()
+    let u_angles: Vec<f64> = []
+    let v_angles: Vec<f64> = []
+    for lp in loops {
+        for p in lp.0 {
+            let d = p.sub(center)
+            let dx = d.dot(x)
+            let dy = d.dot(y)
+            u_angles.push(std.f64.atan2(dy, dx))
+            v_angles.push(std.f64.atan2(d.dot(z), std.f64.hypot(dx, dy) - major_r))
+        }
+    }
+    let us = angular_span(u_angles)
+    let vs = angular_span(v_angles)
+    let u_start = us.0; let u_sweep = us.1; let u_full = us.2
+    let v_start = vs.0; let v_sweep = vs.1; let v_full = vs.2
+    let u_segs = std.num.clamp(std.f64.round(u_sweep / scalpta.math.TAU * 24.0).to_u64(), 4, 32)
+    let v_segs = std.num.clamp(std.f64.round(v_sweep / scalpta.math.TAU * 16.0).to_u64(), 4, 32)
+    let u_cnt = if u_full { u_segs } else { u_segs + 1 }
+    let v_cnt = if v_full { v_segs } else { v_segs + 1 }
+    let rings: Vec<Vec<u64>> = []
+    for i in 0..u_cnt {
+        let uu = u_start + u_sweep * (i.to_f64() / u_segs.to_f64())
+        let su = std.f64.sin_cos(uu)
+        let rad = x.scale(su.1).add(y.scale(su.0))
+        let rc = center.add(rad.scale(major_r))
+        let ring: Vec<u64> = []
+        for j in 0..v_cnt {
+            let vv = v_start + v_sweep * (j.to_f64() / v_segs.to_f64())
+            let sv = std.f64.sin_cos(vv)
+            ring.push(mesh.add_vert(rc.add(rad.scale(minor_r * sv.1)).add(z.scale(minor_r * sv.0))))
+        }
+        rings.push(ring)
+    }
+    for i in 0..u_segs {
+        let ni = if u_full { (i + 1) % u_segs } else { i + 1 }
+        for j in 0..v_segs {
+            let nj = if v_full { (j + 1) % v_segs } else { j + 1 }
+            let quad: Vec<u64> = if same_sense {
+                [rings[i][j], rings[ni][j], rings[ni][nj], rings[i][nj]]
+            } else {
+                [rings[i][j], rings[i][nj], rings[ni][nj], rings[ni][j]]
+            }
+            let _ = add_step_face(mut mesh, quad, "step_torus", mat_id, op_id)
+        }
+    }
+}
+
+priv fn step_material_id(mut mesh: scalpta.mesh.PolyMesh, mut mat_cache: Map<str, u64>, col: Option<StepColor>) -> u64 {
+    if col is .Some(c) {
+        let key = "${c.name}:${scalpta.math.fmt_f64(c.rgb[0], 4)},${scalpta.math.fmt_f64(c.rgb[1], 4)},${scalpta.math.fmt_f64(c.rgb[2], 4)}"
+        if mat_cache.get_cloned(key.clone()) is .Some(id) { return id }
+        let id = mesh.materials.len()
+        let mname = if c.name.is_empty() { "step_mat_${mat_cache.len()}".clone() } else { c.name.clone() }
+        let mat = scalpta.mesh.Material {
+            name: mname
+            r: c.rgb[0]
+            g: c.rgb[1]
+            b: c.rgb[2]
+            alpha: 1.0
+            metallic: 0.25
+            roughness: 0.45
+        }
+        let _ = mesh.add_material(mat)
+        mat_cache.insert(key, id)
+        return id
+    }
+    0u64
+}
+
+priv fn parse_sref_tag(t: str) -> Option<CadSurfaceRef> {
+    let parts = t.split(":")
+    if parts.len() < 3 { return .None }
+    let id = std.num.parse_u64(parts[1]) catch { _ => return .None }
+    let same = if parts[2] == "1" { true } else { false }
+    .Some(CadSurfaceRef { id, same_sense: same })
+}
+
+pub fn tessellate_solid(
+    step: ParsedStep
+    msb_id: u64
+    shells: Vec<(u64, bool)>
+    item_colors: Map<u64, StepColor>
+    mut skipped_faces: Map<str, u64>
+    prior_faces: u64
+    prior_verts: u64
+) -> (scalpta.mesh.PolyMesh, CadPartMeta) fails { CadError } {
+    let mesh = scalpta.mesh.PolyMesh.new()
+    let meta = CadPartMeta.empty()
+    let mat_cache: Map<str, u64> = Map.new()
+    let solid_color = item_colors.get_cloned(msb_id)
+    if solid_color is .Some(sc) {
+        let _ = step_material_id(mut mesh, mut mat_cache, .Some(sc.clone()))
+    }
+    let fi_counter: u64 = 0
+    let seen_shell_faces: Set<(u64, bool)> = Set.new()
+    for sh in shells {
+        let shell_id = sh.0
+        let shell_orient = sh.1
+        let face_ids = shell_faces(step, shell_id)
+        for fid in face_ids {
+            if seen_shell_faces.contains((fid, shell_orient)) { continue }
+            let _ = seen_shell_faces.insert((fid, shell_orient))
+            fi_counter += 1
+            let af_opt = parse_advanced_face(step, fid)
+            if af_opt is .None {
+                let kind = if get_ent(step, fid) is .Some(e) { e.kind } else { "MISSING_ENTITY" }
+                map_inc(mut skipped_faces, kind)
+                continue
+            }
+            let face = af_opt ?? ParsedAdvancedFace { bounds: [], surf_id: 0, same_sense: true }
+            let same_sense = face.same_sense == shell_orient
+            let faces_before = mesh.faces.len()
+            let col_opt: Option<StepColor> = if item_colors.get_cloned(fid) is .Some(c) { .Some(c) } else { solid_color.clone() }
+            let mat_id = step_material_id(mut mesh, mut mat_cache, col_opt)
+            let op_id = fi_counter
+            let sr_opt: Option<CadSurfaceRef> = .None
+            let surf_opt = parse_analytic_surface(step, face.surf_id)
+            if surf_opt is .Some(surf) {
+                let sid = meta.surfaces.len()
+                meta.surfaces.push(surf)
+                let sr = CadSurfaceRef { id: sid, same_sense }
+                sr_opt = .Some(sr)
+                let loops = collect_face_loops(step, face.bounds.clone())
+                match surf {
+                    AnalyticSurface.Plane { origin, normal, .. } => {
+                        let eff_n = if same_sense { normal } else { normal.scale(-1.0) }
+                        tessellate_planar_face(mut mesh, origin, eff_n, loops, mat_id, op_id)
+                    }
+                    AnalyticSurface.Cylinder { origin, axis, radius, .. } => {
+                        tessellate_cylinder_face(mut mesh, origin, axis, radius, loops, same_sense, mat_id, op_id)
+                    }
+                    AnalyticSurface.Cone { origin, axis, base_radius, semi_angle, .. } => {
+                        tessellate_cone_face(mut mesh, origin, axis, base_radius, semi_angle, loops, same_sense, mat_id, op_id)
+                    }
+                    AnalyticSurface.Sphere { center, axis, ref_dir, radius } => {
+                        tessellate_sphere_face(mut mesh, center, axis, ref_dir, radius, loops, same_sense, mat_id, op_id)
+                    }
+                    AnalyticSurface.Torus { center, axis, ref_dir, major_radius, minor_radius } => {
+                        tessellate_torus_face(mut mesh, center, axis, ref_dir, major_radius, minor_radius, same_sense, loops, mat_id, op_id)
+                    }
+                }
+            } else if parse_nurbs_surface(step, face.surf_id) is .Some(nurbs) {
+                let loops = collect_face_loops(step, face.bounds.clone())
+                let _ = tessellate_nurbs_face(mut mesh, nurbs, loops, same_sense, mat_id, op_id)?
+                if !shell_orient { reverse_faces_range(mut mesh, faces_before, mesh.faces.len()) }
+            } else if parse_linear_extrusion_dir(step, face.surf_id) is .Some(extrude_dir) {
+                let loops = collect_face_loops(step, face.bounds.clone())
+                tessellate_linear_extrusion_face(mut mesh, extrude_dir, loops, mat_id, op_id)
+                if !shell_orient { reverse_faces_range(mut mesh, faces_before, mesh.faces.len()) }
+            }
+            if mesh.faces.len() == faces_before {
+                let kind = surface_kind_name(step, face.surf_id)
+                map_inc(mut skipped_faces, kind)
+            } else {
+                for _fi in faces_before..mesh.faces.len() {
+                    meta.face_surface.push(sr_opt)
+                }
+            }
+            if prior_faces + mesh.faces.len() > MAX_STEP_OUTPUT_FACES {
+                fail CadError { message: "STEP import exceeds global output face budget (${MAX_STEP_OUTPUT_FACES})", usage: false }
+            }
+            if prior_verts + mesh.verts.len() > MAX_STEP_OUTPUT_VERTS {
+                fail CadError { message: "STEP import exceeds global output vertex budget (${MAX_STEP_OUTPUT_VERTS})", usage: false }
+            }
+        }
+    }
+    if mesh.verts.len() > 0 {
+        let eps = std.f64.clamp(mesh.aabb().size().len() * 1e-6, 1e-9, 1e-4)
+        for fi in 0..mesh.faces.len() {
+            if fi < meta.face_surface.len() && meta.face_surface[fi] is .Some(sr) {
+                let bch = if sr.same_sense { "1" } else { "0" }
+                mesh.faces[fi].tags.push("cad_sref:${sr.id}:${bch}")
+            }
+        }
+        mesh.weld(eps)
+        let new_fs: Vec<Option<CadSurfaceRef>> = []
+        for fi in 0..mesh.faces.len() {
+            let found: Option<CadSurfaceRef> = .None
+            for t in mesh.faces[fi].tags {
+                if t.starts_with("cad_sref:") { found = parse_sref_tag(t) }
+            }
+            new_fs.push(found)
+        }
+        meta.face_surface = new_fs
+    }
+    (mesh, meta)
+}

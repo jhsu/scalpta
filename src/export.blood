@@ -23,60 +23,564 @@ priv fn to_gltf_pos(p: scalpta.math.Vec3, pivot: scalpta.math.Vec3, scale: f64) 
     scalpta.math.Vec3.new(r.x, r.z, -r.y)
 }
 
-priv fn to_gltf_norm(n: scalpta.math.Vec3) -> scalpta.math.Vec3 {
-    scalpta.math.Vec3.new(n.x, n.z, -n.y).normalized()
-}
-
-/// Compute per-corner vertex normals honoring `smooth_angle_deg` (0 = flat).
-priv fn build_shaded_tri_verts(
-    m: scalpta.mesh.PolyMesh
-    smooth_deg: f64
-) -> (Vec<scalpta.math.Vec3>, Vec<scalpta.math.Vec3>, Vec<u64>, Vec<u64>) {
-    // Returns (positions, normals, tri_indices, tri_material_ids)
-    let tm = m.triangulated()
-    let fcount = tm.faces.len()
-    let fnorms: Vec<scalpta.math.Vec3> = Vec.with_capacity(fcount)
-    for fi in 0..fcount {
-        fnorms.push(tm.face_normal(fi))
+/// Format a finite f32 value as a JSON number that round-trips through f32.
+/// Uses a plain decimal in the normal range and scientific notation for very small/large values.
+priv fn push_json_f32(mut out: std.bytes.Bytes, x: f64) {
+    let v = x.to_f32().to_f64()
+    if !std.f64.is_finite(v) {
+        out.push_byte('0')
+        return
     }
-
-    let cos_thresh = if smooth_deg <= 0.01 { 2.0 } else { std.f64.cos(scalpta.math.deg_to_rad(smooth_deg)) }
-
-    // Map vertex -> list of incident face indices
-    let v_faces: Vec<Vec<u64>> = Vec.with_capacity(tm.verts.len())
-    for _ in 0..tm.verts.len() { v_faces.push([]) }
-    for fi in 0..fcount {
-        for vi in tm.faces[fi].verts {
-            v_faces[vi].push(fi)
+    if v == 0.0 {
+        out.push_byte('0')
+        return
+    }
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let m = av
+    let e: i64 = 0
+    while m >= 10.0 {
+        m = m / 10.0
+        e += 1
+    }
+    while m < 1.0 {
+        m = m * 10.0
+        e -= 1
+    }
+    if e >= -4 && e <= 6 {
+        let decimals = (8 - e).to_u64()
+        scalpta.math.push_f64_trim(mut out, v, decimals)
+        return
+    }
+    let sig = std.f64.round(m * 100000000.0).to_u64()
+    let ee = e
+    if sig >= 1000000000u64 {
+        sig = sig / 10u64
+        ee = ee + 1
+    }
+    let tmp = std.bytes.Bytes.new()
+    let first = sig / 100000000u64
+    tmp.push_byte((48u8) + first.to_u8())
+    let frac = sig % 100000000u64
+    if frac > 0 {
+        tmp.push_byte('.')
+        let div: u64 = 10000000
+        let rem = frac
+        for _ in 0..8u64 {
+            let digit = rem / div
+            tmp.push_byte((48u8) + digit.to_u8())
+            rem = rem % div
+            div = div / 10u64
         }
     }
+    let end = tmp.len()
+    while end > 1 && tmp.byte(end - 1) == '0' { end -= 1 }
+    if end > 1 && tmp.byte(end - 1) == '.' { end -= 1 }
+    if neg { out.push_byte('-') }
+    out.push_bytes(tmp.view_range(0, end))
+    out.push_byte('e')
+    if ee < 0 {
+        out.push_byte('-')
+        out.push_i64(-ee)
+    } else {
+        out.push_i64(ee)
+    }
+}
 
-    let out_pos: Vec<scalpta.math.Vec3> = Vec.with_capacity(fcount * 3)
-    let out_norm: Vec<scalpta.math.Vec3> = Vec.with_capacity(fcount * 3)
-    let out_idx: Vec<u64> = Vec.with_capacity(fcount * 3)
-    let out_mat: Vec<u64> = Vec.with_capacity(fcount)
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
 
-    for fi in 0..fcount {
-        let f = tm.faces[fi]
-        let fn_cur = fnorms[fi]
-        out_mat.push(f.material_id)
-        for k in 0..3 {
-            let vi = f.verts[k]
-            let n_acc = fn_cur
-            if cos_thresh <= 1.0 {
+priv fn f32_bits_pos_i64(x: f64) -> i64 {
+    let f = x.to_f32()
+    if f.to_f64() == 0.0 {
+        0i64
+    } else {
+        std.f32.to_bits(f).to_i64()
+    }
+}
+
+priv fn f32_bits_u32(x: f64) -> u32 {
+    let f = x.to_f32()
+    if f.to_f64() == 0.0 {
+        0u32
+    } else {
+        std.f32.to_bits(f)
+    }
+}
+
+priv fn quant_normal_comp(x: f64) -> u64 {
+    let q = std.f64.round(x * 10000.0).to_i64()
+    let u = if q < 0 { q + 65536 } else { q }
+    u.to_u64() & 0xffffu64
+}
+
+priv fn pack_weld_normal(n: scalpta.math.Vec3) -> u64 {
+    quant_normal_comp(n.x) | (quant_normal_comp(n.y) << 16) | (quant_normal_comp(n.z) << 32)
+}
+
+priv fn try_unit_f32(x: f64, y: f64, z: f64) -> Option<scalpta.math.Vec3> {
+    let xf = x.to_f32().to_f64()
+    let yf = y.to_f32().to_f64()
+    let zf = z.to_f32().to_f64()
+    let len = std.f64.sqrt(xf * xf + yf * yf + zf * zf)
+    if std.f64.is_finite(len) && len > 1e-6 {
+        .Some(scalpta.math.Vec3.new(
+            (xf / len).to_f32().to_f64(),
+            (yf / len).to_f32().to_f64(),
+            (zf / len).to_f32().to_f64()
+        ))
+    } else {
+        .None
+    }
+}
+
+priv fn normalize_gltf_normal(
+    n: scalpta.math.Vec3
+    fallback: scalpta.math.Vec3
+    yup: bool
+) -> scalpta.math.Vec3 {
+    let gnx = n.x
+    let gny = if yup { n.z } else { n.y }
+    let gnz = if yup { -n.y } else { n.z }
+    if try_unit_f32(gnx, gny, gnz) is .Some(v) { return v }
+    let fnx = fallback.x
+    let fny = if yup { fallback.z } else { fallback.y }
+    let fnz = if yup { -fallback.y } else { fallback.z }
+    if try_unit_f32(fnx, fny, fnz) is .Some(v) { return v }
+    if yup {
+        scalpta.math.Vec3.new(0.0, 1.0, 0.0)
+    } else {
+        scalpta.math.Vec3.new(0.0, 0.0, 1.0)
+    }
+}
+
+/// Per-face-corner smoothing normals, flat with offsets between faces.
+priv fn compute_corner_normals(
+    m: scalpta.mesh.PolyMesh
+    smooth_deg: f64
+) -> (Vec<scalpta.math.Vec3>, Vec<u64>) {
+    let nf = m.faces.len()
+    let fnorms: Vec<scalpta.math.Vec3> = Vec.with_capacity(nf)
+    for fi in 0..nf {
+        fnorms.push(m.face_normal(fi))
+    }
+    let cos_thresh = if smooth_deg <= 0.01 { 2.0 } else { std.f64.cos(scalpta.math.deg_to_rad(smooth_deg)) }
+    let v_faces: Vec<Vec<u64>> = Vec.with_capacity(m.verts.len())
+    for _ in 0..m.verts.len() { v_faces.push([]) }
+    for fi in 0..nf {
+        for vi in m.faces[fi].verts {
+            if vi < v_faces.len() { v_faces[vi].push(fi) }
+        }
+    }
+    let offsets: Vec<u64> = Vec.with_capacity(nf + 1)
+    offsets.push(0)
+    let normals: Vec<scalpta.math.Vec3> = Vec.with_capacity(m.verts.len() * 3)
+    for fi in 0..nf {
+        let f = m.faces[fi]
+        let fnc = fnorms[fi]
+        for vi in f.verts {
+            let acc = fnc
+            if cos_thresh <= 1.0 && vi < v_faces.len() {
                 for ofi in v_faces[vi] {
-                    if ofi != fi && fnorms[ofi].dot(fn_cur) >= cos_thresh {
-                        n_acc = n_acc.add(fnorms[ofi])
+                    if ofi != fi && fnorms[ofi].dot(fnc) >= cos_thresh {
+                        acc = acc.add(fnorms[ofi])
                     }
                 }
             }
-            let idx = out_pos.len()
-            out_pos.push(tm.verts[vi])
-            out_norm.push(n_acc.normalized())
-            out_idx.push(idx)
+            normals.push(acc.normalized())
+        }
+        offsets.push(normals.len())
+    }
+    (normals, offsets)
+}
+
+/// Triangulate face `fi` into corner-index triples (indices into `face.verts`/`face.uvs`).
+priv fn triangulate_face_corners(
+    m: scalpta.mesh.PolyMesh
+    fi: u64
+) -> Vec<(u64, u64, u64)> {
+    let f = m.faces[fi]
+    let n = f.verts.len()
+    let out: Vec<(u64, u64, u64)> = []
+    if n < 3 { return out }
+    if n == 3 {
+        out.push((0, 1, 2))
+        return out
+    }
+    if n == 4 {
+        let p0 = m.verts[f.verts[0]]
+        let p1 = m.verts[f.verts[1]]
+        let p2 = m.verts[f.verts[2]]
+        let p3 = m.verts[f.verts[3]]
+        let n02a = p1.sub(p0).cross(p2.sub(p0))
+        let n02b = p2.sub(p0).cross(p3.sub(p0))
+        if n02a.dot(n02b) >= 0.0 {
+            out.push((0, 1, 2))
+            out.push((0, 2, 3))
+        } else {
+            out.push((1, 2, 3))
+            out.push((1, 3, 0))
+        }
+        return out
+    }
+    let normal = m.face_normal(fi)
+    if normal.len_sq() < 1e-18 {
+        for i in 1..(n - 1) {
+            out.push((0, i, i + 1))
+        }
+        return out
+    }
+    let up = if scalpta.math.abs_f64(normal.z) < 0.9 {
+        scalpta.math.Vec3.unit_z()
+    } else {
+        scalpta.math.Vec3.unit_x()
+    }
+    let u_ax = up.cross(normal).normalized()
+    let v_ax = normal.cross(u_ax).normalized()
+    let p0 = m.verts[f.verts[0]]
+    let pts2: Vec<scalpta.math.Vec2> = Vec.with_capacity(n)
+    for i in 0..n {
+        let d = m.verts[f.verts[i]].sub(p0)
+        pts2.push(scalpta.math.Vec2.new(d.dot(u_ax), d.dot(v_ax)))
+    }
+    let rem: Vec<u64> = []
+    for i in 0..n { rem.push(i) }
+    let guard: u64 = n * n + 4
+    while rem.len() > 3 && guard > 0 {
+        guard -= 1
+        let mlen = rem.len()
+        let clipped = false
+        for i in 0..mlen {
+            let ip = if i == 0 { mlen - 1 } else { i - 1 }
+            let inx = if i + 1 < mlen { i + 1 } else { 0 }
+            let a = pts2[rem[ip]]
+            let b = pts2[rem[i]]
+            let c = pts2[rem[inx]]
+            let area2 = b.sub(a).cross(c.sub(a))
+            if area2 <= 1e-12 { continue }
+            let ok = true
+            for j in 0..mlen {
+                if j == ip || j == i || j == inx { continue }
+                let p = pts2[rem[j]]
+                let c1 = b.sub(a).cross(p.sub(a))
+                let c2 = c.sub(b).cross(p.sub(b))
+                let c3 = a.sub(c).cross(p.sub(c))
+                if c1 >= -1e-12 && c2 >= -1e-12 && c3 >= -1e-12 {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                out.push((rem[ip], rem[i], rem[inx]))
+                let next_rem: Vec<u64> = []
+                for k in 0..mlen {
+                    if k != i { next_rem.push(rem[k]) }
+                }
+                rem = next_rem
+                clipped = true
+                break
+            }
+        }
+        if !clipped {
+            let rlen = rem.len()
+            for i in 1..(rlen - 1) {
+                out.push((rem[0], rem[i], rem[i + 1]))
+            }
+            return out
         }
     }
-    (out_pos, out_norm, out_idx, out_mat)
+    if rem.len() == 3 {
+        out.push((rem[0], rem[1], rem[2]))
+    }
+    out
+}
+
+/// Triplanar box projection used when one face of a material group carries UVs and another does not.
+priv fn triplanar_uv(p: scalpta.math.Vec3, n: scalpta.math.Vec3) -> scalpta.math.Vec2 {
+    let ax = scalpta.math.abs_f64(n.x)
+    let ay = scalpta.math.abs_f64(n.y)
+    let az = scalpta.math.abs_f64(n.z)
+    if az >= ax && az >= ay {
+        scalpta.math.Vec2.new(p.x, p.y)
+    } else if ax >= ay {
+        scalpta.math.Vec2.new(p.y, p.z)
+    } else {
+        scalpta.math.Vec2.new(p.x, p.z)
+    }
+}
+
+priv struct PackedPrim {
+    pub gid: u64
+    pub positions: Vec<scalpta.math.Vec3>
+    pub normals: Vec<scalpta.math.Vec3>
+    pub uvs: Vec<scalpta.math.Vec2>
+    pub indices: Vec<u64>
+    pub min_p: scalpta.math.Vec3
+    pub max_p: scalpta.math.Vec3
+}
+
+/// Pack one mesh into per-material glTF primitives.
+/// Corners weld on exact f32 position bits, quantized normal and UV, so thin triangles
+/// whose corners differ in f32 are kept rather than collapsed by a rounded grid.
+priv fn pack_glb_primitives(
+    m: scalpta.mesh.PolyMesh
+    yup: bool
+    scale: f64
+    smooth_deg: f64
+    pivot: scalpta.math.Vec3
+) -> Vec<PackedPrim> {
+    let has_mats = !m.materials.is_empty()
+    let num_groups = if has_mats { m.materials.len() } else { 1 }
+    let group_has_uvs: Vec<bool> = Vec.with_capacity(num_groups)
+    let group_faces: Vec<Vec<u64>> = Vec.with_capacity(num_groups)
+    for _ in 0..num_groups {
+        group_has_uvs.push(false)
+        group_faces.push([])
+    }
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let gid = if has_mats { min_u64(f.material_id, num_groups - 1) } else { 0 }
+        group_faces[gid].push(fi)
+        if !f.uvs.is_empty() && f.uvs.len() == f.verts.len() {
+            group_has_uvs[gid] = true
+        }
+    }
+    let (cnorm, coffs) = compute_corner_normals(m, smooth_deg)
+    let packed: Vec<PackedPrim> = []
+    for gid in 0..num_groups {
+        let emit_uv = group_has_uvs[gid]
+        let positions: Vec<scalpta.math.Vec3> = []
+        let normals: Vec<scalpta.math.Vec3> = []
+        let uvs: Vec<scalpta.math.Vec2> = []
+        let indices: Vec<u64> = []
+        let weld: Map<((i64, i64, i64, u64), (u32, u32)), u64> = Map.new()
+        let min_p = scalpta.math.Vec3.new(std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY)
+        let max_p = scalpta.math.Vec3.new(std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY)
+
+        for fi in group_faces[gid] {
+            let f = m.faces[fi]
+            let tris = triangulate_face_corners(m, fi)
+            if tris.is_empty() { continue }
+            let face_n = m.face_normal(fi)
+            let has_face_uvs = !f.uvs.is_empty() && f.uvs.len() == f.verts.len()
+            let cn_off = coffs[fi]
+
+            for tri in tris {
+                let (ca, cb, cc) = tri
+                let va = m.verts[f.verts[ca]]
+                let vb = m.verts[f.verts[cb]]
+                let vc = m.verts[f.verts[cc]]
+                let tri_n_raw = vb.sub(va).cross(vc.sub(va))
+                let tri_ok = tri_n_raw.len_sq() > 1e-18
+                let fallback_n = if tri_ok { tri_n_raw.normalized() } else { face_n }
+                let proj_n = if face_n.len_sq() > 1e-18 {
+                    face_n
+                } else if tri_ok {
+                    tri_n_raw.normalized()
+                } else {
+                    scalpta.math.Vec3.unit_z()
+                }
+                let corners = [ca, cb, cc]
+                let tri_indices: Vec<u64> = []
+                for slot in 0..3u64 {
+                    let ci = corners[slot]
+                    let vi = f.verts[ci]
+                    let p_model = m.verts[vi]
+                    let local = p_model.sub(pivot).scale(scale)
+                    let pg = if yup {
+                        scalpta.math.Vec3.new(local.x, local.z, -local.y)
+                    } else {
+                        local
+                    }
+                    let p = scalpta.math.Vec3.new(
+                        pg.x.to_f32().to_f64(),
+                        pg.y.to_f32().to_f64(),
+                        pg.z.to_f32().to_f64()
+                    )
+                    let n_raw = cnorm[cn_off + ci]
+                    let n = normalize_gltf_normal(n_raw, fallback_n, yup)
+                    let uv_val = scalpta.math.Vec2.zero()
+                    let uk0: u32 = 0
+                    let uk1: u32 = 0
+                    if emit_uv {
+                        let base_uv = if has_face_uvs {
+                            let uc = f.uvs[ci].x
+                            let vc2 = f.uvs[ci].y
+                            let uf = if std.f64.is_finite(uc) { uc } else { 0.0 }
+                            let vf = if std.f64.is_finite(vc2) { vc2 } else { 0.0 }
+                            scalpta.math.Vec2.new(uf, vf)
+                        } else {
+                            triplanar_uv(local, proj_n)
+                        }
+                        let u_out = base_uv.x.to_f32().to_f64()
+                        let v_out = (1.0 - base_uv.y.to_f32().to_f64()).to_f32().to_f64()
+                        uv_val = scalpta.math.Vec2.new(u_out, v_out)
+                        uk0 = f32_bits_u32(u_out)
+                        uk1 = f32_bits_u32(v_out)
+                    }
+                    let key = (
+                        (
+                            f32_bits_pos_i64(p.x),
+                            f32_bits_pos_i64(p.y),
+                            f32_bits_pos_i64(p.z),
+                            pack_weld_normal(n)
+                        ),
+                        (uk0, uk1)
+                    )
+                    if weld.lookup(key) is .Some(existing) {
+                        tri_indices.push(existing)
+                    } else {
+                        let idx = positions.len()
+                        weld.insert(key, idx)
+                        positions.push(p)
+                        normals.push(n)
+                        if emit_uv { uvs.push(uv_val) }
+                        min_p = min_p.min_comp(p)
+                        max_p = max_p.max_comp(p)
+                        tri_indices.push(idx)
+                    }
+                }
+                if tri_indices[0] != tri_indices[1]
+                    && tri_indices[1] != tri_indices[2]
+                    && tri_indices[2] != tri_indices[0]
+                {
+                    indices.push(tri_indices[0])
+                    indices.push(tri_indices[1])
+                    indices.push(tri_indices[2])
+                }
+            }
+        }
+        if !indices.is_empty() && !positions.is_empty() {
+            packed.push(PackedPrim {
+                gid
+                positions
+                normals
+                uvs
+                indices
+                min_p
+                max_p
+            })
+        }
+    }
+    packed
+}
+
+priv fn material_eq(a: scalpta.mesh.Material, b: scalpta.mesh.Material) -> bool {
+    a.name == b.name
+        && a.r == b.r && a.g == b.g && a.b == b.b
+        && a.alpha == b.alpha
+        && a.metallic == b.metallic
+        && a.roughness == b.roughness
+        && a.emissive_r == b.emissive_r
+        && a.emissive_g == b.emissive_g
+        && a.emissive_b == b.emissive_b
+        && a.emissive_strength == b.emissive_strength
+        && a.transmission == b.transmission
+        && a.ior == b.ior
+        && a.double_sided == b.double_sided
+}
+
+priv fn materials_vec_eq(a: Vec<scalpta.mesh.Material>, b: Vec<scalpta.mesh.Material>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !material_eq(a[i], b[i]) { return false }
+    }
+    true
+}
+
+priv fn intern_material(
+    mut list: Vec<scalpta.mesh.Material>
+    mat: scalpta.mesh.Material
+) -> u64 {
+    for i in 0..list.len() {
+        if material_eq(list[i], mat) { return i }
+    }
+    let idx = list.len()
+    list.push(mat.clone())
+    idx
+}
+
+priv fn clean_group_path(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let first = true
+    for seg in s.split("/") {
+        let t = seg.trim()
+        if !t.is_empty() {
+            if !first { b.push_byte('/') }
+            b.push_str(t)
+            first = false
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv struct GlbProto {
+    pub name: str
+    pub prims: Vec<PackedPrim>
+    pub materials: Vec<scalpta.mesh.Material>
+}
+
+priv struct ExportInstance {
+    pub name: str
+    pub proto_idx: u64
+    pub world_t: scalpta.math.Vec3
+    pub group_path: str
+    pub group_pivot: Option<scalpta.mesh.Pivot>
+}
+
+/// If `b` is `a` translated by one constant vector, return that translation.
+priv fn packed_translation_delta(
+    a: Vec<PackedPrim>
+    b: Vec<PackedPrim>
+) -> Option<scalpta.math.Vec3> {
+    if a.len() == 0 || a.len() != b.len() { return .None }
+    if a[0].positions.len() == 0 || b[0].positions.len() == 0 { return .None }
+    let diag_a = a[0].max_p.sub(a[0].min_p).len()
+    let diag_b = b[0].max_p.sub(b[0].min_p).len()
+    let tol = scalpta.math.max_f64(1e-9, scalpta.math.max_f64(diag_a, diag_b) * 1e-4)
+    let delta = b[0].positions[0].sub(a[0].positions[0])
+    for pi in 0..a.len() {
+        let pa = a[pi]
+        let pb = b[pi]
+        if pa.gid != pb.gid { return .None }
+        if pa.positions.len() != pb.positions.len() { return .None }
+        if pa.normals.len() != pb.normals.len() { return .None }
+        if pa.uvs.len() != pb.uvs.len() { return .None }
+        if pa.indices.len() != pb.indices.len() { return .None }
+        for j in 0..pa.positions.len() {
+            let d = pb.positions[j].sub(pa.positions[j])
+            if scalpta.math.abs_f64(d.x - delta.x) > tol
+                || scalpta.math.abs_f64(d.y - delta.y) > tol
+                || scalpta.math.abs_f64(d.z - delta.z) > tol
+            {
+                return .None
+            }
+        }
+        for j in 0..pa.normals.len() {
+            let na = pa.normals[j]
+            let nb = pb.normals[j]
+            if scalpta.math.abs_f64(na.x - nb.x) > 1e-4
+                || scalpta.math.abs_f64(na.y - nb.y) > 1e-4
+                || scalpta.math.abs_f64(na.z - nb.z) > 1e-4
+            {
+                return .None
+            }
+        }
+        for j in 0..pa.uvs.len() {
+            let ua = pa.uvs[j]
+            let ub = pb.uvs[j]
+            if scalpta.math.abs_f64(ua.x - ub.x) > 1e-5
+                || scalpta.math.abs_f64(ua.y - ub.y) > 1e-5
+            {
+                return .None
+            }
+        }
+        for j in 0..pa.indices.len() {
+            if pa.indices[j] != pb.indices[j] { return .None }
+        }
+    }
+    .Some(delta)
 }
 
 /// Build glTF 2.0 JSON string and raw binary buffer for a multi-part scene.
@@ -87,84 +591,183 @@ priv fn build_gltf_parts(
     pivot_default: scalpta.mesh.Pivot
     smooth_default: f64
     embed_data_uri: bool
+    batches: Map<u64,Vec<scalpta.assemblies.Instance>>
 ) -> (str, Vec<u8>) {
     let scale = unit.meters_per_unit()
     let bin = std.bytes.Bytes.new()
-
-    // Collect global unique materials across all meshes
-    let all_mats: Vec<scalpta.mesh.Material> = []
-    let mesh_mat_offsets: Vec<u64> = []
-    for m in meshes {
-        mesh_mat_offsets.push(all_mats.len())
-        if m.materials.is_empty() {
-            all_mats.push(scalpta.mesh.Material.default())
-        } else {
-            for mat in m.materials {
-                all_mats.push(mat.clone())
-            }
-        }
-    }
 
     let bv_json = std.bytes.Bytes.new()
     let acc_json = std.bytes.Bytes.new()
     let mesh_json = std.bytes.Bytes.new()
     let node_json = std.bytes.Bytes.new()
-
+    let all_mats: Vec<scalpta.mesh.Material> = []
     let bv_count: u64 = 0
     let acc_count: u64 = 0
 
+    // Pack every part and deduplicate identical meshes up to a constant translation.
+    let protos: Vec<GlbProto> = []
+    let instances: Vec<ExportInstance> = []
     for pi in 0..meshes.len() {
         let m = meshes[pi]
         let pname = names[pi]
         let smooth_ang = if m.smooth_explicit { m.smooth_angle_deg } else { smooth_default }
         let piv = m.pivot ?? pivot_default
         let piv_pt = piv.resolve(m.aabb())
-
-        let (raw_pos, raw_norm, raw_idx, raw_mat) = build_shaded_tri_verts(m, smooth_ang)
-        let tri_count = raw_mat.len()
-        let mat_off = mesh_mat_offsets[pi]
-
-        // Group triangles by material_id
-        let mat_groups: Map<u64, Vec<u64>> = Map.new()
-        for ti in 0..tri_count {
-            let mid = raw_mat[ti]
-            if mat_groups.remove(mid) is .Some(list) {
-                list.push(ti)
-                mat_groups.insert(mid, move list)
-            } else {
-                mat_groups.insert(mid, [ti])
+        let packed = pack_glb_primitives(m, true, scale, smooth_ang, piv_pt)
+        let piv_gltf = to_gltf_pos(piv_pt, scalpta.math.Vec3.zero(), scale)
+        let matched: Option<u64> = .None
+        let delta = scalpta.math.Vec3.zero()
+        for k in 0..protos.len() {
+            if matched.is_none() && !batches.contains(pi) {
+                let pr = protos[k]
+                if materials_vec_eq(pr.materials, m.materials) {
+                    let d = packed_translation_delta(pr.prims, packed)
+                    if d is .Some(dv) {
+                        matched = .Some(k)
+                        delta = dv
+                    }
+                }
             }
         }
+        let gpath = if m.group is .Some(g) { clean_group_path(g) } else { "" }
+        let gpin = m.group_pivot
+        if matched is .Some(k) {
+            instances.push(ExportInstance {
+                name: pname.clone()
+                proto_idx: k
+                world_t: piv_gltf.add(delta)
+                group_path: gpath
+                group_pivot: gpin
+            })
+        } else {
+            let idx = protos.len()
+            protos.push(GlbProto {
+                name: pname.clone()
+                prims: packed
+                materials: m.materials.clone()
+            })
+            instances.push(ExportInstance {
+                name: pname.clone()
+                proto_idx: idx
+                world_t: piv_gltf
+                group_path: gpath
+                group_pivot: gpin
+            })
+        }
+    }
 
+    // Build the slash-path group hierarchy and record each part's parent group.
+    let group_paths: Vec<str> = []
+    let group_names: Vec<str> = []
+    let group_parent: Vec<Option<u64>> = []
+    let group_children: Vec<Vec<u64>> = []
+    let group_pivot_vals: Vec<Option<scalpta.mesh.Pivot>> = []
+    let group_map: Map<str, u64> = Map.new()
+    let part_group_idx: Vec<Option<u64>> = Vec.with_capacity(instances.len())
+    let roots: Vec<u64> = []
+
+    for ii in 0..instances.len() {
+        let gp = instances[ii].group_path
+        let parent: Option<u64> = .None
+        if !gp.is_empty() {
+            let cur_path = ""
+            for seg in gp.split("/") {
+                let st = seg.trim()
+                if st.is_empty() { continue }
+                if cur_path.is_empty() {
+                    cur_path = st.clone()
+                } else {
+                    cur_path = "${cur_path}/$st"
+                }
+                if group_map.lookup(cur_path) is .Some(existing) {
+                    parent = .Some(existing)
+                } else {
+                    let id = group_paths.len()
+                    group_paths.push(cur_path.clone())
+                    group_names.push(st.clone())
+                    group_parent.push(parent)
+                    group_children.push([])
+                    group_pivot_vals.push(.None)
+                    group_map.insert(cur_path.clone(), id)
+                    if parent is .Some(p) {
+                        group_children[p].push(id)
+                    } else {
+                        roots.push(id)
+                    }
+                    parent = .Some(id)
+                }
+            }
+            if parent is .Some(p) {
+                if instances[ii].group_pivot is .Some(pv) {
+                    group_pivot_vals[p] = .Some(pv)
+                }
+            }
+        }
+        part_group_idx.push(parent)
+    }
+
+    let group_count = group_paths.len()
+    let axes = Vec.filled(group_count,scalpta.assemblies.Trs.identity().rotation)
+    let group_world: Vec<scalpta.math.Vec3> = Vec.with_capacity(group_count)
+    for _ in 0..group_count { group_world.push(scalpta.math.Vec3.zero()) }
+    for g in 0..group_count {
+        for mesh in meshes {
+            if mesh.retain_frames && mesh.imported_frames.lookup(group_paths[g]) is .Some(frame) {
+                let transform = frame.to_gltf_space(true,scale)
+                axes[g] = transform.rotation
+                group_world[g] = transform.translation
+                break
+            }
+        }
+        let pv_opt = group_pivot_vals[g]
+        if pv_opt is .Some(pv) {
+            let gstr = group_paths[g]
+            let bb = scalpta.math.Aabb.empty()
+            for pi in 0..instances.len() {
+                let pg = instances[pi].group_path
+                let include = if pg == gstr {
+                    true
+                } else {
+                    pg.len() > gstr.len() && pg.starts_with(gstr) && pg.byte(gstr.len()) == '/'
+                }
+                if include {
+                    for v in meshes[pi].verts { bb.include(v) }
+                }
+            }
+            let origin = pv.resolve(bb)
+            group_world[g] = to_gltf_pos(origin, scalpta.math.Vec3.zero(), scale)
+        }
+    }
+
+    for i in 0..instances.len() {
+        let node_idx = group_count + i
+        if part_group_idx[i] is .Some(p) {
+            group_children[p].push(node_idx)
+        } else {
+            roots.push(node_idx)
+        }
+    }
+
+    // Meshes and buffers (one glTF mesh per deduplicated prototype).
+    for pi in 0..protos.len() {
+        let pr = protos[pi]
+        let packed = pr.prims
+        let has_mats = !pr.materials.is_empty()
         if pi > 0 { mesh_json.push_byte(',') }
         mesh_json.push_str("{\"name\":")
-        mesh_json.push_str(scalpta.scene.json_escape(pname))
+        mesh_json.push_str(scalpta.scene.json_escape(pr.name))
         mesh_json.push_str(",\"primitives\":[")
 
         let prim_idx: u64 = 0
-        let mkeys = mat_groups.keys_view()
-        for ki in 0..mkeys.len() {
-            let local_mid = mkeys[ki]
-            let global_mid = mat_off + local_mid
-            let tlist = mat_groups.lookup(local_mid) ?? []
-            if tlist.is_empty() { continue }
-
-            // Align binary buffer to 4 bytes
+        for prim in packed {
+            // Positions
             while bin.len() % 4 != 0 { bin.push_byte(0) }
             let pos_off = bin.len()
-            let min_p = scalpta.math.Vec3.new(std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY)
-            let max_p = scalpta.math.Vec3.new(std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY)
-            let vcount = tlist.len() * 3
-
-            for ti in tlist {
-                for k in 0..3 {
-                    let gp = to_gltf_pos(raw_pos[raw_idx[ti * 3 + k]], piv_pt, scale)
-                    min_p = min_p.min_comp(gp)
-                    max_p = max_p.max_comp(gp)
-                    push_f32_le(mut bin, gp.x)
-                    push_f32_le(mut bin, gp.y)
-                    push_f32_le(mut bin, gp.z)
-                }
+            let vcount = prim.positions.len()
+            for p in prim.positions {
+                push_f32_le(mut bin, p.x)
+                push_f32_le(mut bin, p.y)
+                push_f32_le(mut bin, p.z)
             }
             let pos_len = bin.len() - pos_off
             let pos_bv = bv_count
@@ -184,33 +787,32 @@ priv fn build_gltf_parts(
             acc_json.push_str(",\"componentType\":5126,\"count\":")
             acc_json.push_u64(vcount)
             acc_json.push_str(",\"type\":\"VEC3\",\"min\":[")
-            scalpta.math.push_f64_trim(mut acc_json, min_p.x, 6)
+            push_json_f32(mut acc_json, prim.min_p.x)
             acc_json.push_byte(',')
-            scalpta.math.push_f64_trim(mut acc_json, min_p.y, 6)
+            push_json_f32(mut acc_json, prim.min_p.y)
             acc_json.push_byte(',')
-            scalpta.math.push_f64_trim(mut acc_json, min_p.z, 6)
+            push_json_f32(mut acc_json, prim.min_p.z)
             acc_json.push_str("],\"max\":[")
-            scalpta.math.push_f64_trim(mut acc_json, max_p.x, 6)
+            push_json_f32(mut acc_json, prim.max_p.x)
             acc_json.push_byte(',')
-            scalpta.math.push_f64_trim(mut acc_json, max_p.y, 6)
+            push_json_f32(mut acc_json, prim.max_p.y)
             acc_json.push_byte(',')
-            scalpta.math.push_f64_trim(mut acc_json, max_p.z, 6)
+            push_json_f32(mut acc_json, prim.max_p.z)
             acc_json.push_str("]}")
 
             // Normals
+            while bin.len() % 4 != 0 { bin.push_byte(0) }
             let norm_off = bin.len()
-            for ti in tlist {
-                for k in 0..3 {
-                    let gn = to_gltf_norm(raw_norm[raw_idx[ti * 3 + k]])
-                    push_f32_le(mut bin, gn.x)
-                    push_f32_le(mut bin, gn.y)
-                    push_f32_le(mut bin, gn.z)
-                }
+            for n in prim.normals {
+                push_f32_le(mut bin, n.x)
+                push_f32_le(mut bin, n.y)
+                push_f32_le(mut bin, n.z)
             }
             let norm_len = bin.len() - norm_off
             let norm_bv = bv_count
             bv_count += 1
-            bv_json.push_str(",{\"buffer\":0,\"byteOffset\":")
+            bv_json.push_byte(',')
+            bv_json.push_str("{\"buffer\":0,\"byteOffset\":")
             bv_json.push_u64(norm_off)
             bv_json.push_str(",\"byteLength\":")
             bv_json.push_u64(norm_len)
@@ -218,21 +820,61 @@ priv fn build_gltf_parts(
 
             let norm_acc = acc_count
             acc_count += 1
-            acc_json.push_str(",{\"bufferView\":")
+            acc_json.push_byte(',')
+            acc_json.push_str("{\"bufferView\":")
             acc_json.push_u64(norm_bv)
             acc_json.push_str(",\"componentType\":5126,\"count\":")
             acc_json.push_u64(vcount)
             acc_json.push_str(",\"type\":\"VEC3\"}")
 
-            // Indices (uint32)
+            // UVs
+            let has_uvs = !prim.uvs.is_empty()
+            let uv_acc: u64 = 0
+            if has_uvs {
+                while bin.len() % 4 != 0 { bin.push_byte(0) }
+                let uv_off = bin.len()
+                for uv in prim.uvs {
+                    push_f32_le(mut bin, uv.x)
+                    push_f32_le(mut bin, uv.y)
+                }
+                let uv_len = bin.len() - uv_off
+                let uv_bv = bv_count
+                bv_count += 1
+                bv_json.push_byte(',')
+                bv_json.push_str("{\"buffer\":0,\"byteOffset\":")
+                bv_json.push_u64(uv_off)
+                bv_json.push_str(",\"byteLength\":")
+                bv_json.push_u64(uv_len)
+                bv_json.push_str(",\"target\":34962}")
+
+                let ua = acc_count
+                acc_count += 1
+                acc_json.push_byte(',')
+                acc_json.push_str("{\"bufferView\":")
+                acc_json.push_u64(uv_bv)
+                acc_json.push_str(",\"componentType\":5126,\"count\":")
+                acc_json.push_u64(vcount)
+                acc_json.push_str(",\"type\":\"VEC2\"}")
+                uv_acc = ua
+            }
+
+            // Indices: 16-bit when the primitive fits glTF's reserved 65535 index.
+            while bin.len() % 4 != 0 { bin.push_byte(0) }
             let idx_off = bin.len()
-            for idx_v in 0..vcount {
-                bin.push_u32_le(idx_v.to_u32())
+            let use_u16 = vcount <= 65535
+            let icount = prim.indices.len()
+            for idx_v in prim.indices {
+                if use_u16 {
+                    bin.push_u16_le(idx_v.to_u16())
+                } else {
+                    bin.push_u32_le(idx_v.to_u32())
+                }
             }
             let idx_len = bin.len() - idx_off
             let idx_bv = bv_count
             bv_count += 1
-            bv_json.push_str(",{\"buffer\":0,\"byteOffset\":")
+            bv_json.push_byte(',')
+            bv_json.push_str("{\"buffer\":0,\"byteOffset\":")
             bv_json.push_u64(idx_off)
             bv_json.push_str(",\"byteLength\":")
             bv_json.push_u64(idx_len)
@@ -240,10 +882,17 @@ priv fn build_gltf_parts(
 
             let idx_acc = acc_count
             acc_count += 1
-            acc_json.push_str(",{\"bufferView\":")
+            acc_json.push_byte(',')
+            acc_json.push_str("{\"bufferView\":")
             acc_json.push_u64(idx_bv)
-            acc_json.push_str(",\"componentType\":5125,\"count\":")
-            acc_json.push_u64(vcount)
+            acc_json.push_str(",\"componentType\":")
+            if use_u16 {
+                acc_json.push_str("5123")
+            } else {
+                acc_json.push_str("5125")
+            }
+            acc_json.push_str(",\"count\":")
+            acc_json.push_u64(icount)
             acc_json.push_str(",\"type\":\"SCALAR\"}")
 
             if prim_idx > 0 { mesh_json.push_byte(',') }
@@ -252,31 +901,192 @@ priv fn build_gltf_parts(
             mesh_json.push_u64(pos_acc)
             mesh_json.push_str(",\"NORMAL\":")
             mesh_json.push_u64(norm_acc)
+            if has_uvs {
+                mesh_json.push_str(",\"TEXCOORD_0\":")
+                mesh_json.push_u64(uv_acc)
+            }
             mesh_json.push_str("},\"indices\":")
             mesh_json.push_u64(idx_acc)
-            mesh_json.push_str(",\"material\":")
-            mesh_json.push_u64(global_mid)
-            mesh_json.push_byte('}')
+            if has_mats {
+                let mat = pr.materials[prim.gid].clone()
+                let slot = intern_material(mut all_mats, mat)
+                mesh_json.push_str(",\"material\":")
+                mesh_json.push_u64(slot)
+            }
+            mesh_json.push_str(",\"mode\":4}")
         }
         mesh_json.push_str("]}")
+    }
 
-        // Node
-        if pi > 0 { node_json.push_byte(',') }
+    // Nodes: group transform nodes first, then part nodes.
+    let node_count: u64 = 0
+    for g in 0..group_count {
+        if node_count > 0 { node_json.push_byte(',') }
+        node_count += 1
         node_json.push_str("{\"name\":")
-        node_json.push_str(scalpta.scene.json_escape(pname))
-        node_json.push_str(",\"mesh\":")
-        node_json.push_u64(pi)
-        let gpiv = to_gltf_pos(piv_pt, scalpta.math.Vec3.zero(), scale)
-        if gpiv.len() > 1e-12 {
+        node_json.push_str(scalpta.scene.json_escape(group_names[g]))
+        node_json.push_str(",\"children\":[")
+        for ci in 0..group_children[g].len() {
+            if ci > 0 { node_json.push_byte(',') }
+            node_json.push_u64(group_children[g][ci])
+        }
+        node_json.push_byte(']')
+        let gw = group_world[g]
+        let inverse = if group_parent[g] is .Some(p) { inverse_axes(axes[p]) } else { scalpta.assemblies.Trs.identity().rotation }
+        push_relative_rotation(mut node_json,inverse,axes[g])
+        let local_g = if group_parent[g] is .Some(p) {
+            inverse.mul_vec(gw.sub(group_world[p]))
+        } else {
+            gw
+        }
+        if local_g.len() > 1e-12 {
             node_json.push_str(",\"translation\":[")
-            scalpta.math.push_f64_trim(mut node_json, gpiv.x, 6)
+            push_json_f32(mut node_json, local_g.x)
             node_json.push_byte(',')
-            scalpta.math.push_f64_trim(mut node_json, gpiv.y, 6)
+            push_json_f32(mut node_json, local_g.y)
             node_json.push_byte(',')
-            scalpta.math.push_f64_trim(mut node_json, gpiv.z, 6)
+            push_json_f32(mut node_json, local_g.z)
             node_json.push_byte(']')
         }
         node_json.push_byte('}')
+    }
+    for i in 0..instances.len() {
+        let inst = instances[i]
+        if node_count > 0 { node_json.push_byte(',') }
+        node_count += 1
+        node_json.push_str("{\"name\":")
+        node_json.push_str(scalpta.scene.json_escape(inst.name))
+        node_json.push_str(",\"mesh\":")
+        node_json.push_u64(inst.proto_idx)
+        if batches.get_view(i) is .Some(batch) {
+            let start = acc_count
+            for channel in 0..3 {
+                while bin.len()%4 != 0 { bin.push_byte(0) }
+                let offset = bin.len()
+                for member in batch.view_of() {
+                    let t = member.trs.to_gltf_space(true,scale)
+                    if channel == 1 {
+                        let (x,y,z,w) = t.quaternion()
+                        push_f32_le(mut bin,x)
+                        push_f32_le(mut bin,y)
+                        push_f32_le(mut bin,z)
+                        push_f32_le(mut bin,w)
+                    } else {
+                        let v = if channel == 0 { t.translation } else { t.scale }
+                        push_f32_le(mut bin,v.x)
+                        push_f32_le(mut bin,v.y)
+                        push_f32_le(mut bin,v.z)
+                    }
+                }
+                let ty = if channel == 1 { "VEC4" } else { "VEC3" }
+                bv_json.push_str(",{\"buffer\":0,\"byteOffset\":$offset,\"byteLength\":${bin.len()-offset},\"target\":34962}")
+                acc_json.push_str(",{\"bufferView\":$bv_count,\"componentType\":5126,\"count\":${batch.len()},\"type\":\"$ty\"}")
+                bv_count += 1
+                acc_count += 1
+            }
+            node_json.push_str(",\"extensions\":{\"EXT_mesh_gpu_instancing\":{\"attributes\":{\"TRANSLATION\":$start,\"ROTATION\":${start+1},\"SCALE\":${start+2}}}}")
+        }
+        let parent_world = if part_group_idx[i] is .Some(p) {
+            group_world[p]
+        } else {
+            scalpta.math.Vec3.zero()
+        }
+        // Packed geometry is already in world axes. Undo the parent rotation
+        // on the leaf so edits stay in world space after re-import.
+        let inverse = if part_group_idx[i] is .Some(p) { inverse_axes(axes[p]) } else { scalpta.assemblies.Trs.identity().rotation }
+        push_relative_rotation(mut node_json,inverse,scalpta.assemblies.Trs.identity().rotation)
+        let local_t = inverse.mul_vec(inst.world_t.sub(parent_world))
+        if local_t.len() > 1e-12 {
+            node_json.push_str(",\"translation\":[")
+            push_json_f32(mut node_json, local_t.x)
+            node_json.push_byte(',')
+            push_json_f32(mut node_json, local_t.y)
+            node_json.push_byte(',')
+            push_json_f32(mut node_json, local_t.z)
+            node_json.push_byte(']')
+        }
+        node_json.push_byte('}')
+    }
+
+    // Materials, deduplicated in first-use order.
+    let mats_json = std.bytes.Bytes.new()
+    let use_emissive_strength = false
+    let use_transmission = false
+    let use_ior = false
+    for mi in 0..all_mats.len() {
+        if mi > 0 { mats_json.push_byte(',') }
+        let mat = all_mats[mi]
+        mats_json.push_str("{\"name\":")
+        mats_json.push_str(scalpta.scene.json_escape(mat.name))
+        mats_json.push_str(",\"pbrMetallicRoughness\":{\"baseColorFactor\":[")
+        scalpta.math.push_f64_trim(mut mats_json, scalpta.math.srgb_to_linear(mat.r), 5)
+        mats_json.push_byte(',')
+        scalpta.math.push_f64_trim(mut mats_json, scalpta.math.srgb_to_linear(mat.g), 5)
+        mats_json.push_byte(',')
+        scalpta.math.push_f64_trim(mut mats_json, scalpta.math.srgb_to_linear(mat.b), 5)
+        mats_json.push_byte(',')
+        scalpta.math.push_f64_trim(mut mats_json, scalpta.math.clamp_f64(mat.alpha, 0.0, 1.0), 5)
+        mats_json.push_str("],\"metallicFactor\":")
+        scalpta.math.push_f64_trim(mut mats_json, scalpta.math.clamp_f64(mat.metallic, 0.0, 1.0), 5)
+        mats_json.push_str(",\"roughnessFactor\":")
+        scalpta.math.push_f64_trim(mut mats_json, scalpta.math.clamp_f64(mat.roughness, 0.0, 1.0), 5)
+        mats_json.push_byte('}')
+        if mat.alpha < 0.9999 {
+            mats_json.push_str(",\"alphaMode\":\"BLEND\"")
+        }
+        if mat.double_sided {
+            mats_json.push_str(",\"doubleSided\":true")
+        }
+        let emissive_on = mat.emissive_strength > 1e-4
+            && (mat.emissive_r > 1e-6 || mat.emissive_g > 1e-6 || mat.emissive_b > 1e-6)
+        if emissive_on {
+            mats_json.push_str(",\"emissiveFactor\":[")
+            scalpta.math.push_f64_trim(mut mats_json, scalpta.math.srgb_to_linear(mat.emissive_r), 5)
+            mats_json.push_byte(',')
+            scalpta.math.push_f64_trim(mut mats_json, scalpta.math.srgb_to_linear(mat.emissive_g), 5)
+            mats_json.push_byte(',')
+            scalpta.math.push_f64_trim(mut mats_json, scalpta.math.srgb_to_linear(mat.emissive_b), 5)
+            mats_json.push_byte(']')
+        }
+        let ext_emissive = emissive_on && scalpta.math.abs_f64(mat.emissive_strength - 1.0) > 1e-4
+        let trans = scalpta.math.clamp_f64(mat.transmission, 0.0, 1.0)
+        let ext_trans = trans > 1e-4
+        let ior = scalpta.math.clamp_f64(mat.ior, 1.0, 3.0)
+        let ext_ior = scalpta.math.abs_f64(ior - 1.5) > 1e-4
+        if ext_emissive {
+            use_emissive_strength = true
+        }
+        if ext_trans {
+            use_transmission = true
+        }
+        if ext_ior {
+            use_ior = true
+        }
+        if ext_emissive || ext_trans || ext_ior {
+            mats_json.push_str(",\"extensions\":{")
+            let first_ext = true
+            if ext_emissive {
+                mats_json.push_str("\"KHR_materials_emissive_strength\":{\"emissiveStrength\":")
+                scalpta.math.push_f64_trim(mut mats_json, scalpta.math.max_f64(mat.emissive_strength, 0.0), 5)
+                mats_json.push_byte('}')
+                first_ext = false
+            }
+            if ext_ior {
+                if !first_ext { mats_json.push_byte(',') }
+                mats_json.push_str("\"KHR_materials_ior\":{\"ior\":")
+                scalpta.math.push_f64_trim(mut mats_json, ior, 5)
+                mats_json.push_byte('}')
+                first_ext = false
+            }
+            if ext_trans {
+                if !first_ext { mats_json.push_byte(',') }
+                mats_json.push_str("\"KHR_materials_transmission\":{\"transmissionFactor\":")
+                scalpta.math.push_f64_trim(mut mats_json, trans, 5)
+                mats_json.push_byte('}')
+            }
+            mats_json.push_byte('}')
+        }
+        mats_json.push_byte('}')
     }
 
     // Pad binary buffer to 4-byte boundary
@@ -284,52 +1094,46 @@ priv fn build_gltf_parts(
     let bin_bytes = bin.into_vec()
 
     let j = std.bytes.Bytes.new()
-    j.push_str("{\"asset\":{\"version\":\"2.0\",\"generator\":\"scalpta 0.1.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[")
-    for i in 0..meshes.len() {
+    j.push_str("{\"asset\":{\"version\":\"2.0\",\"generator\":\"scalpta 0.2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[")
+    for i in 0..roots.len() {
         if i > 0 { j.push_byte(',') }
-        j.push_u64(i)
+        j.push_u64(roots[i])
     }
     j.push_str("]}],\"nodes\":[")
     j.push_bytes(node_json.view_of())
     j.push_str("],\"meshes\":[")
     j.push_bytes(mesh_json.view_of())
-    j.push_str("],\"materials\":[")
-    for mi in 0..all_mats.len() {
-        if mi > 0 { j.push_byte(',') }
-        let mat = all_mats[mi]
-        j.push_str("{\"name\":")
-        j.push_str(scalpta.scene.json_escape(mat.name))
-        j.push_str(",\"pbrMetallicRoughness\":{\"baseColorFactor\":[")
-        scalpta.math.push_f64_trim(mut j, scalpta.math.srgb_to_linear(mat.r), 5)
-        j.push_byte(',')
-        scalpta.math.push_f64_trim(mut j, scalpta.math.srgb_to_linear(mat.g), 5)
-        j.push_byte(',')
-        scalpta.math.push_f64_trim(mut j, scalpta.math.srgb_to_linear(mat.b), 5)
-        j.push_byte(',')
-        scalpta.math.push_f64_trim(mut j, scalpta.math.clamp_f64(mat.alpha, 0.0, 1.0), 5)
-        j.push_str("],\"metallicFactor\":")
-        scalpta.math.push_f64_trim(mut j, scalpta.math.clamp_f64(mat.metallic, 0.0, 1.0), 5)
-        j.push_str(",\"roughnessFactor\":")
-        scalpta.math.push_f64_trim(mut j, scalpta.math.clamp_f64(mat.roughness, 0.0, 1.0), 5)
-        j.push_byte('}')
-        if mat.alpha < 0.999 {
-            j.push_str(",\"alphaMode\":\"BLEND\"")
-        }
-        if mat.double_sided {
-            j.push_str(",\"doubleSided\":true")
-        }
-        if mat.emissive_r > 0.0 || mat.emissive_g > 0.0 || mat.emissive_b > 0.0 {
-            j.push_str(",\"emissiveFactor\":[")
-            scalpta.math.push_f64_trim(mut j, scalpta.math.srgb_to_linear(mat.emissive_r), 5)
-            j.push_byte(',')
-            scalpta.math.push_f64_trim(mut j, scalpta.math.srgb_to_linear(mat.emissive_g), 5)
-            j.push_byte(',')
-            scalpta.math.push_f64_trim(mut j, scalpta.math.srgb_to_linear(mat.emissive_b), 5)
-            j.push_byte(']')
-        }
-        j.push_byte('}')
+    j.push_byte(']')
+    if all_mats.len() > 0 {
+        j.push_str(",\"materials\":[")
+        j.push_bytes(mats_json.view_of())
+        j.push_byte(']')
     }
-    j.push_str("],\"accessors\":[")
+    if batches.len() > 0 { j.push_str(",\"extensionsRequired\":[\"EXT_mesh_gpu_instancing\"]") }
+    if use_emissive_strength || use_ior || use_transmission || batches.len() > 0 {
+        j.push_str(",\"extensionsUsed\":[")
+        let first_ex = true
+        if batches.len() > 0 {
+            j.push_str("\"EXT_mesh_gpu_instancing\"")
+            first_ex = false
+        }
+        if use_emissive_strength {
+            if !first_ex { j.push_byte(',') }
+            j.push_str("\"KHR_materials_emissive_strength\"")
+            first_ex = false
+        }
+        if use_ior {
+            if !first_ex { j.push_byte(',') }
+            j.push_str("\"KHR_materials_ior\"")
+            first_ex = false
+        }
+        if use_transmission {
+            if !first_ex { j.push_byte(',') }
+            j.push_str("\"KHR_materials_transmission\"")
+        }
+        j.push_byte(']')
+    }
+    j.push_str(",\"accessors\":[")
     j.push_bytes(acc_json.view_of())
     j.push_str("],\"bufferViews\":[")
     j.push_bytes(bv_json.view_of())
@@ -344,7 +1148,6 @@ priv fn build_gltf_parts(
 
     (j.to_str() ?? "{}", bin_bytes)
 }
-
 /// Export multi-part scene to binary glTF 2.0 (`.glb`).
 pub fn write_glb_bytes(
     names: Vec<str>
@@ -353,7 +1156,28 @@ pub fn write_glb_bytes(
     pivot_default: scalpta.mesh.Pivot
     smooth_default: f64
 ) -> Vec<u8> {
-    let (json_str, bin_bytes) = build_gltf_parts(names, meshes, unit, pivot_default, smooth_default, false)
+    let (json_str, bin_bytes) = build_gltf_parts(names, meshes, unit, pivot_default, smooth_default, false,Map.new())
+    wrap_glb(json_str,bin_bytes)
+}
+
+pub fn gpu_scene_glb(sc: scalpta.scene.Scene) -> Vec<u8> {
+    let (names,meshes) = sc.all_parts()
+    let batches: Map<u64,Vec<scalpta.assemblies.Instance>> = Map.new()
+    sc.instances.for_each { name,set =>
+        if !set.members.is_empty() {
+            let proto = set.proto.clone()
+            proto.group = set.group.clone()
+            proto.pivot = .Some(.Origin)
+            batches.insert(names.len(),set.members.clone())
+            meshes.push(move proto)
+            names.push(name.clone())
+        }
+    }
+    let (json,bin) = build_gltf_parts(names,meshes,sc.unit,sc.pivot_default,sc.smooth_default,false,batches)
+    wrap_glb(json,bin)
+}
+
+priv fn wrap_glb(json_str: str, bin_bytes: Vec<u8>) -> Vec<u8> {
     let jbytes = std.bytes.Bytes.new()
     jbytes.push_str(json_str)
     while jbytes.len() % 4 != 0 { jbytes.push_byte(' ') }
@@ -383,13 +1207,12 @@ pub fn write_gltf_bytes(
     pivot_default: scalpta.mesh.Pivot
     smooth_default: f64
 ) -> Vec<u8> {
-    let (json_str, _) = build_gltf_parts(names, meshes, unit, pivot_default, smooth_default, true)
+    let (json_str, _) = build_gltf_parts(names, meshes, unit, pivot_default, smooth_default, true,Map.new())
     let b = std.bytes.Bytes.new()
     b.push_str(json_str)
     b.push_byte('\n')
     b.into_vec()
 }
-
 /// Export combined meshes to binary STL.
 pub fn write_stl_binary(meshes: Vec<scalpta.mesh.PolyMesh>) -> Vec<u8> {
     let tri_total: u64 = 0
@@ -464,15 +1287,20 @@ pub fn write_stl_ascii(name: str, meshes: Vec<scalpta.mesh.PolyMesh>) -> Vec<u8>
     out.into_vec()
 }
 
-/// Export multi-part Wavefront OBJ with `# up: Z`, `o <name>`, vertices and normals.
+/// Export multi-part Wavefront OBJ with `# up: Z`, `o <name>`, vertices, optional UVs,
+/// smoothed corner normals and per-corner face records.
 pub fn write_obj_bytes(names: Vec<str>, meshes: Vec<scalpta.mesh.PolyMesh>) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     out.push_str("# scalpta Wavefront OBJ\n# up: Z\n")
-    let v_base: u64 = 1
-    let vn_base: u64 = 1
+    let v_count: u64 = 0
+    let vt_count: u64 = 0
+    let vn_count: u64 = 0
     for i in 0..meshes.len() {
         let m = meshes[i]
-        out.push_str("o ${names[i]}\n")
+        out.push_str("o ")
+        out.push_str(names[i])
+        out.push_byte('\n')
+        let base_v = v_count
         for v in m.verts {
             out.push_str("v ")
             scalpta.math.push_f64_trim(mut out, v.x, 6)
@@ -482,33 +1310,122 @@ pub fn write_obj_bytes(names: Vec<str>, meshes: Vec<scalpta.mesh.PolyMesh>) -> V
             scalpta.math.push_f64_trim(mut out, v.z, 6)
             out.push_byte('\n')
         }
-        for fi in 0..m.faces.len() {
-            let n = m.face_normal(fi)
-            out.push_str("vn ")
-            scalpta.math.push_f64_trim(mut out, n.x, 6)
-            out.push_byte(' ')
-            scalpta.math.push_f64_trim(mut out, n.y, 6)
-            out.push_byte(' ')
-            scalpta.math.push_f64_trim(mut out, n.z, 6)
-            out.push_byte('\n')
-        }
-        for fi in 0..m.faces.len() {
-            out.push_byte('f')
-            let ni = vn_base + fi
-            for vi in m.faces[fi].verts {
+        v_count += m.verts.len()
+
+        let has_uvs = for f in m.faces {
+            if !f.uvs.is_empty() && f.uvs.len() == f.verts.len() { break true } else { false }
+        } else { false }
+        let vt_list: Vec<scalpta.math.Vec2> = []
+        let face_vt_idx: Vec<Vec<u64>> = []
+        let base_vt = vt_count
+        if has_uvs {
+            let vt_map: Map<(i64, i64), u64> = Map.new()
+            for f in m.faces {
+                let row: Vec<u64> = []
+                let has_face_uvs = !f.uvs.is_empty() && f.uvs.len() == f.verts.len()
+                for ci in 0..f.verts.len() {
+                    let uv = if has_face_uvs {
+                        let uc = f.uvs[ci].x
+                        let vc = f.uvs[ci].y
+                        let uf = if std.f64.is_finite(uc) { uc } else { 0.0 }
+                        let vf = if std.f64.is_finite(vc) { vc } else { 0.0 }
+                        scalpta.math.Vec2.new(uf.to_f32().to_f64(), vf.to_f32().to_f64())
+                    } else {
+                        scalpta.math.Vec2.zero()
+                    }
+                    let key = (
+                        std.f64.round(uv.x * 1000000.0).to_i64(),
+                        std.f64.round(uv.y * 1000000.0).to_i64()
+                    )
+                    if vt_map.lookup(key) is .Some(idx) {
+                        row.push(idx)
+                    } else {
+                        let idx = vt_list.len()
+                        vt_map.insert(key, idx)
+                        vt_list.push(uv)
+                        row.push(idx)
+                    }
+                }
+                face_vt_idx.push(row)
+            }
+            for uv in vt_list {
+                out.push_str("vt ")
+                scalpta.math.push_f64_trim(mut out, uv.x, 6)
                 out.push_byte(' ')
-                out.push_u64(v_base + vi)
-                out.push_str("//")
-                out.push_u64(ni)
+                scalpta.math.push_f64_trim(mut out, uv.y, 6)
+                out.push_byte('\n')
+            }
+        }
+        vt_count += vt_list.len()
+
+        let smooth_ang = if m.smooth_explicit { m.smooth_angle_deg } else { 35.0 }
+        let (cnorm, coffs) = compute_corner_normals(m, smooth_ang)
+        let vn_list: Vec<scalpta.math.Vec3> = []
+        let face_vn_idx: Vec<Vec<u64>> = []
+        let base_vn = vn_count
+        {
+            let vn_map: Map<(i64, i64, i64), u64> = Map.new()
+            for fi in 0..m.faces.len() {
+                let f = m.faces[fi]
+                let off = coffs[fi]
+                let fn_fb = m.face_normal(fi)
+                let row: Vec<u64> = []
+                for ci in 0..f.verts.len() {
+                    let raw = cnorm[off + ci]
+                    let n = if raw.len_sq() > 1e-18 {
+                        raw.normalized()
+                    } else if fn_fb.len_sq() > 1e-18 {
+                        fn_fb.normalized()
+                    } else {
+                        scalpta.math.Vec3.unit_z()
+                    }
+                    let key = (
+                        std.f64.round(n.x * 100000.0).to_i64(),
+                        std.f64.round(n.y * 100000.0).to_i64(),
+                        std.f64.round(n.z * 100000.0).to_i64()
+                    )
+                    if vn_map.lookup(key) is .Some(idx) {
+                        row.push(idx)
+                    } else {
+                        let idx = vn_list.len()
+                        vn_map.insert(key, idx)
+                        vn_list.push(n)
+                        row.push(idx)
+                    }
+                }
+                face_vn_idx.push(row)
+            }
+            for n in vn_list {
+                out.push_str("vn ")
+                scalpta.math.push_f64_trim(mut out, n.x, 6)
+                out.push_byte(' ')
+                scalpta.math.push_f64_trim(mut out, n.y, 6)
+                out.push_byte(' ')
+                scalpta.math.push_f64_trim(mut out, n.z, 6)
+                out.push_byte('\n')
+            }
+        }
+        vn_count += vn_list.len()
+
+        for fi in 0..m.faces.len() {
+            let f = m.faces[fi]
+            out.push_byte('f')
+            for ci in 0..f.verts.len() {
+                let vi = f.verts[ci]
+                out.push_byte(' ')
+                out.push_u64(base_v + vi + 1)
+                out.push_byte('/')
+                if has_uvs {
+                    out.push_u64(base_vt + face_vt_idx[fi][ci] + 1)
+                }
+                out.push_byte('/')
+                out.push_u64(base_vn + face_vn_idx[fi][ci] + 1)
             }
             out.push_byte('\n')
         }
-        v_base += m.verts.len()
-        vn_base += m.faces.len()
     }
     out.into_vec()
 }
-
 /// Export Stanford PLY (binary little-endian or ASCII).
 pub fn write_ply_bytes(meshes: Vec<scalpta.mesh.PolyMesh>, ascii: bool) -> Vec<u8> {
     let merged = scalpta.mesh.PolyMesh.new()
@@ -709,7 +1626,7 @@ pub fn write_step_bytes(
     let out = std.bytes.Bytes.new()
     out.push_str("ISO-10303-21;\nHEADER;\n")
     out.push_str("FILE_DESCRIPTION(('Scalpta B-Rep export'),'2;1');\n")
-    out.push_str("FILE_NAME('scalpta.step','2026-01-01T00:00:00',('scalpta'),('scalpta'),'scalpta 0.1.0','scalpta','');\n")
+    out.push_str("FILE_NAME('scalpta.step','2026-01-01T00:00:00',('scalpta'),('scalpta'),'scalpta 0.2.0','scalpta','');\n")
     out.push_str("FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n")
 
     let id: u64 = 1
@@ -1027,4 +1944,315 @@ test "export formats produce valid headers" {
 
     let stp = write_step_bytes(["cube"], [b.clone()], .Millimeter)
     assert (std.text.from_utf8(stp) ?? "").contains("ISO-10303-21;")
+}
+
+priv fn test_read_u32_le(d: [u8], off: u64) -> u32 {
+    d[off].to_u32()
+        | (d[off + 1].to_u32() << 8)
+        | (d[off + 2].to_u32() << 16)
+        | (d[off + 3].to_u32() << 24)
+}
+
+priv fn test_glb_json_str(glb: Vec<u8>) -> str {
+    let jlen = test_read_u32_le(glb.view_of(), 12).to_u64()
+    let jb = glb.slice(20u64, 20u64 + jlen)
+    std.text.from_utf8(jb) catch { _ => "" }
+}
+
+test "glb weld keeps thin triangles and exact bounds" {
+    let m = scalpta.mesh.PolyMesh.new()
+    let v0 = m.add_vert(scalpta.math.Vec3.new(0.001, 0.0, 0.0))
+    let v1 = m.add_vert(scalpta.math.Vec3.new(0.001, 0.00000014, 0.0))
+    let v2 = m.add_vert(scalpta.math.Vec3.new(0.003, 0.0, 0.0))
+    m.add_face(scalpta.mesh.Face.tri(v0, v1, v2, ""))
+    for with_uvs in [false, true] {
+        if with_uvs {
+            m.faces[0].uvs = [
+                scalpta.math.Vec2.new(0.0, 0.0),
+                scalpta.math.Vec2.new(1.0, 0.0),
+                scalpta.math.Vec2.new(0.0, 1.0)
+            ]
+        }
+        let prims = pack_glb_primitives(m, true, 1.0, 0.0, scalpta.math.Vec3.zero())
+        assert prims.len() == 1
+        assert prims[0].indices.len() == 3
+        assert prims[0].positions.len() == 3
+    }
+    let glb = write_glb_bytes(["thin"], [m], .Meter, .Origin, 0.0)
+    let js = test_glb_json_str(glb)
+    assert js.contains("\"componentType\":5123")
+    assert js.contains("e-7")
+}
+
+test "glb weld shares corners and drops collapsed triangles" {
+    let b = scalpta.primitives.make_box(2.0, 2.0, 2.0)
+    let flat = pack_glb_primitives(b, true, 1.0, 0.0, scalpta.math.Vec3.zero())
+    assert flat.len() == 1
+    assert flat[0].positions.len() == 24
+    assert flat[0].indices.len() == 36
+    let smooth = pack_glb_primitives(b, true, 1.0, 180.0, scalpta.math.Vec3.zero())
+    assert smooth.len() == 1
+    assert smooth[0].positions.len() == 8
+    assert smooth[0].indices.len() == 36
+
+    let deg = scalpta.mesh.PolyMesh.new()
+    let d0 = deg.add_vert(scalpta.math.Vec3.new(0.0, 0.0, 0.0))
+    let d1 = deg.add_vert(scalpta.math.Vec3.new(1.0, 0.0, 0.0))
+    deg.add_face(scalpta.mesh.Face.tri(d0, d0, d1, ""))
+    let collapsed = pack_glb_primitives(deg, true, 1.0, 0.0, scalpta.math.Vec3.zero())
+    assert collapsed.is_empty()
+}
+
+test "glb packs UVs with V flip and triplanar fallback per material group" {
+    let m = scalpta.mesh.PolyMesh.new()
+    let mid2 = m.add_material(scalpta.mesh.Material.with_color("plain", 0.2, 0.3, 0.4))
+    let a0 = m.add_vert(scalpta.math.Vec3.new(0.0, 0.0, 0.0))
+    let a1 = m.add_vert(scalpta.math.Vec3.new(1.0, 0.0, 0.0))
+    let a2 = m.add_vert(scalpta.math.Vec3.new(0.0, 1.0, 0.0))
+    let f0 = scalpta.mesh.Face.tri(a0, a1, a2, "")
+    f0.uvs = [
+        scalpta.math.Vec2.new(0.2, 0.3),
+        scalpta.math.Vec2.new(0.7, 0.4),
+        scalpta.math.Vec2.new(0.1, 0.9)
+    ]
+    m.add_face(move f0)
+    let b0 = m.add_vert(scalpta.math.Vec3.new(3.0, 1.0, 0.0))
+    let b1 = m.add_vert(scalpta.math.Vec3.new(4.0, 1.0, 0.0))
+    let b2 = m.add_vert(scalpta.math.Vec3.new(3.0, 2.0, 0.0))
+    m.add_face(scalpta.mesh.Face.tri(b0, b1, b2, ""))
+    let c0 = m.add_vert(scalpta.math.Vec3.new(0.0, 0.0, 3.0))
+    let c1 = m.add_vert(scalpta.math.Vec3.new(1.0, 0.0, 3.0))
+    let c2 = m.add_vert(scalpta.math.Vec3.new(0.0, 1.0, 3.0))
+    let f2 = scalpta.mesh.Face.tri(c0, c1, c2, "")
+    f2.material_id = mid2
+    m.add_face(move f2)
+
+    let prims = pack_glb_primitives(m, true, 1.0, 0.0, scalpta.math.Vec3.zero())
+    assert prims.len() == 2
+    assert prims[0].gid == 0 && prims[1].gid == mid2
+    assert prims[0].positions.len() == 6
+    assert prims[0].uvs.len() == 6
+    // Explicit UVs flip V for glTF.
+    assert scalpta.math.abs_f64(prims[0].uvs[0].x - 0.2) < 1e-6
+    assert scalpta.math.abs_f64(prims[0].uvs[0].y - 0.7) < 1e-6
+    assert scalpta.math.abs_f64(prims[0].uvs[1].x - 0.7) < 1e-6
+    assert scalpta.math.abs_f64(prims[0].uvs[1].y - 0.6) < 1e-6
+    assert scalpta.math.abs_f64(prims[0].uvs[2].x - 0.1) < 1e-6
+    assert scalpta.math.abs_f64(prims[0].uvs[2].y - 0.1) < 1e-6
+    // Face without explicit UVs in the same material group gets triplanar projection.
+    assert scalpta.math.abs_f64(prims[0].uvs[3].x - 3.0) < 1e-6
+    assert scalpta.math.abs_f64(prims[0].uvs[3].y - 0.0) < 1e-6
+    assert scalpta.math.abs_f64(prims[0].uvs[4].x - 4.0) < 1e-6
+    assert scalpta.math.abs_f64(prims[0].uvs[5].y + 1.0) < 1e-6
+    // The other material group has no UVs at all.
+    assert prims[1].uvs.is_empty()
+}
+
+test "glb materials emit KHR extensions and deduplicate" {
+    let glass = scalpta.mesh.Material {
+        name: "glass"
+        r: 0.8
+        g: 0.9
+        b: 1.0
+        alpha: 0.5
+        metallic: 0.1
+        roughness: 0.2
+        emissive_r: 1.0
+        emissive_g: 0.5
+        emissive_b: 0.0
+        emissive_strength: 2.5
+        transmission: 0.75
+        ior: 1.33
+        double_sided: true
+    }
+    let m1 = scalpta.primitives.make_box(1.0, 1.0, 1.0)
+    m1.materials = [glass.clone()]
+    let m2 = scalpta.primitives.make_box(1.0, 1.0, 1.0)
+    m2.materials = [glass.clone()]
+    let js = test_glb_json_str(write_glb_bytes(["a", "b"], [m1, m2], .Meter, .Origin, 0.0))
+    assert js.contains("\"extensionsUsed\":[\"KHR_materials_emissive_strength\",\"KHR_materials_ior\",\"KHR_materials_transmission\"]")
+    assert js.contains("\"KHR_materials_emissive_strength\":{\"emissiveStrength\":2.5}")
+    assert js.contains("\"KHR_materials_ior\":{\"ior\":1.33}")
+    assert js.contains("\"KHR_materials_transmission\":{\"transmissionFactor\":0.75}")
+    assert js.contains("\"alphaMode\":\"BLEND\"")
+    assert js.contains("\"doubleSided\":true")
+    assert js.split("\"name\":\"glass\"").len() == 2
+
+    let dark = scalpta.mesh.Material { name: "dark", emissive_strength: 3.0 }
+    let m3 = scalpta.primitives.make_box(1.0, 1.0, 1.0)
+    m3.materials = [dark]
+    let js2 = test_glb_json_str(write_glb_bytes(["c"], [m3], .Meter, .Origin, 0.0))
+    assert !js2.contains("emissiveFactor")
+    assert !js2.contains("KHR_materials_emissive_strength")
+    assert js2.contains("\"extensionsUsed\"") == false
+}
+
+test "glb material order is deterministic and repeated exports match" {
+    let m = scalpta.primitives.make_box(1.0, 1.0, 1.0)
+    m.materials = [
+        scalpta.mesh.Material.with_color("m0", 0.1, 0.1, 0.1),
+        scalpta.mesh.Material.with_color("m1", 0.2, 0.2, 0.2),
+        scalpta.mesh.Material.with_color("m2", 0.3, 0.3, 0.3)
+    ]
+    for fi in 0..m.faces.len() {
+        m.faces[fi].material_id = (2 - (fi % 3)) % 3
+    }
+    let packed = pack_glb_primitives(m, true, 1.0, 35.0, scalpta.math.Vec3.zero())
+    assert packed.len() == 3
+    assert packed[0].gid == 0 && packed[1].gid == 1 && packed[2].gid == 2
+
+    let g1 = write_glb_bytes(["cube"], [m.clone()], .Millimeter, .Center, 35.0)
+    let g2 = write_glb_bytes(["cube"], [m.clone()], .Millimeter, .Center, 35.0)
+    assert g1 == g2
+    let j1 = write_gltf_bytes(["cube"], [m.clone()], .Millimeter, .Center, 35.0)
+    let j2 = write_gltf_bytes(["cube"], [m.clone()], .Millimeter, .Center, 35.0)
+    assert j1 == j2
+    let o1 = write_obj_bytes(["cube"], [m.clone()])
+    let o2 = write_obj_bytes(["cube"], [m.clone()])
+    assert o1 == o2
+    let s1 = write_stl_binary([m.clone()])
+    let s2 = write_stl_binary([m.clone()])
+    assert s1 == s2
+    let st1 = write_step_bytes(["cube"], [m.clone()], .Millimeter)
+    let st2 = write_step_bytes(["cube"], [m.clone()], .Millimeter)
+    assert st1 == st2
+}
+
+test "obj writes UVs and smoothed corner normals" {
+    let m = scalpta.primitives.make_box(1.0, 1.0, 1.0)
+    m.faces[0].uvs = [
+        scalpta.math.Vec2.new(0.0, 0.0),
+        scalpta.math.Vec2.new(1.0, 0.0),
+        scalpta.math.Vec2.new(1.0, 1.0),
+        scalpta.math.Vec2.new(0.0, 1.0)
+    ]
+    let obj = write_obj_bytes(["cube"], [m])
+    let s = std.text.from_utf8(obj) ?? ""
+    assert s.contains("vt 0 0\n")
+    assert s.contains("vt 1 1\n")
+    assert s.contains("/")
+    let b = scalpta.primitives.make_box(1.0, 1.0, 1.0)
+    let plain = std.text.from_utf8(write_obj_bytes(["cube"], [b])) ?? ""
+    assert !plain.contains("vt ")
+}
+priv fn test_node_translation(js: str, name: str) -> Option<scalpta.math.Vec3> {
+    let doc = std.json.Doc.parse(js) catch { _ => return .None }
+    let root = doc.root()
+    let nodes = root.get("nodes")
+    if nodes is .Some(nv) && nv.is_array() {
+        for i in 0..nv.len() {
+            if nv.at(i) is .Some(n) {
+                let nm = if n.get("name") is .Some(x) { x.as_str() ?? "" } else { "" }
+                if nm == name {
+                    if n.get("translation") is .Some(t) && t.is_array() && t.len() >= 3 {
+                        let x = if t.at(0) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+                        let y = if t.at(1) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+                        let z = if t.at(2) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+                        return .Some(scalpta.math.Vec3.new(x, y, z))
+                    }
+                    return .Some(scalpta.math.Vec3.zero())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn test_json_array_len(js: str, key: str) -> u64 {
+    let doc = std.json.Doc.parse(js) catch { _ => return 0 }
+    let root = doc.root()
+    if root.get(key) is .Some(v) && v.is_array() { v.len() } else { 0 }
+}
+
+priv fn test_vec_close(a: scalpta.math.Vec3, b: scalpta.math.Vec3) -> bool {
+    scalpta.math.abs_f64(a.x - b.x) < 1e-4
+        && scalpta.math.abs_f64(a.y - b.y) < 1e-4
+        && scalpta.math.abs_f64(a.z - b.z) < 1e-4
+}
+
+test "glb group hierarchy keeps nested pivots and part origins" {
+    let foot = scalpta.primitives.make_box(2000.0, 2000.0, 2000.0)
+    foot.translate(1000.0, 2000.0, 3000.0)
+    foot.pivot = .Some(.Base)
+    foot.group = .Some(" rig /")
+    foot.group_pivot = .Some(.Base)
+
+    let top = scalpta.primitives.make_box(2000.0, 2000.0, 2000.0)
+    top.translate(-5000.0, 4000.0, 7000.0)
+    top.scale_xyz(-1.0, 1.0, 1.0)
+    top.pivot = .Some(.Center)
+    top.group = .Some("rig/arm/head")
+    top.group_pivot = .Some(scalpta.mesh.Pivot.point(scalpta.math.Vec3.new(4000.0, 3000.0, 6000.0)))
+
+    let far = scalpta.primitives.make_box(1.0, 1.0, 1.0)
+    far.translate(90000.0, 0.0, 0.0)
+    far.group = .Some("rig2")
+
+    let glb = write_glb_bytes(["foot", "top", "far"], [foot, top, far], .Millimeter, .Origin, 35.0)
+    let js = test_glb_json_str(glb)
+    assert test_vec_close(test_node_translation(js, "rig") ?? scalpta.math.Vec3.new(99.0, 0.0, 0.0), scalpta.math.Vec3.new(3.0, 2.0, -3.0))
+    assert test_vec_close(test_node_translation(js, "foot") ?? scalpta.math.Vec3.new(99.0, 0.0, 0.0), scalpta.math.Vec3.new(-2.0, 0.0, 1.0))
+    assert test_vec_close(test_node_translation(js, "arm") ?? scalpta.math.Vec3.new(99.0, 0.0, 0.0), scalpta.math.Vec3.new(-3.0, -2.0, 3.0))
+    assert test_vec_close(test_node_translation(js, "head") ?? scalpta.math.Vec3.new(99.0, 0.0, 0.0), scalpta.math.Vec3.new(4.0, 6.0, -3.0))
+    assert test_vec_close(test_node_translation(js, "top") ?? scalpta.math.Vec3.new(99.0, 0.0, 0.0), scalpta.math.Vec3.new(1.0, 1.0, -1.0))
+}
+
+test "glb group center deduplicates shared translated meshes" {
+    let a = scalpta.primitives.make_box(2.0, 2.0, 2.0)
+    a.translate(4.0, 1.0, 3.0)
+    a.group = .Some("pair")
+    a.group_pivot = .Some(.Center)
+    let b = scalpta.primitives.make_box(2.0, 2.0, 2.0)
+    b.translate(8.0, 1.0, 3.0)
+    b.group = .Some("pair")
+
+    let glb = write_glb_bytes(["a", "b"], [a, b], .Meter, .Origin, 35.0)
+    let js = test_glb_json_str(glb)
+    assert test_json_array_len(js, "meshes") == 1
+    assert test_vec_close(test_node_translation(js, "pair") ?? scalpta.math.Vec3.new(99.0, 0.0, 0.0), scalpta.math.Vec3.new(6.0, 3.0, -1.0))
+    assert test_vec_close(test_node_translation(js, "a") ?? scalpta.math.Vec3.new(99.0, 0.0, 0.0), scalpta.math.Vec3.new(-6.0, -3.0, 1.0))
+    assert test_vec_close(test_node_translation(js, "b") ?? scalpta.math.Vec3.new(99.0, 0.0, 0.0), scalpta.math.Vec3.new(-2.0, -3.0, 1.0))
+}
+
+test "glb group pivot origin is compatible and group base tracks transforms" {
+    let a = scalpta.primitives.make_box(2.0, 2.0, 2.0)
+    a.translate(5.0, 0.0, 1.0)
+    a.group = .Some("g")
+    let before = write_glb_bytes(["a"], [a.clone()], .Meter, .Origin, 35.0)
+    a.group_pivot = .Some(.Origin)
+    let after = write_glb_bytes(["a"], [a.clone()], .Meter, .Origin, 35.0)
+    assert before == after
+
+    let m = scalpta.primitives.make_box(2.0, 2.0, 2.0)
+    m.translate(4.0, 5.0, 6.0)
+    m.group = .Some("rig")
+    m.group_pivot = .Some(.Base)
+    for i in 0..m.verts.len() {
+        m.verts[i] = m.verts[i].scale(2.0)
+    }
+    let js = test_glb_json_str(write_glb_bytes(["a"], [m], .Meter, .Origin, 35.0))
+    assert test_vec_close(test_node_translation(js, "rig") ?? scalpta.math.Vec3.new(99.0, 0.0, 0.0), scalpta.math.Vec3.new(8.0, 10.0, -10.0))
+}
+priv fn inverse_axes(r: scalpta.math.Mat3) -> scalpta.math.Mat3 {
+    scalpta.math.Mat3 {
+        m00: r.m00, m01: r.m10, m02: r.m20
+        m10: r.m01, m11: r.m11, m12: r.m21
+        m20: r.m02, m21: r.m12, m22: r.m22
+    }
+}
+
+priv fn push_relative_rotation(mut b: std.bytes.Bytes, inverse: scalpta.math.Mat3, world: scalpta.math.Mat3) {
+    let x = inverse.mul_vec(scalpta.math.Vec3.new(world.m00,world.m10,world.m20))
+    let y = inverse.mul_vec(scalpta.math.Vec3.new(world.m01,world.m11,world.m21))
+    let z = inverse.mul_vec(scalpta.math.Vec3.new(world.m02,world.m12,world.m22))
+    let t = scalpta.assemblies.Trs.identity()
+    t.rotation = scalpta.math.Mat3 {
+        m00: x.x, m01: y.x, m02: z.x
+        m10: x.y, m11: y.y, m12: z.y
+        m20: x.z, m21: y.z, m22: z.z
+    }
+    if t.has_rotation() {
+        let (a,c,d,w) = t.quaternion()
+        b.push_str(",\"rotation\":[$a,$c,$d,$w]")
+    }
 }

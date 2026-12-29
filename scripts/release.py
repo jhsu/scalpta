@@ -57,7 +57,7 @@ def build(target, temp):
         sys.exit(f"Tag must match v{version}")
     run(exe, "doctor")
     run(exe, "eval", "--strict", input="cube = box(1,1,1)\n")
-    files = [exe, Path("LICENSE"), Path("README.md"), Path("skills/scalpta/SKILL.md")]
+    files = [exe, Path("LICENSE"), Path("SCULTA-LICENSE"), Path("README.md"), Path("skills/scalpta/SKILL.md")]
     Path("dist").mkdir(exist_ok=True)
     if system == "windows":
         with zipfile.ZipFile(f"dist/scalpta-{target}.zip", "w", zipfile.ZIP_DEFLATED) as out:

@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scalpta-api"
+version = "0.2.0"
+description = "Typed zero-dependency Python CAD API for Scalpta"
+requires-python = ">=3.10"
+license = { text = "GPL-3.0-or-later" }
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["scalpta_api*"]
+
+[tool.setuptools.package-data]
+scalpta_api = ["py.typed"]

@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace scalpta.lang
+
+// Host evaluation alone supplies filesystem access. Pure callers get a fresh MemFs.
+pub fn eval_script(
+    mut sc: scalpta.scene.Scene, dialect: Dialect, src: str, unit_override: Option<scalpta.units.Unit>
+) -> scalpta.scene.Observation fails { LangError } {
+    provide { std.sys.MemFs } {
+        eval_script_fs(mut sc, dialect, src, unit_override)?
+    }
+}
+
+priv fn input_path(sc: scalpta.scene.Scene, dir: str, name: str) -> str needs { std.sys.Fs } fails { LangError } {
+    if !sc.allow_fs_import { fail LangError.msg("filesystem imports are disabled") }
+    if name.is_empty() || name.contains("\0") { fail LangError.msg("invalid import path") }
+    let absolute = std.path.OsPath.from_str(name).is_absolute()
+    let path = if absolute { name.clone() } else { std.path.join(dir, name) }
+    if !sc.import_roots.is_empty() {
+        let resolved = std.path.resolve(path) catch { _ => fail LangError.msg("cannot resolve import '$name'") }
+        for root in sc.import_roots {
+            let base = std.path.resolve(root) catch { _ => fail LangError.msg("invalid import root '$root'") }
+            if scalpta.scene.within_root(base, resolved) { return resolved }
+        }
+        fail LangError.msg("import '$name' outside allowed root")
+    }
+    std.path.normalize(path)
+}
+
+priv fn read_input(sc: scalpta.scene.Scene, path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { LangError } {
+    if !sc.import_roots.is_empty() {
+        std.sys.Fs.read_regular_bounded_nofollow(path, limit) catch { _ => fail LangError.msg("cannot read '$path' within $limit bytes") }
+    } else {
+        std.sys.Fs.read_regular_bounded(path, limit) catch { _ => fail LangError.msg("cannot read '$path' within $limit bytes") }
+    }
+}
+
+priv fn load_parts(sc: scalpta.scene.Scene, name: str, yup: Option<bool>) -> Vec<scalpta.import.ImportedPart> needs { std.sys.Fs } fails { LangError } {
+    let path = input_path(sc, sc.script_dir, name)?
+    let bytes = read_input(sc, path, sc.max_import_bytes)?
+    let fmt = scalpta.convert.infer_format(path)
+    let parts = if fmt == "glb" {
+        scalpta.import.import_glb_bounded(bytes.view_of(), sc.unit, yup, sc.max_import_faces) catch {
+            e => fail LangError.msg("load '$name': ${e.message}")
+        }
+    } else {
+        scalpta.convert.import_by_format(fmt, bytes.view_of(), sc.unit, yup, 1.0) catch {
+            e => fail LangError.msg("load '$name': ${e.message}")
+        }
+    }
+    let faces: u64 = 0
+    for part in parts {
+        faces += part.mesh.faces.len()
+        if faces > sc.max_import_faces { fail LangError.msg("load '$name' exceeds face limit ${sc.max_import_faces}") }
+    }
+    if faces == 0 { fail LangError.msg("load '$name': no faces") }
+    parts
+}
+
+priv fn load_mesh(mut sc: scalpta.scene.Scene, name: str, yup: Option<bool>, union: bool, op_id: u64) -> scalpta.mesh.PolyMesh needs { std.sys.Fs } fails { LangError } {
+    let parts = load_parts(sc, name, yup)?
+    let mesh = scalpta.mesh.PolyMesh.new()
+    for part in parts {
+        if union && !mesh.faces.is_empty() {
+            let res = scalpta.boolean.boolean_op(mesh, part.mesh, .Union, op_id)
+            if res.approximate {
+                sc.boolean_approximate = true
+                sc.max_boolean_shift = scalpta.math.max_f64(sc.max_boolean_shift, res.max_shift)
+            }
+            mesh = res.mesh
+        } else {
+            mesh.merge_from(part.mesh)
+        }
+    }
+    mesh
+}
+
+test "script include shares definitions and load respects scene file limits" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("parts/lib")?
+        std.sys.write_text("parts/lib/common.scalpta", "def block(n) = box(n,n,n)")?
+        std.sys.write_text("parts/shapes.scalpta", "include(\"lib/common.scalpta\")")?
+        std.sys.write_text("parts/cycle.scalpta", "include(\"cycle.scalpta\")")?
+        let stl = scalpta.export.write_stl_binary([scalpta.primitives.make_box(1.0, 2.0, 3.0)])
+        std.sys.Fs.write("parts/input.stl", stl)?
+        let sc = scalpta.scene.Scene.new()
+        sc.script_dir = "parts"
+        sc.import_roots = ["parts"]
+        std.sys.write_text("outside.json", "2")?
+        let escape = try eval_script_fs(mut sc, .Pipe, "x = load_json(\"../outside.json\")", .None)
+        assert escape.is_err()
+        let obs = eval_script_fs(mut sc, .Pipe, "include(\"shapes.scalpta\")\na = block(3)\nb = load(\"input.stl\")", .None)?
+        assert obs.parts.len() == 2
+        assert obs.diff.contains("+a (vol=")
+        assert obs.diff.contains("+b (vol=")
+        let cycle = try eval_script_fs(mut sc, .Pipe, "include(\"cycle.scalpta\")", .None)
+        assert cycle.is_err()
+        sc.max_import_faces = 2
+        let too_many = try eval_script_fs(mut sc, .Pipe, "x = load(\"input.stl\")", .None)
+        assert too_many.is_err()
+        sc.allow_fs_import = false
+        let disabled = try eval_script_fs(mut sc, .Pipe, "include(\"shapes.scalpta\")", .None)
+        assert disabled.is_err()
+        assert sc.parts.len() == 2
+    }
+}
+
+test "script diff summarizes large assemblies and tracks moves and deletes" {
+    let sc = scalpta.scene.Scene.new()
+    let code = ""
+    for i in 0..7 { code.push("part$i = box(1,1,1)\n") }
+    let first = eval_script(mut sc, .Pipe, code, .None)?
+    assert first.diff == "+7 parts"
+    let second = eval_script(mut sc, .Pipe, "part0 = part0 | move(3,0,0)\ndel(\"part1\")", .None)?
+    assert second.diff.contains("part0: bbox=")
+    assert second.diff.contains("-part1")
+    assert !second.diff.contains("part2")
+}
+
+priv fn data_value(node: std.json.DocNode, depth: u64) -> Value fails { LangError } {
+    if depth > 64 { fail LangError.msg("JSON data exceeds nesting limit") }
+    if node.is_null() { return .Num(0.0) }
+    if node.as_bool() is .Some(b) { return .Bool(b) }
+    if node.as_str() is .Some(s) { return .Str(s) }
+    if node.as_f64() is .Some(x) && std.f64.is_finite(x) { return .Num(x) }
+    let values: Vec<Value> = []
+    if node.is_array() {
+        for i in 0..node.len() {
+            if node.at(i) is .Some(child) { values.push(data_value(child, depth + 1)?) }
+        }
+    } else if node.is_object() {
+        let fields = node.fields()
+        while fields.next(node) is .Some(field) {
+            values.push(.List([.Str(field.key_str()), data_value(field.value, depth + 1)?]))
+        }
+    } else { fail LangError.msg("invalid JSON number") }
+    .List(values)
+}
+
+priv fn json_data(text: str, key: str) -> Value fails { LangError } {
+    let doc = std.json.Doc.parse(text) catch { _ => fail LangError.msg("invalid JSON input") }
+    let segments = key.split(".")
+    if segments.len() > 64 { fail LangError.msg("JSON key exceeds nesting limit") }
+    json_path(doc.root(), segments, 0)?
+}
+
+priv fn json_path(node: std.json.DocNode, path: Vec<str>, i: u64) -> Value fails { LangError } {
+    if i == path.len() { return data_value(node, 0)? }
+    let segment = path[i]
+    if segment.is_empty() { return json_path(node, path, i + 1)? }
+    let next = if node.is_array() {
+        let idx = std.num.parse_u64(segment) catch { _ => fail LangError.msg("expected array index at '$segment'") }
+        if idx >= node.len() { fail LangError.msg("array index $idx out of bounds") }
+        node.at(idx)
+    } else { node.get(segment) }
+    let .Some(child) = next else { fail LangError.msg("JSON key '$segment' not found") }
+    json_path(child, path, i + 1)?
+}
+
+priv fn csv_data(text: str, header: bool, delimiter: str) -> Value {
+    let sep = if delimiter.is_empty() { "," } else { delimiter.clone() }
+    let rows: Vec<Value> = []
+    let skip = header
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        if skip { skip = false; continue }
+        let cells: Vec<Value> = []
+        for cell in trimmed.split(sep) {
+            let c = cell.trim()
+            if c.len() >= 2 && c.starts_with("\"") && c.ends_with("\"") { c = c[1..(c.len() - 1)].clone() }
+            if (try std.num.parse_f64(c)) is .Ok(n) && std.f64.is_finite(n) {
+                cells.push(.Num(n))
+            } else { cells.push(.Str(c)) }
+        }
+        rows.push(.List(cells))
+    }
+    .List(rows)
+}
+
+test "script structured data imports and missing keys" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("dims.csv", "# specs\nid;x;y\nfoo;3;4")?
+        std.sys.write_text("cfg.json", "{\"dims\":[1,{\"h\":2}]}")?
+        let sc = scalpta.scene.Scene.new()
+        let code = """
+        rows = load_csv("dims.csv", header=true, sep=";")
+        h = load_json("cfg.json", key="dims.1.h")
+        a = box(rows[0][1], rows[0][2], h)
+        assert volume(a) == 24
+        """
+        let obs = eval_script_fs(mut sc, .Pipe, code, .None)?
+        assert obs.ok
+        assert (try eval_script_fs(mut sc, .Pipe, "q = load_json(\"cfg.json\", key=\"missing\")", .None)).is_err()
+    }
+}

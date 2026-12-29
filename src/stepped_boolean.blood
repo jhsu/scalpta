@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace scalpta.boolean
+
+// For upright extrusions with stepped shoulders, work on horizontal slices.
+// Reject sloped walls, non-nested transitions and invalid triangulations.
+priv fn slice_profile(m: scalpta.mesh.PolyMesh, z: f64) -> Option<scalpta.sketch2d.Region2d> {
+    let edges: Map<u64,u64> = Map.new()
+    for f in m.faces {
+        if f.verts.len() < 3 || !f.uvs.is_empty() || !f.colors.is_empty() { return .None }
+        let a = m.verts[f.verts[0]]
+        let flat = true
+        for i in f.verts { if m.verts[i].z != a.z { flat = false; break } }
+        if flat { continue }
+        if f.verts.len() != 4 { return .None }
+        let b = m.verts[f.verts[1]]
+        let c = m.verts[f.verts[2]]
+        let d = m.verts[f.verts[3]]
+        if a.z != b.z || c.z != d.z || c.z <= a.z || a.x != d.x || a.y != d.y || b.x != c.x || b.y != c.y { return .None }
+        if a.z < z && c.z > z { edges.insert(f.verts[0],f.verts[1]) }
+    }
+    let loops: Vec<Vec<scalpta.math.Vec2>> = []
+    for i in 0..m.verts.len() {
+        if !edges.contains(i) { continue }
+        let points: Vec<scalpta.math.Vec2> = []
+        let j = i
+        loop {
+            let p = m.verts[j]
+            points.push(scalpta.math.Vec2.new(p.x,p.y))
+            let .Some(next) = edges.remove(j) else { return .None }
+            j = next
+            if j == i { break }
+        }
+        loops.push(move points)
+    }
+    .Some(scalpta.sketch2d.Region2d { loops })
+}
+
+priv fn same_outline(a: Vec<scalpta.math.Vec2>, b: Vec<scalpta.math.Vec2>) -> bool {
+    if a.len() != b.len() { return false }
+    for j in 0..b.len() {
+        if a[0].sub(b[j]).len() > 1e-9 { continue }
+        for i in 1..a.len() {
+            if a[i].sub(b[(j+i)%b.len()]).len() > 1e-9 { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn unmatched(a: scalpta.sketch2d.Region2d, b: scalpta.sketch2d.Region2d, reverse: bool) -> Vec<Vec<scalpta.math.Vec2>> {
+    let loops: Vec<Vec<scalpta.math.Vec2>> = []
+    for ring in a.loops {
+        let found = false
+        for other in b.loops {
+            if same_outline(ring, other) { found = true; break }
+        }
+        if !found {
+            let points = ring.clone()
+            if reverse { points.reverse() }
+            loops.push(move points)
+        }
+    }
+    loops
+}
+
+priv fn step_cap(mut out: scalpta.mesh.PolyMesh, lower: scalpta.sketch2d.Region2d, upper: scalpta.sketch2d.Region2d, z: f64, op_id: u64) -> bool {
+    let loops = unmatched(lower, upper, false)
+    for ring in unmatched(upper, lower, true) { loops.push(ring.clone()) }
+    if loops.is_empty() { return true }
+    let area = 0.0
+    for ring in loops { area += scalpta.sketch2d.signed_area_2d(ring) }
+    if std.f64.abs(area) < 1e-10 { return false }
+    if area < 0.0 { for ring in mut loops { ring.reverse() } }
+    let cap = scalpta.sketch2d.extrude_region_2d(scalpta.sketch2d.Region2d { loops }, z, z+1.0)
+    let actual = 0.0
+    for f in cap.faces {
+        if f.verts.len() != 3 { continue }
+        let a = cap.verts[f.verts[0]]
+        if a.z != z { continue }
+        let b = cap.verts[f.verts[1]]
+        let c = cap.verts[f.verts[2]]
+        let nz = b.sub(a).cross(c.sub(a)).z
+        if nz >= -1e-14 { return false }
+        actual -= nz * 0.5
+        let ia = out.add_vert(a)
+        let ib = out.add_vert(b)
+        let ic = out.add_vert(c)
+        let face = if area > 0.0 { scalpta.mesh.Face.tri(ia,ic,ib,"top") } else { scalpta.mesh.Face.tri(ia,ib,ic,"bottom") }
+        face.op_id = op_id
+        out.add_face(move face)
+    }
+    std.f64.abs(actual - std.f64.abs(area)) <= 1e-7 * actual
+}
+
+priv fn stepped_boolean(a: scalpta.mesh.PolyMesh, b: scalpta.mesh.PolyMesh, op: BoolOp, op_id: u64) -> Option<scalpta.mesh.PolyMesh> {
+    if a.verts.len()+b.verts.len() > 8192 || a.materials.len() > 1 || b.materials.len() > 1 { return .None }
+    let levels: Vec<f64> = []
+    for p in a.verts {
+        if !levels.contains(p.z) { levels.push(p.z) }
+        if levels.len() > 10 { return .None }
+    }
+    let bb = b.aabb()
+    // The planar splitter cannot distinguish collinear shared boundaries.
+    // Leave ordinary single-slab CSG to the general kernel.
+    if op is .Intersection { return .None }
+    if levels.len() == 2 {
+        let ba = a.aabb()
+        if !(op is .Union) || (bb.min.z >= ba.min.z && bb.max.z <= ba.max.z)
+            || bb.min.x <= ba.min.x || bb.max.x >= ba.max.x
+            || bb.min.y <= ba.min.y || bb.max.y >= ba.max.y { return .None }
+    }
+    if !levels.contains(bb.min.z) { levels.push(bb.min.z) }
+    if !levels.contains(bb.max.z) { levels.push(bb.max.z) }
+    levels.sort_by { x,y => if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+    let .Some(tool) = profile(b, bb) else { return .None }
+    let cutter = scalpta.sketch2d.Region2d { loops: tool.loops.clone() }
+    let out = scalpta.mesh.PolyMesh.new()
+    out.materials = a.materials.clone()
+    out.group = a.group.clone()
+    out.pivot = a.pivot
+    out.group_pivot = a.group_pivot
+    out.smooth_angle_deg = a.smooth_angle_deg
+    out.smooth_explicit = a.smooth_explicit
+    let prev = scalpta.sketch2d.Region2d { loops: [] }
+    let expected = 0.0
+    for i in 0..(levels.len()-1) {
+        let lo = levels[i]
+        let hi = levels[i+1]
+        let mid = (lo+hi)*0.5
+        let .Some(base) = slice_profile(a,mid) else { return .None }
+        let section = if mid > bb.min.z && mid < bb.max.z {
+            if base.loops.is_empty() {
+                if op is .Union { cutter.clone() } else { base.clone() }
+            } else {
+                let action: scalpta.sketch2d.BoolOp2d = match op { .Union => .Union, .Difference => .Cut, .Intersection => .Intersect }
+                scalpta.sketch2d.boolean_2d(base,cutter,action)
+            }
+        } else if op is .Intersection { scalpta.sketch2d.Region2d { loops: [] } } else { base.clone() }
+        if !step_cap(mut out,prev,section,lo,op_id) { return .None }
+        for ring in section.loops {
+            let area = scalpta.sketch2d.signed_area_2d(ring)
+            expected += area * (hi-lo)
+            for j in 0..ring.len() {
+                let p = ring[j]
+                let q = ring[(j+1)%ring.len()]
+                let v0 = out.add_vert(scalpta.math.Vec3.new(p.x,p.y,lo))
+                let v1 = out.add_vert(scalpta.math.Vec3.new(q.x,q.y,lo))
+                let v2 = out.add_vert(scalpta.math.Vec3.new(q.x,q.y,hi))
+                let v3 = out.add_vert(scalpta.math.Vec3.new(p.x,p.y,hi))
+                let wall = scalpta.mesh.Face.quad(v0,v1,v2,v3,"side")
+                if area < 0.0 { wall.add_tag("inner"); wall.add_tag("cut") }
+                wall.op_id = op_id
+                out.add_face(move wall)
+            }
+        }
+        prev = section
+    }
+    if expected <= 0.0 || !step_cap(mut out,prev,scalpta.sketch2d.Region2d { loops: [] },levels[levels.len()-1],op_id) { return .None }
+    out.weld(1e-8)
+    let inv = scalpta.invariants.compute(out)
+    if !inv.is_strict_ok() || inv.degenerate_faces != 0 || std.f64.abs(inv.signed_volume-expected) > 1e-6*expected { return .None }
+    .Some(move out)
+}
+
+test "stepped hub and six separate through cuts stay manifold" {
+    let sc = scalpta.scene.Scene.new()
+    let _ = scalpta.lang.eval_script(mut sc, .Pipe, """
+    flange = box(10,10,2) | add(cyl(3.5,4,z0=-1)) | cut(cyl(2,8))
+    _holes = [cyl(0.1,2,at=(x,0,0)) for x in range(-1,2)]
+    plate = box(4,4,0.2) | cut(_holes,at=[(0,-1,0),(0,1,0)])
+    """, .None)?
+    let flange = scalpta.invariants.compute(sc.get_part("flange")?)
+    let plate = scalpta.invariants.compute(sc.get_part("plate")?)
+    assert flange.is_strict_ok() && flange.genus == 1
+    assert plate.is_strict_ok() && plate.genus == 6
+    let area = 16.0 * std.f64.sin(scalpta.math.PI/16.0)
+    assert std.f64.abs(flange.volume - (200.0 + (2.0*3.5*3.5 - 4.0*2.0*2.0)*area)) < 1e-6
+    assert std.f64.abs(plate.volume - (3.2 - 6.0*0.01*0.2*area)) < 1e-6
+}

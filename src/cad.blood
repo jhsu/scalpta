@@ -1,0 +1,393 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scalpta contributors, 2026-12-28: pure-Blood port of sculta-cad: STEP AP203/AP214/AP242
+// inspection & import, NURBS surfacing, CNC machinability DFM, ISO 286 fits, metric hardware,
+// parametric schemas, and spatial surface probing.
+
+namespace scalpta.cad
+
+pub const CAD_VERSION: str = "0.2.0"
+
+pub struct CadError {
+    pub message: str
+    pub usage: bool
+}
+
+priv fn jstr(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2)
+    b.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' { b.push_str("\\\"") }
+        else if c == '\\' { b.push_str("\\\\") }
+        else if c == '\n' { b.push_str("\\n") }
+        else if c == '\r' { b.push_str("\\r") }
+        else if c == '\t' { b.push_str("\\t") }
+        else if c < 32 { b.push_str(" ") }
+        else { b.push_byte(c) }
+    }
+    b.push_byte('"')
+    b.to_str() ?? "\"\""
+}
+
+priv fn jnum(v: f64) -> str {
+    if !std.f64.is_finite(v) {
+        return "null"
+    }
+    scalpta.math.fmt_f64_trim(v, 9)
+}
+
+priv fn push_opt_f64(mut b: std.bytes.Bytes, v: Option<f64>) {
+    if v is .Some(x) { b.push_str(jnum(x)) } else { b.push_str("null") }
+}
+
+priv fn out_str(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) catch { _ => {} }
+}
+
+priv fn out_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("${s}\n") catch { _ => {} }
+}
+
+priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+    out_line(s)
+}
+
+priv fn write_file(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(parent) {
+        if !parent.is_empty() && parent != "." {
+            std.sys.Fs.make_dir_all(parent) catch { _ => {} }
+        }
+    }
+    std.sys.Fs.write(path, data)?
+}
+
+priv fn fmt_signed1(v: f64) -> str {
+    if v > 0.0 && scalpta.math.abs_f64(v) >= 0.05 {
+        "+${scalpta.math.fmt_f64(v, 1)}"
+    } else {
+        scalpta.math.fmt_f64(v, 1)
+    }
+}
+
+priv fn fmt_signed3(v: f64) -> str {
+    if v > 0.0 && scalpta.math.abs_f64(v) >= 0.0005 {
+        "+${scalpta.math.fmt_f64(v, 3)}"
+    } else {
+        scalpta.math.fmt_f64(v, 3)
+    }
+}
+
+priv fn cmd_fit(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let pos: Vec<str> = []
+    let json_out = false
+    for a in args {
+        if a == "--json" {
+            json_out = true
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("error: unknown flag '$a'")
+            return 2
+        } else {
+            pos.push(a.clone())
+        }
+    }
+    if pos.len() != 3 {
+        std.sys.Stdio.eprintln("error: usage: sculta-cad fit <nominal_mm> <hole_band> <shaft_band> [--json]")
+        return 2
+    }
+    let nominal = std.num.parse_f64(pos[0]) catch {
+        _ => { std.sys.Stdio.eprintln("error: invalid nominal diameter '${pos[0]}'"); return 2 }
+    }
+    let fit = compute_iso_fit(nominal, pos[1], pos[2]) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e.message}"); return if e.usage { 2 } else { 1 } }
+    }
+    if json_out {
+        out_line(fit_json(fit))
+        return 0
+    }
+    out_line("ISO 286 ${fit.fit_designation} (${scalpta.math.fmt_f64(fit.nominal_mm, 3)} mm): ${fit_class_debug(fit.fit_class)}")
+    out_line("  Hole  ${fit.hole.symbol}: ${fmt_signed1(fit.hole.lower_um)} .. ${fmt_signed1(fit.hole.upper_um)} um (${scalpta.math.fmt_f64(fit.hole.min_mm, 4)} .. ${scalpta.math.fmt_f64(fit.hole.max_mm, 4)} mm)")
+    out_line("  Shaft ${fit.shaft.symbol}: ${fmt_signed1(fit.shaft.lower_um)} .. ${fmt_signed1(fit.shaft.upper_um)} um (${scalpta.math.fmt_f64(fit.shaft.min_mm, 4)} .. ${scalpta.math.fmt_f64(fit.shaft.max_mm, 4)} mm)")
+    out_line("  Clearance: min ${fmt_signed1(fit.min_clearance_um)} um .. max ${fmt_signed1(fit.max_clearance_um)} um")
+    0
+}
+
+priv fn fit_class_debug(c: FitClass) -> str {
+    match c {
+        .Clearance => "Clearance"
+        .Transition => "Transition"
+        .Interference => "Interference"
+    }
+}
+
+priv fn cmd_hardware(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let size: Option<str> = .None
+    let json_out = false
+    for a in args {
+        if a == "--json" {
+            json_out = true
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("error: unknown flag '$a'")
+            return 2
+        } else if size.is_none() {
+            size = .Some(a.clone())
+        } else {
+            std.sys.Stdio.eprintln("error: unexpected argument '$a'")
+            return 2
+        }
+    }
+    if size is .Some(sz) {
+        let spec = lookup_metric_fastener(sz) catch {
+            e => { std.sys.Stdio.eprintln("error: ${e.message}"); return if e.usage { 2 } else { 1 } }
+        }
+        if json_out {
+            out_line(hardware_json(spec))
+        } else {
+            out_line("${spec.size} (pitch ${scalpta.math.fmt_f64(spec.pitch_mm, 2)} mm): tap=${scalpta.math.fmt_f64(spec.tap_drill_mm, 2)} mm, clearance(close/norm/loose)=${scalpta.math.fmt_f64(spec.clearance_close_mm, 1)}/${scalpta.math.fmt_f64(spec.clearance_normal_mm, 1)}/${scalpta.math.fmt_f64(spec.clearance_loose_mm, 1)} mm, SHCS cbore=O${scalpta.math.fmt_f64(spec.shcs_counterbore_dia_mm, 1)}x${scalpta.math.fmt_f64(spec.shcs_counterbore_depth_mm, 1)} mm, hex nut AF=${scalpta.math.fmt_f64(spec.hex_nut_across_flats_mm, 1)}x${scalpta.math.fmt_f64(spec.hex_nut_thickness_mm, 1)} mm")
+        }
+        return 0
+    }
+    let all = list_metric_fasteners()
+    if json_out {
+        out_line(hardware_list_json())
+        return 0
+    }
+    for spec in all {
+        out_line("${spec.size}  tap=${scalpta.math.fmt_f64(spec.tap_drill_mm, 2)}  clear=${scalpta.math.fmt_f64(spec.clearance_close_mm, 1)}/${scalpta.math.fmt_f64(spec.clearance_normal_mm, 1)}/${scalpta.math.fmt_f64(spec.clearance_loose_mm, 1)}  cbore=O${scalpta.math.fmt_f64(spec.shcs_counterbore_dia_mm, 1)}x${scalpta.math.fmt_f64(spec.shcs_counterbore_depth_mm, 1)}  nut_AF=${scalpta.math.fmt_f64(spec.hex_nut_across_flats_mm, 1)}")
+    }
+    0
+}
+
+priv fn scene_preview_view_clamp(v: str) -> str {
+    match v {
+        "quad" | "front" | "back" | "right" | "left" | "top" | "iso" => v.clone()
+        _ => "quad"
+    }
+}
+
+/// Export scene to any supported format (PNG/SVG previews via Scalpta renderer or convert).
+pub fn export_scene_to_path(scene: scalpta.scene.Scene, out_path: str, view: str, size: u64) -> u64 needs { std.sys.Fs } fails { CadError } {
+    let fmt = scalpta.convert.infer_format(out_path)
+    let (names, meshes) = scene.all_parts()
+    let opts = scalpta.convert.ConvertOptions {
+        render_size: if size == 0 { 512 } else { size }
+        render_view: scene_preview_view_clamp(view)
+    }
+    let bytes = scalpta.convert.export_by_format(fmt, names, meshes, scene.unit, opts) catch {
+        e => fail CadError { message: "unsupported export or export failure: ${e.message}", usage: false }
+    }
+    write_file(out_path, bytes) catch {
+        _ => fail CadError { message: "I/O error writing '$out_path'", usage: false }
+    }
+    bytes.len()
+}
+
+priv fn cmd_params(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let input: Option<str> = .None
+    let overrides: Map<str, f64> = Map.new()
+    let enforce_bounds = true
+    let out_path: Option<str> = .None
+    let view = "iso"
+    let size: u64 = 512
+    let json_out = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" { json_out = true; i += 1 }
+        else if a == "--no-bounds" { enforce_bounds = false; i += 1 }
+        else if a == "--set" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("error: --set requires <name>=<value>")
+                return 2
+            }
+            let kv = args[i + 1]
+            let eq: Option<u64> = .None
+            for k in 0..kv.len() {
+                if kv.byte(k) == '=' { eq = .Some(k); break }
+            }
+            if eq is .None {
+                std.sys.Stdio.eprintln("error: invalid --set '$kv' (use name=val)")
+                return 2
+            }
+            let .Some(ei) = eq else { return 2 }
+            let key = kv[0..ei].trim()
+            let val_s = kv[(ei + 1)..kv.len()].trim()
+            let val = std.num.parse_f64(val_s) catch {
+                _ => { std.sys.Stdio.eprintln("error: invalid number '$val_s' for '$key'"); return 2 }
+            }
+            overrides.insert(key.clone(), val)
+            i += 2
+        } else if a == "--out" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: --out requires a path"); return 2 }
+            out_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--view" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: --view requires a value"); return 2 }
+            view = args[i + 1].clone()
+            i += 2
+        } else if a == "--size" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: --size requires a pixel integer"); return 2 }
+            size = std.num.parse_u64(args[i + 1]) catch {
+                _ => { std.sys.Stdio.eprintln("error: invalid --size '${args[i + 1]}'"); return 2 }
+            }
+            i += 2
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("error: unknown flag '$a'")
+            return 2
+        } else if input.is_none() {
+            input = .Some(a.clone())
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("error: unexpected argument '$a'")
+            return 2
+        }
+    }
+    let .Some(path) = input else {
+        std.sys.Stdio.eprintln("error: missing <script.sculta>")
+        return 2
+    }
+    let script = std.sys.Fs.read_text(path) catch {
+        _ => { std.sys.Stdio.eprintln("error: read '$path'"); return 1 }
+    }
+    let baseline = extract_params(script)
+    let deltas = diff_params(baseline.clone(), overrides.clone())
+
+    if overrides.len() == 0 && out_path.is_none() {
+        if json_out {
+            out_line(param_schema_json(baseline))
+        } else {
+            for p in baseline.params {
+                let unit_s = if p.unit is .Some(u) { u } else { "" }
+                let lo = if p.min is .Some(x) { x } else { 0.0 }
+                let hi = if p.max is .Some(x) { x } else { 0.0 }
+                out_line("  ${p.name} = ${scalpta.math.fmt_f64_trim(p.value, 6)} [${scalpta.math.fmt_f64_trim(lo, 6)}..${scalpta.math.fmt_f64_trim(hi, 6)}] $unit_s")
+            }
+        }
+        return 0
+    }
+
+    let (dir, _) = split_parent(path)
+    let eval_res = eval_with_params_fs(script, overrides.clone(), enforce_bounds, false, dir) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e.message}"); return if e.usage { 2 } else { 1 } }
+    }
+    let exported: Option<(str, u64)> = .None
+    if out_path is .Some(op) {
+        let written = export_scene_to_path(eval_res.scene, op, view, size) catch {
+            e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+        }
+        exported = .Some((op.clone(), written))
+    }
+    if json_out {
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\n  \"schema\": ")
+        b.push_str(param_schema_json(eval_res.schema.clone()))
+        b.push_str(",\n  \"deltas\": ")
+        b.push_str(param_deltas_json(deltas))
+        b.push_str(",\n  \"parts\": ")
+        b.push_str(obs_names_json(eval_res.scene))
+        b.push_str(",\n  \"exported\": ")
+        if exported is .Some(ex) {
+            b.push_str("{\"out\": ")
+            b.push_str(jstr(ex.0))
+            b.push_str(", \"bytes\": ${ex.1}}")
+        } else {
+            b.push_str("null")
+        }
+        b.push_str("\n}")
+        out_line(b.to_str() ?? "{}")
+    } else {
+        out_line("Evaluated ${eval_res.scene.parts.len()} part(s) with ${deltas.len()} override(s)")
+        for d in deltas {
+            out_line("  ${d.name} : ${scalpta.math.fmt_f64_trim(d.baseline, 6)} -> ${scalpta.math.fmt_f64_trim(d.current, 6)} (${fmt_signed3(d.delta)})")
+        }
+        if exported is .Some(ex) {
+            out_line("Wrote ${ex.0} (${ex.1} bytes)")
+        }
+    }
+    0
+}
+
+priv fn split_parent(path: str) -> (str, str) {
+    let n = path.len()
+    let slash: Option<u64> = .None
+    for i in 0..n {
+        if path.byte(i) == '/' { slash = .Some(i) }
+    }
+    if slash is .Some(si) {
+        (path[0..si].clone(), path[(si + 1)..n].clone())
+    } else {
+        (".", path.clone())
+    }
+}
+
+priv fn obs_names_json(sc: scalpta.scene.Scene) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("[")
+    let first = true
+    sc.parts.for_each { k, _v =>
+        if !first { b.push_str(", ") }
+        first = false
+        b.push_str(jstr(k))
+    }
+    b.push_str("]")
+    b.to_str() ?? "[]"
+}
+
+priv fn print_help() needs { std.sys.Stdio } {
+    out_line("scalpta-cad ${CAD_VERSION} — pure-Blood STEP/NURBS import, CNC DFM, ISO 286 fits, parametric schemas & spatial probing")
+    out_line("")
+    out_line("USAGE:")
+    out_line("  scalpta cad inspect-step <file.step> [--json]")
+    out_line("  scalpta cad import-step <file.step> [--out <path>] [--view <v>] [--size <px>] [--no-strict] [--json]")
+    out_line("  scalpta cad convert <input> [<output> | -o a,b,...] [--from FMT] [--to FMT] [--dialect pipe|compact] [--from-unit UNIT] [--to-unit|--unit UNIT] [--from-up auto|y|z] [--to-up auto|y|z] [--merge] [--repair] [--ascii|--binary] [--extrude DEPTH] [--section Z] [--pivot P] [--smooth DEG] [--size PX] [--view VIEW] [--json]")
+    out_line("  scalpta cad cnc-check <file.(sculta|step|glb|obj|stl)> [--machine 3axis|5axis|lathe] [--material alu6061|steel304|brass360|delrin] [--min-endmill-r <mm>] [--scale <f64>] [--json]")
+    out_line("  scalpta cad fit <nominal_mm> <hole_band> <shaft_band> [--json]")
+    out_line("  scalpta cad hardware [<M2..M12>] [--json]")
+    out_line("  scalpta cad params <script.sculta> [--set <name>=<val>]... [--no-bounds] [--out <path>] [--view <v>] [--size <px>] [--json]")
+    out_line("  scalpta cad probe <file.(sculta|step|glb|obj|stl)> --point <x,y,z> [--part <name>] [--json]")
+    out_line("  scalpta cad --version")
+    out_line("  scalpta cad --help")
+}
+
+/// CLI entry point. args[0] is the 'cad' subcommand name (full program args).
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 {
+        print_help()
+        return 0
+    }
+    let cmd = args[1]
+    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+        print_help()
+        return 0
+    }
+    if cmd == "-V" || cmd == "--version" {
+        out_line("scalpta-cad ${CAD_VERSION}")
+        return 0
+    }
+    if cmd == "--mcp" || cmd == "mcp" {
+        let sub_mcp: Vec<str> = args.slice(2, args.len())
+        return run_cad_mcp(sub_mcp)
+    }
+    let sub: Vec<str> = args.slice(2, args.len())
+    match cmd {
+        "inspect-step" => cmd_inspect_step(sub)
+        "import-step" => cmd_import_step(sub)
+        "convert" => cmd_convert(sub)
+        "cnc-check" => cmd_cnc_check(sub)
+        "probe" => cmd_probe(sub)
+        "fit" => cmd_fit(sub)
+        "hardware" => cmd_hardware(sub)
+        "params" => cmd_params(sub)
+        other => {
+            std.sys.Stdio.eprintln("error: unknown subcommand '$other' (run scalpta cad --help)")
+            2
+        }
+    }
+}
+
+test "cad cli help version and fit command" {
+    assert CAD_VERSION == "0.2.0"
+    let j = fit_json(compute_iso_fit(20.0, "H7", "g6")?)
+    assert j.contains("fit_class") && j.contains("clearance")
+    let hw = hardware_json(lookup_metric_fastener("M4")?)
+    assert hw.contains("M4") && hw.contains("3.3")
+}

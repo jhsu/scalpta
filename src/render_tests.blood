@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scalpta contributors, 2026-12-25: Focused tests for the studio PBR renderer.
+
+namespace scalpta.render
+
+priv struct PixelStats {
+    pub count: u64
+    pub mean: u64
+    pub lo: u8
+    pub hi: u8
+}
+
+priv fn opaque_pixel_stats(rgba: Vec<u8>, w: u64, h: u64) -> PixelStats {
+    let count: u64 = 0
+    let sum: u64 = 0
+    let lo: u8 = 255
+    let hi: u8 = 0
+    for i in 0..(w * h) {
+        if rgba[i * 4 + 3] >= 250 {
+            let lum = ((rgba[i * 4].to_u64() + rgba[i * 4 + 1].to_u64() + rgba[i * 4 + 2].to_u64()) / 3).to_u8()
+            count += 1
+            sum += lum.to_u64()
+            if lum < lo { lo = lum } else {}
+            if lum > hi { hi = lum } else {}
+        }
+    }
+    let mean = if count > 0 { sum / count } else { 0 }
+    PixelStats { count, mean, lo, hi }
+}
+
+priv fn center_lum(rgba: Vec<u8>, w: u64, h: u64) -> u8 {
+    let idx = ((h / 2) * w + (w / 2)) * 4
+    ((rgba[idx].to_u64() + rgba[idx + 1].to_u64() + rgba[idx + 2].to_u64()) / 3).to_u8()
+}
+
+priv fn sphere_with(metallic: f64, roughness: f64, r: f64, g: f64, b: f64) -> scalpta.mesh.PolyMesh {
+    let s = scalpta.primitives.make_sphere(1.0, 32, 20)
+    let mid = s.add_material(scalpta.mesh.Material {
+        name: "studio"
+        r: r, g: g, b: b
+        metallic: metallic
+        roughness: roughness
+    })
+    for f in mut s.faces { f.material_id = mid }
+    s
+}
+
+test "studio pbr metallic and roughness differentiate material response" {
+    let metal = sphere_with(0.95, 0.14, 0.55, 0.58, 0.62)
+    let matte = sphere_with(0.0, 0.90, 0.55, 0.58, 0.62)
+    let opts = scalpta.render.PreviewOptions {
+        size: 128
+        view: "iso"
+        transparent: true
+        labels: false
+    }
+    let (wm, hm, rm) = scalpta.render.render_rgba([metal], opts)
+    let (wd, hd, rd) = scalpta.render.render_rgba([matte], opts)
+    assert wm == 128 && hm == 128 && wd == 128 && hd == 128
+    let ms = opaque_pixel_stats(rm, wm, hm)
+    let ds = opaque_pixel_stats(rd, wd, hd)
+    assert ms.count > 1000 && ds.count > 1000
+    assert ms.hi > ds.hi + 15
+    assert (ms.hi - ms.lo) > (ds.hi - ds.lo) + 15
+    assert ms.mean != ds.mean
+}
+
+test "material emissive and translucent response" {
+    let b = scalpta.primitives.make_box(2.0, 2.0, 2.0)
+    let black_id = b.add_material(scalpta.mesh.Material {
+        name: "black"
+        r: 0.03, g: 0.03, b: 0.03
+    })
+    for f in mut b.faces { f.material_id = black_id }
+    let opts = scalpta.render.PreviewOptions { size: 128, view: "front", labels: false }
+    let (_, _, dark) = scalpta.render.render_rgba([b.clone()], opts)
+    let dark_lum = center_lum(dark, 128, 128)
+
+    let e = scalpta.primitives.make_box(2.0, 2.0, 2.0)
+    let em_id = e.add_material(scalpta.mesh.Material {
+        name: "emissive"
+        r: 0.03, g: 0.03, b: 0.03
+        emissive_r: 1.0, emissive_g: 1.0, emissive_b: 1.0
+        emissive_strength: 2.0
+    })
+    for f in mut e.faces { f.material_id = em_id }
+    let (_, _, glow) = scalpta.render.render_rgba([e], opts)
+    let glow_lum = center_lum(glow, 128, 128)
+    assert glow_lum > dark_lum + 100
+
+    // Alpha translucent box in a transparent preview must leave semi-transparent pixels.
+    let g = scalpta.primitives.make_box(2.0, 2.0, 2.0)
+    let glass_id = g.add_material(scalpta.mesh.Material {
+        name: "glass"
+        r: 0.2, g: 0.7, b: 0.9
+        alpha: 0.4
+    })
+    for f in mut g.faces { f.material_id = glass_id }
+    let (wg, hg, rg) = scalpta.render.render_rgba([g], scalpta.render.PreviewOptions {
+        size: 128
+        view: "iso"
+        transparent: true
+        labels: false
+    })
+    let semi: u64 = 0
+    for i in 0..(wg * hg) {
+        let a = rg[i * 4 + 3]
+        if a > 30 && a < 240 { semi += 1 }
+    }
+    assert semi > 500
+
+    // Transmission with opaque alpha should also show as translucent in previews.
+    let t = scalpta.primitives.make_box(2.0, 2.0, 2.0)
+    let glass2_id = t.add_material(scalpta.mesh.Material {
+        name: "transmissive"
+        r: 0.2, g: 0.7, b: 0.9
+        alpha: 1.0
+        transmission: 0.8
+    })
+    for f in mut t.faces { f.material_id = glass2_id }
+    let (wt, ht, rt) = scalpta.render.render_rgba([t], scalpta.render.PreviewOptions {
+        size: 128
+        view: "iso"
+        transparent: true
+        labels: false
+    })
+    let semi_t: u64 = 0
+    for i in 0..(wt * ht) {
+        let a = rt[i * 4 + 3]
+        if a > 30 && a < 240 { semi_t += 1 }
+    }
+    assert semi_t > 500
+}
+
+test "iso ground contact shadow is soft and background only" {
+    let b = scalpta.primitives.make_box(2.0, 2.0, 2.0)
+    let (w, h, opaque) = scalpta.render.render_rgba([b.clone()], scalpta.render.PreviewOptions {
+        size: 128
+        view: "iso"
+        labels: false
+    })
+    let (wt, ht, clear) = scalpta.render.render_rgba([b], scalpta.render.PreviewOptions {
+        size: 128
+        view: "iso"
+        transparent: true
+        labels: false
+    })
+    assert w == wt && h == ht
+    let shadow_px: u64 = 0
+    let model_px: u64 = 0
+    let model_same: u64 = 0
+    for y in 0..h {
+        let t = y.to_f64() / (h - 1).to_f64()
+        let bg_r = (246.0 - 12.0 * t).to_u8()
+        for x in 0..w {
+            let i = (y * w + x) * 4
+            if clear[i + 3] == 0 {
+                assert clear[i] == 0 && clear[i + 1] == 0 && clear[i + 2] == 0
+                if opaque[i] < bg_r - 2 { shadow_px += 1 }
+            } else {
+                model_px += 1
+                if opaque[i] == clear[i] && opaque[i + 1] == clear[i + 1] && opaque[i + 2] == clear[i + 2] {
+                    model_same += 1
+                }
+            }
+        }
+    }
+    assert shadow_px > 50
+    assert shadow_px < (w * h) / 2
+    assert model_px > 500 && model_same * 10 > model_px * 9
+}
+
+test "labels, scale overlay, and quad panel edge-on substitution" {
+    assert quad_panel_edge_on(10.0, 0.1)
+    assert !quad_panel_edge_on(0.0, 0.0)
+    assert !quad_panel_edge_on(8.0, 1.0)
+    let cube_labels = quad_panels(scalpta.math.Vec3.new(1.0, 1.0, 1.0))
+    assert cube_labels[0].0 == "F" && cube_labels[1].0 == "R"
+    assert cube_labels[2].0 == "T" && cube_labels[3].0 == "ISO"
+    let plate_labels = quad_panels(scalpta.math.Vec3.new(10.0, 10.0, 0.1))
+    assert plate_labels[0].0 == "ISO-B" && plate_labels[1].0 == "ISO-L"
+    assert plate_labels[2].0 == "T" && plate_labels[3].0 == "ISO"
+    let rod_labels = quad_panels(scalpta.math.Vec3.new(8.0, 0.4, 0.4))
+    assert rod_labels[0].0 == "ISO-B" && rod_labels[1].0 == "R"
+    assert rod_labels[2].0 == "ISO-L" && rod_labels[3].0 == "ISO"
+    let wall_labels = quad_panels(scalpta.math.Vec3.new(10.0, 0.1, 5.0))
+    assert wall_labels[0].0 == "F" && wall_labels[1].0 == "ISO-B"
+    assert wall_labels[2].0 == "ISO-L" && wall_labels[3].0 == "ISO"
+
+    let b = scalpta.primitives.make_box(4.0, 2.0, 1.0)
+    let (_, _, with_label) = scalpta.render.render_rgba([b.clone()], scalpta.render.PreviewOptions {
+        size: 128
+        view: "iso"
+        labels: true
+    })
+    let (_, _, no_label) = scalpta.render.render_rgba([b.clone()], scalpta.render.PreviewOptions {
+        size: 128
+        view: "iso"
+        labels: false
+    })
+    let label_diff: u64 = 0
+    for y in 8..20u64 {
+        for x in 8..40u64 {
+            let i = (y * 128 + x) * 4
+            if with_label[i] != no_label[i] || with_label[i + 1] != no_label[i + 1] || with_label[i + 2] != no_label[i + 2] {
+                label_diff += 1
+            }
+        }
+    }
+    assert label_diff > 20
+
+    let scale_png = scalpta.render.render_png_bytes([b.clone()], scalpta.render.PreviewOptions {
+        size: 160
+        view: "front"
+        mode: .Scale
+        unit_label: .Some("mm")
+    })
+    assert scale_png.len() > 200 && scale_png[0] == 137 && scale_png[1] == 'P'
+    let shaded_png = scalpta.render.render_png_bytes([b], scalpta.render.PreviewOptions {
+        size: 160
+        view: "front"
+        mode: .Shaded
+    })
+    assert scale_png != shaded_png
+}
+
+test "orthographic and perspective camera frames render valid studio png" {
+    let b = scalpta.primitives.make_box(2.0, 2.0, 2.0)
+    let ortho = scalpta.render.CameraFrame {
+        eye: scalpta.math.Vec3.new(3.0, -4.0, 2.5)
+        target: scalpta.math.Vec3.zero()
+        up: scalpta.math.Vec3.unit_z()
+        width: 96
+        height: 64
+        ortho_height: .Some(4.0)
+        fov_y_deg: .None
+    }
+    let png_o = scalpta.render.render_camera_png_bytes([b.clone()], ortho, .Shaded)
+    assert png_o.len() > 200 && png_o[0] == 137 && png_o[1] == 'P'
+    assert png_o[16] == 0 && png_o[19] == 96 && png_o[23] == 64
+    let persp = scalpta.render.CameraFrame {
+        eye: scalpta.math.Vec3.new(3.0, -4.0, 2.5)
+        target: scalpta.math.Vec3.zero()
+        up: scalpta.math.Vec3.unit_z()
+        width: 96
+        height: 64
+        ortho_height: .None
+        fov_y_deg: .Some(42.0)
+    }
+    let png_p = scalpta.render.render_camera_png_bytes([b], persp, .Shaded)
+    assert png_p.len() > 200 && png_p[0] == 137 && png_p[1] == 'P'
+    assert png_o != png_p
+}
+
+test "blueprint includes hidden-line styling, dimensions, and status badge" {
+    let b = scalpta.primitives.make_box(4.0, 2.0, 1.0)
+    let svg = scalpta.render.draw_blueprint_svg("flange", [b.clone()], .Millimeter)
+    let text = std.text.from_utf8(svg) ?? ""
+    assert text.contains("<svg") && text.contains("FRONT (XZ)") && text.contains("RIGHT (YZ)")
+    assert text.contains("TOP (XY)") && text.contains("ISOMETRIC 3/4")
+    assert text.contains("SCALPTA CAD") && text.contains("WATERTIGHT (NM=0)")
+    assert text.contains("marker-start=\"url(#arr)\"") && text.contains("4.000 mm")
+    assert text.contains("stroke-dasharray=\"4,3\"") || text.contains("<line ")
+    assert text.contains("VOL:") && text.contains("GENUS:")
+
+    let open = scalpta.primitives.make_box(1.0, 1.0, 1.0)
+    let _ = open.faces.pop()?
+    let svg2 = scalpta.render.draw_blueprint_svg("open", [open], .Millimeter)
+    let text2 = std.text.from_utf8(svg2) ?? ""
+    assert text2.contains("NON-MANIFOLD")
+}
+test "section wire aa and double-sided material behavior" {
+    let b = scalpta.primitives.make_box(4.0, 2.0, 1.0)
+    let (ws, hs, rs) = scalpta.render.render_rgba([b.clone()], scalpta.render.PreviewOptions {
+        size: 128
+        view: "front"
+        mode: .Section
+        labels: false
+    })
+    let orange: u64 = 0
+    for i in 0..(ws * hs) {
+        let r = rs[i * 4]
+        let g = rs[i * 4 + 1]
+        let bl = rs[i * 4 + 2]
+        if r > 200 && g > 100 && g < 180 && bl < 150 { orange += 1 }
+    }
+    assert orange > 200
+
+    let wire_png = scalpta.render.render_png_bytes([b.clone()], scalpta.render.PreviewOptions {
+        size: 96
+        view: "front"
+        mode: .Wire
+    })
+    let shaded_png = scalpta.render.render_png_bytes([b.clone()], scalpta.render.PreviewOptions {
+        size: 96
+        view: "front"
+        mode: .Shaded
+    })
+    assert wire_png.len() > 150 && wire_png[0] == 137 && wire_png[1] == 'P'
+    assert wire_png != shaded_png
+
+    let aa_png = scalpta.render.render_png_bytes([b], scalpta.render.PreviewOptions {
+        size: 96
+        view: "quad"
+        aa: true
+    })
+    assert aa_png.len() > 300 && aa_png[0] == 137 && aa_png[1] == 'P'
+    assert aa_png[19] == 96 && aa_png[23] == 96
+
+    // A single clockwise triangle viewed from above is back-facing and culled by default.
+    let m = scalpta.mesh.PolyMesh.new()
+    let a = m.add_vert(scalpta.math.Vec3.new(-1.0, -1.0, 0.0))
+    let bb = m.add_vert(scalpta.math.Vec3.new(0.0, 1.0, 0.0))
+    let c = m.add_vert(scalpta.math.Vec3.new(1.0, -1.0, 0.0))
+    m.add_face(scalpta.mesh.Face.tri(a, bb, c, ""))
+    let (_, _, r_cull) = scalpta.render.render_rgba([m.clone()], scalpta.render.PreviewOptions {
+        size: 96
+        view: "top"
+        transparent: true
+        labels: false
+    })
+    let ci: u64 = (48 * 96 + 48) * 4
+    assert r_cull[ci + 3] == 0u8
+    for mat in mut m.materials { mat.double_sided = true }
+    let (_, _, r_double) = scalpta.render.render_rgba([m], scalpta.render.PreviewOptions {
+        size: 96
+        view: "top"
+        transparent: true
+        labels: false
+    })
+    assert r_double[ci + 3] == 255u8
+}

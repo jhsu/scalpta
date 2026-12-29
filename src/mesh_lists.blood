@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace scalpta.lang
+
+priv fn mesh_or_union(mut sc: scalpta.scene.Scene, value: Value) -> scalpta.mesh.PolyMesh fails { LangError } {
+    let .List(items) = value else { return val_as_mesh(value)? }
+    if items.is_empty() { fail LangError.msg("cannot union an empty list") }
+    let mesh = scalpta.mesh.PolyMesh.new()
+    for i in 0..items.len() {
+        let .Mesh(next) = items[i] else { fail LangError.msg("item $i is not a mesh") }
+        if i == 0 {
+            mesh = next.clone()
+        } else {
+            let result = scalpta.boolean.boolean_op(mesh, next, .Union, sc.next_op())
+            if result.approximate {
+                sc.boolean_approximate = true
+                sc.max_boolean_shift = scalpta.math.max_f64(sc.max_boolean_shift, result.max_shift)
+            }
+            mesh = result.mesh
+        }
+    }
+    mesh
+}
+
+test "mesh lists work as pipe inputs, functional union and repeated tools" {
+    let sc = scalpta.scene.Scene.new()
+    let src = """
+    posts = [box(1,1,1,at=(2*i,0,0)) for i in range(3)] | flat()
+    bar = union([box(1,1,1,at=(0.5*i,0,0)) for i in range(3)])
+    _holes = [cyl(0.1,2,segs=8,at=(x,0,0)) for x in range(-1,2)]
+    plate = cut(box(4,4,0.2), _holes, at=[(0,-1,0),(0,1,0)])
+    """
+    let obs = eval_script(mut sc, .Pipe, src, .None)?
+    assert obs.parts.len() == 3
+    assert scalpta.invariants.compute(sc.get_part("posts")?).components == 3
+    assert scalpta.math.abs_f64(scalpta.invariants.compute(sc.get_part("bar")?).volume - 2.0) < 1e-6
+    assert scalpta.invariants.compute(sc.get_part("plate")?).genus == 6
+    assert (try eval_script(mut sc, .Pipe, "x = [] | flat()", .None)).is_err()
+    assert (try eval_script(mut sc, .Pipe, "x = [bar, 3] | flat()", .None)).is_err()
+}

@@ -1,0 +1,585 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scalpta contributors, 2026-12-28: pure-Blood native format codecs for conversion.
+
+namespace scalpta.convert_fmt
+
+// Shared helpers for native 3D/2D conversion codecs: XML tokenizer, small 4x4 matrix
+// math, ZIP/CRC/base64 plumbing, unit helpers, and mesh import normalization.
+
+pub struct CodecError {
+    pub message: str
+}
+
+pub fn codec_error(message: str) -> CodecError {
+    CodecError { message: message.clone() }
+}
+
+pub struct NamedMesh {
+    pub name: str
+    pub mesh: scalpta.mesh.PolyMesh
+}
+
+pub struct RawImport {
+    pub parts: Vec<NamedMesh>
+    /// Unit declared by the format, if it carries unit metadata.
+    pub unit: Option<scalpta.units.Unit>
+    /// True when the file's native coordinates are Y-up.
+    pub file_yup: bool
+}
+
+@derive(Copy)
+pub struct Mat4 {
+    pub m: [f64; 16]
+}
+
+pub fn mat4_identity() -> Mat4 {
+    Mat4 { m: [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0
+    ] }
+}
+
+pub fn mat4_mul(a: Mat4, b: Mat4) -> Mat4 {
+    let out: [f64; 16] = [
+        0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0
+    ]
+    for r in 0..4 {
+        for c in 0..4 {
+            let v = a.m[r * 4] * b.m[c]
+                + a.m[r * 4 + 1] * b.m[4 + c]
+                + a.m[r * 4 + 2] * b.m[8 + c]
+                + a.m[r * 4 + 3] * b.m[12 + c]
+            out[r * 4 + c] = v
+        }
+    }
+    Mat4 { m: out }
+}
+
+pub fn mat4_apply(m: Mat4, p: scalpta.math.Vec3) -> scalpta.math.Vec3 {
+    scalpta.math.Vec3.new(
+        m.m[0] * p.x + m.m[1] * p.y + m.m[2] * p.z + m.m[3],
+        m.m[4] * p.x + m.m[5] * p.y + m.m[6] * p.z + m.m[7],
+        m.m[8] * p.x + m.m[9] * p.y + m.m[10] * p.z + m.m[11]
+    )
+}
+
+pub fn mat4_det3(m: Mat4) -> f64 {
+    m.m[0] * (m.m[5] * m.m[10] - m.m[6] * m.m[9])
+        - m.m[1] * (m.m[4] * m.m[10] - m.m[6] * m.m[8])
+        + m.m[2] * (m.m[4] * m.m[9] - m.m[5] * m.m[8])
+}
+
+pub fn mat4_from_axis_angle(axis: scalpta.math.Vec3, rad: f64) -> Mat4 {
+    let len = axis.len()
+    if len <= 1e-12 { return mat4_identity() }
+    let u = axis.scale(1.0 / len)
+    let (s, c) = std.f64.sin_cos(rad)
+    let t = 1.0 - c
+    Mat4 { m: [
+        t * u.x * u.x + c, t * u.x * u.y - s * u.z, t * u.x * u.z + s * u.y, 0.0,
+        t * u.x * u.y + s * u.z, t * u.y * u.y + c, t * u.y * u.z - s * u.x, 0.0,
+        t * u.x * u.z - s * u.y, t * u.y * u.z + s * u.x, t * u.z * u.z + c, 0.0,
+        0.0, 0.0, 0.0, 1.0
+    ] }
+}
+
+pub fn mat4_translate(x: f64, y: f64, z: f64) -> Mat4 {
+    let m = mat4_identity()
+    let a = m.m
+    a[3] = x
+    a[7] = y
+    a[11] = z
+    Mat4 { m: a }
+}
+
+pub fn mat4_scale(x: f64, y: f64, z: f64) -> Mat4 {
+    let m = mat4_identity()
+    let a = m.m
+    a[0] = x
+    a[5] = y
+    a[10] = z
+    Mat4 { m: a }
+}
+
+pub fn mat4_rotate_euler_xyz_deg(rx: f64, ry: f64, rz: f64) -> Mat4 {
+    let mx = mat4_from_axis_angle(scalpta.math.Vec3.unit_x(), scalpta.math.deg_to_rad(rx))
+    let my = mat4_from_axis_angle(scalpta.math.Vec3.unit_y(), scalpta.math.deg_to_rad(ry))
+    let mz = mat4_from_axis_angle(scalpta.math.Vec3.unit_z(), scalpta.math.deg_to_rad(rz))
+    mat4_mul(mz, mat4_mul(my, mx))
+}
+
+pub fn unit_from_meters(m: f64) -> scalpta.units.Unit {
+    let best = scalpta.units.Unit.Meter
+    let best_err: f64 = std.f64.INFINITY
+    for u in [scalpta.units.Unit.Micrometer, scalpta.units.Unit.Millimeter, scalpta.units.Unit.Centimeter, scalpta.units.Unit.Meter, scalpta.units.Unit.Inch, scalpta.units.Unit.Foot] {
+        let mu = u.meters_per_unit()
+        let rel = scalpta.math.abs_f64((m - mu) / mu)
+        if rel < best_err {
+            best_err = rel
+            best = u
+        }
+    }
+    best
+}
+
+pub fn parse_unit_name(s: str) -> scalpta.units.Unit {
+    match scalpta.units.to_ascii_lower(s.trim()) {
+        "micron" | "micrometer" | "um" => .Micrometer
+        "millimeter" | "millimetre" | "mm" => .Millimeter
+        "centimeter" | "centimetre" | "cm" => .Centimeter
+        "meter" | "metre" | "m" => .Meter
+        "inch" | "in" => .Inch
+        "foot" | "ft" => .Foot
+        _ => .Millimeter
+    }
+}
+
+pub fn push_coord(mut out: std.bytes.Bytes, v: f64) {
+    scalpta.math.push_f64_trim(mut out, v, 6)
+}
+
+pub fn push_f64_prec(mut out: std.bytes.Bytes, v: f64, decimals: u64) {
+    scalpta.math.push_f64_trim(mut out, v, decimals)
+}
+
+pub fn xml_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '&' { out.push_str("&amp;") }
+        else if c == '<' { out.push_str("&lt;") }
+        else if c == '>' { out.push_str("&gt;") }
+        else if c == '"' { out.push_str("&quot;") }
+        else if c == '\'' { out.push_str("&apos;") }
+        else if c < 32 { out.push_byte(' ') }
+        else { out.push_byte(c) }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn xml_unescape(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out = s.replace("&lt;", "<")
+    let out = out.replace("&gt;", ">")
+    let out = out.replace("&quot;", "\"")
+    let out = out.replace("&apos;", "'")
+    out.replace("&amp;", "&")
+}
+
+pub struct XmlTok {
+    /// 0 = start tag, 1 = end tag, 2 = self-closing tag, 3 = text
+    pub kind: u8
+    pub name: str
+    pub attrs: Vec<(str, str)>
+    pub text: str
+}
+
+pub fn xml_local_name(raw: str) -> str {
+    let n = raw.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < n {
+        if raw.byte(i) == ':' { start = i + 1 }
+        i += 1
+    }
+    raw[start..n].clone()
+}
+
+pub fn xml_attr(tok: XmlTok, key: str) -> Option<str> {
+    let low = scalpta.units.to_ascii_lower(key)
+    for pair in tok.attrs {
+        let k = pair.0
+        if k == key || scalpta.units.to_ascii_lower(k) == low {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+pub fn find_substr(s: str, needle: str, from: u64) -> u64 {
+    if from >= s.len() { return s.len() }
+    let pos = s.find_from(needle, from) catch { _ => return s.len() }
+    pos
+}
+
+pub fn scan_xml(xml: str) -> Vec<XmlTok> fails { CodecError } {
+    let out: Vec<XmlTok> = []
+    let n = xml.len()
+    let i: u64 = 0
+    while i < n {
+        if xml.byte(i) == '<' {
+            let rest = xml[i..n]
+            if rest.starts_with("<!--") {
+                let end = find_substr(xml, "-->", i + 4)
+                if end >= n { fail codec_error("unterminated XML comment") }
+                i = end + 3
+            } else if rest.starts_with("<![CDATA[") {
+                let end = find_substr(xml, "]]>", i + 9)
+                if end >= n { fail codec_error("unterminated XML CDATA") }
+                let txt = xml[(i + 9)..end].clone()
+                out.push(XmlTok { kind: 3, name: "", attrs: [], text: txt })
+                i = end + 3
+            } else if rest.starts_with("<?") {
+                let end = find_substr(xml, "?>", i + 2)
+                if end >= n { fail codec_error("unterminated XML processing instruction") }
+                i = end + 2
+            } else if rest.starts_with("<!") {
+                let end = find_substr(xml, ">", i + 2)
+                if end >= n { fail codec_error("unterminated XML declaration") }
+                i = end + 1
+            } else if rest.starts_with("</") {
+                let end = find_substr(xml, ">", i + 2)
+                if end >= n { fail codec_error("unterminated XML end tag") }
+                let nm = xml[(i + 2)..end].trim().clone()
+                out.push(XmlTok { kind: 1, name: xml_local_name(nm), attrs: [], text: "" })
+                i = end + 1
+            } else {
+                let j = i + 1
+                let ns = j
+                while j < n && xml.byte(j) != '>' && xml.byte(j) != '/' && !is_ws(xml.byte(j)) { j += 1 }
+                if j >= n { fail codec_error("unterminated XML start tag") }
+                let name_raw = xml[ns..j].clone()
+                let attrs: Vec<(str, str)> = []
+                let self_close = false
+                if name_raw.is_empty() { fail codec_error("empty XML tag name") }
+                while j < n {
+                    while j < n && is_ws(xml.byte(j)) { j += 1 }
+                    if j >= n { fail codec_error("unterminated XML start tag") }
+                    if xml.byte(j) == '>' { j += 1; break }
+                    if xml.byte(j) == '/' && j + 1 < n && xml.byte(j + 1) == '>' {
+                        self_close = true
+                        j += 2
+                        break
+                    }
+                    let ks = j
+                    while j < n && xml.byte(j) != '=' && !is_ws(xml.byte(j)) && xml.byte(j) != '>' && xml.byte(j) != '/' { j += 1 }
+                    if j >= n { fail codec_error("unterminated XML attribute") }
+                    let key = xml[ks..j].clone()
+                    while j < n && is_ws(xml.byte(j)) { j += 1 }
+                    if j >= n || xml.byte(j) != '=' { fail codec_error("XML attribute missing '='") }
+                    j += 1
+                    while j < n && is_ws(xml.byte(j)) { j += 1 }
+                    if j >= n { fail codec_error("unterminated XML attribute value") }
+                    let quote = xml.byte(j)
+                    if quote != '"' && quote != '\'' { fail codec_error("XML attribute value must be quoted") }
+                    j += 1
+                    let vs = j
+                    while j < n && xml.byte(j) != quote { j += 1 }
+                    if j >= n { fail codec_error("unterminated XML attribute value") }
+                    let val: str = xml_unescape(xml[vs..j].clone())
+                    attrs.push((key, val))
+                    j += 1
+                }
+                let kind: u8 = if self_close { 2 } else { 0 }
+                out.push(XmlTok { kind, name: xml_local_name(name_raw), attrs, text: "" })
+                i = j
+            }
+        } else {
+            let start = i
+            while i < n && xml.byte(i) != '<' { i += 1 }
+            let raw = xml[start..i].clone()
+            let txt = xml_unescape(raw.trim())
+            if !txt.is_empty() {
+                out.push(XmlTok { kind: 3, name: "", attrs: [], text: txt })
+            }
+        }
+    }
+    out
+}
+
+priv fn is_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+pub fn split_ws_str(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ws(s.byte(i)) { i += 1 }
+        let start = i
+        while i < n && !is_ws(s.byte(i)) { i += 1 }
+        if i > start { out.push(s[start..i].clone()) }
+    }
+    out
+}
+
+pub fn parse_f64_list(text: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        let starts = (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.'
+        if !starts { i += 1; continue }
+        let start = i
+        if text.byte(i) == '-' || text.byte(i) == '+' { i += 1 }
+        while i < n {
+            let d = text.byte(i)
+            if (d >= '0' && d <= '9') || d == '.' { i += 1 } else { break }
+        }
+        if i < n && (text.byte(i) == 'e' || text.byte(i) == 'E') {
+            let save = i
+            i += 1
+            if i < n && (text.byte(i) == '+' || text.byte(i) == '-') { i += 1 }
+            let ds = i
+            while i < n && text.byte(i) >= '0' && text.byte(i) <= '9' { i += 1 }
+            if i == ds { i = save }
+        }
+        let tok = text[start..i].clone()
+        let v = std.num.parse_f64(tok) catch { _ => continue }
+        if std.f64.is_finite(v) { out.push(v) }
+    }
+    out
+}
+
+pub fn parse_i64_list(text: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        let starts = (c >= '0' && c <= '9') || c == '-' || c == '+'
+        if !starts { i += 1; continue }
+        let start = i
+        if c == '-' || c == '+' { i += 1 }
+        while i < n && text.byte(i) >= '0' && text.byte(i) <= '9' { i += 1 }
+        let tok = text[start..i].clone()
+        let v = std.num.parse_i64(tok) catch { _ => continue }
+        out.push(v)
+    }
+    out
+}
+
+pub fn parse_u64_list(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for v in parse_i64_list(text) {
+        if v >= 0 { out.push(v.to_u64()) }
+    }
+    out
+}
+
+pub fn rep_color(mesh: scalpta.mesh.PolyMesh) -> [f64; 4] {
+    if mesh.materials.len() > 0 {
+        let m = mesh.materials[0]
+        [m.r, m.g, m.b, m.alpha]
+    } else {
+        [0.78, 0.78, 0.80, 1.0]
+    }
+}
+
+pub fn face_color(mesh: scalpta.mesh.PolyMesh, fi: u64) -> [f64; 4] {
+    let f = mesh.faces[fi]
+    if f.material_id < mesh.materials.len() {
+        let m = mesh.materials[f.material_id]
+        [m.r, m.g, m.b, m.alpha]
+    } else {
+        rep_color(mesh)
+    }
+}
+
+pub fn ensure_outward(mut mesh: scalpta.mesh.PolyMesh) {
+    let inv = scalpta.invariants.compute(mesh)
+    if inv.boundary_edges == 0 && inv.signed_volume < 0.0 {
+        mesh.flip_winding()
+    }
+}
+
+pub fn unique_name(base: str, mut used: Set<str>) -> str {
+    let trimmed = base.trim()
+    let root = if trimmed.is_empty() { "part" } else { trimmed.clone() }
+    if used.insert(root.clone()) { return root }
+    let suffix: u64 = 2
+    while true {
+        let cand = "${root}_${suffix}"
+        if used.insert(cand.clone()) { return cand }
+        suffix += 1
+    }
+    root
+}
+
+/// Transform vertices from Y-up to Z-up: (x, y, z) -> (x, -z, y).
+pub fn yup_to_zup_mesh(mut mesh: scalpta.mesh.PolyMesh) {
+    for i in 0..mesh.verts.len() {
+        let v = mesh.verts[i]
+        mesh.verts[i] = scalpta.math.Vec3.new(v.x, -v.z, v.y)
+    }
+}
+
+/// Transform vertices from Z-up to Y-up: (x, y, z) -> (x, z, -y).
+pub fn zup_to_yup_mesh(mut mesh: scalpta.mesh.PolyMesh) {
+    for i in 0..mesh.verts.len() {
+        let v = mesh.verts[i]
+        mesh.verts[i] = scalpta.math.Vec3.new(v.x, v.z, -v.y)
+    }
+}
+
+pub fn scale_mesh(mut mesh: scalpta.mesh.PolyMesh, s: f64) {
+    if scalpta.math.abs_f64(s - 1.0) > 1e-15 {
+        for i in 0..mesh.verts.len() {
+            let v = mesh.verts[i]
+            mesh.verts[i] = scalpta.math.Vec3.new(v.x * s, v.y * s, v.z * s)
+        }
+    }
+}
+
+pub fn crc32_u32(raw: [u8]) -> u32 {
+    std.hash.crc32(raw)
+}
+
+/// Minimal ZIP writer (stored entries, CRC32 + central directory).
+pub fn write_zip_stored(entries: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let cd = std.bytes.Bytes.new()
+    for e in entries {
+        let path = e.0
+        let data = e.1
+        let lfh_off = out.len().to_u32()
+        let crc = std.hash.crc32(data.view_of())
+        let name_len = path.len().to_u16()
+        let data_len = data.len().to_u32()
+        let align_base = out.len() + 30 + name_len.to_u64()
+        let pad = (64 - (align_base % 64)) % 64
+        let extra_len = pad.to_u16()
+        out.push_u32_le(0x04034B50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crc)
+        out.push_u32_le(data_len)
+        out.push_u32_le(data_len)
+        out.push_u16_le(name_len)
+        out.push_u16_le(extra_len)
+        out.push_str(path)
+        for _ in 0..pad { out.push_byte(0) }
+        out.push_bytes(data.view_of())
+
+        cd.push_u32_le(0x02014B50u32)
+        cd.push_u16_le(20u16)
+        cd.push_u16_le(20u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u32_le(crc)
+        cd.push_u32_le(data_len)
+        cd.push_u32_le(data_len)
+        cd.push_u16_le(name_len)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u32_le(0u32)
+        cd.push_u32_le(lfh_off)
+        cd.push_str(path)
+    }
+    let cd_off = out.len().to_u32()
+    let cd_len = cd.len().to_u32()
+    let n_entries = entries.len()
+    out.push_bytes(cd.view_of())
+    out.push_u32_le(0x06054B50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(n_entries.to_u16())
+    out.push_u16_le(n_entries.to_u16())
+    out.push_u32_le(cd_len)
+    out.push_u32_le(cd_off)
+    out.push_u16_le(0u16)
+    out.into_vec()
+}
+
+pub fn read_u16_le(d: [u8], off: u64) -> u16 {
+    d[off].to_u16() | (d[off + 1].to_u16() << 8)
+}
+
+pub fn read_u32_le(d: [u8], off: u64) -> u32 {
+    d[off].to_u32()
+        | (d[off + 1].to_u32() << 8)
+        | (d[off + 2].to_u32() << 16)
+        | (d[off + 3].to_u32() << 24)
+}
+
+pub fn read_f32_le(d: [u8], off: u64) -> f64 {
+    std.f32.from_bits(read_u32_le(d, off)).to_f64()
+}
+
+/// Read ZIP local entries (stored or deflated). Walks local headers sequentially.
+pub fn read_zip_entries(raw: [u8], max_uncomp: u64) -> Vec<(str, Vec<u8>)> fails { CodecError } {
+    let out: Vec<(str, Vec<u8>)> = []
+    let n = raw.len()
+    let pos: u64 = 0
+    while pos + 30 <= n {
+        if read_u32_le(raw, pos) != 0x04034B50u32 { break }
+        let flags = read_u16_le(raw, pos + 6)
+        let method = read_u16_le(raw, pos + 8)
+        let comp_len = read_u32_le(raw, pos + 18).to_u64()
+        let uncomp_len = read_u32_le(raw, pos + 22).to_u64()
+        let name_len = read_u16_le(raw, pos + 26).to_u64()
+        let extra_len = read_u16_le(raw, pos + 28).to_u64()
+        let name_start = pos + 30
+        let data_start = name_start + name_len + extra_len
+        if data_start > n { fail codec_error("truncated ZIP entry header") }
+        let clen = comp_len
+        if (flags & 8u16) != 0 {
+            clen = 0
+        }
+        if data_start + clen > n { fail codec_error("truncated ZIP entry payload") }
+        let fname = std.text.from_utf8_slice(raw[name_start..(name_start + name_len)]) catch { _ => "" }
+        let payload = raw[data_start..(data_start + clen)]
+        if method == 0 {
+            let data = std.slice.to_vec(payload)
+            if data.len() > max_uncomp { fail codec_error("ZIP entry exceeds size limit") }
+            out.push((fname.clone(), data))
+        } else if method == 8 {
+            if clen == 0 && uncomp_len > 0 { fail codec_error("ZIP data-descriptor entries are unsupported") }
+            let inflated = std.compress.deflate.inflate_raw(payload, max_uncomp) catch {
+                _ => fail codec_error("failed to inflate ZIP entry")
+            }
+            out.push((fname.clone(), inflated))
+        } else {
+            fail codec_error("unsupported ZIP compression method ${method}")
+        }
+        if clen == 0 && flags & 8u16 != 0 { break }
+        pos = data_start + clen
+    }
+    if out.is_empty() { fail codec_error("ZIP archive contains no entries") }
+    out
+}
+
+pub fn decode_data_uri(uri: str) -> Vec<u8> fails { CodecError } {
+    let pos = uri.find("base64,") catch { _ => fail codec_error("data URI must use base64 encoding") }
+    let payload = uri[(pos + 7)..uri.len()].clone()
+    let pb = std.bytes.of_str(payload)
+    let bytes = std.enc.base64_decode_vec(pb, .Standard) catch {
+        _ => fail codec_error("invalid base64 data URI")
+    }
+    bytes
+}
+
+pub fn raw_apply_axis_and_unit(
+    raw: RawImport,
+    target_unit: scalpta.units.Unit,
+    yup_override: Option<bool>
+) -> Vec<NamedMesh> fails { CodecError } {
+    let convert_y = yup_override ?? raw.file_yup
+    let scale = if raw.unit is .Some(u) {
+        u.meters_per_unit() / target_unit.meters_per_unit()
+    } else {
+        1.0
+    }
+    let out: Vec<NamedMesh> = Vec.with_capacity(raw.parts.len())
+    for p in raw.parts {
+        let m = p.mesh
+        if convert_y { yup_to_zup_mesh(mut m) }
+        scale_mesh(mut m, scale)
+        out.push(NamedMesh { name: p.name.clone(), mesh: m })
+    }
+    out
+}

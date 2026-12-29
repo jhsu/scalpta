@@ -1,0 +1,48 @@
+{
+  "name": "scalpta-3d",
+  "version": "0.2.0",
+  "description": "Zero-dependency JavaScript/TypeScript API and browser/edge HTTP client for the Scalpta native CLI",
+  "license": "GPL-3.0-or-later",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "node": "./index.mjs",
+      "workerd": "./workerd.mjs",
+      "edge-light": "./edge.mjs",
+      "fastly": "./edge.mjs",
+      "browser": "./edge.mjs",
+      "default": "./index.mjs"
+    },
+    "./edge": {
+      "types": "./edge.d.ts",
+      "import": "./edge.mjs"
+    },
+    "./workerd": {
+      "types": "./edge.d.ts",
+      "import": "./workerd.mjs"
+    },
+    "./server": "./server.mjs"
+  },
+  "files": [
+    "lib/",
+    "index.mjs",
+    "edge.mjs",
+    "workerd.mjs",
+    "server.mjs",
+    "shared.mjs",
+    "cli.mjs",
+    "index.d.ts",
+    "edge.d.ts",
+    "types.d.ts",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/node.test.mjs test/edge.test.mjs"
+  }
+}

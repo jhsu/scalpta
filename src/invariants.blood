@@ -18,6 +18,7 @@ pub struct MeshInvariants {
     pub watertight: bool
     pub consistent_winding: bool
     pub non_manifold_edges: u64
+    pub non_manifold_verts: u64 = 0
     pub boundary_edges: u64
     pub degenerate_faces: u64
     pub nan_verts: u64
@@ -75,6 +76,7 @@ pub fn compute(m: scalpta.mesh.PolyMesh) -> MeshInvariants {
             watertight: false
             consistent_winding: false
             non_manifold_edges: 0
+            non_manifold_verts: 0
             boundary_edges: 0
             degenerate_faces: 0
             nan_verts
@@ -101,6 +103,12 @@ pub fn compute(m: scalpta.mesh.PolyMesh) -> MeshInvariants {
     // Edge map: (min_v, max_v) -> (fwd_count, rev_count)
     let edge_counts: Map<(u64, u64), (u64, u64)> = Map.new()
     let tags: Map<str, u64> = Map.new()
+    // Vertex-fan bookkeeping for non-manifold (pinched/bow-tie) vertices.
+    let corners_by_v: Vec<Vec<u64>> = Vec.with_capacity(vcount)
+    for _ in 0..vcount { corners_by_v.push([]) }
+    let corner_verts: Vec<u64> = []
+    let corner_dsu: Vec<u64> = []
+    let corner_first: Map<(u64, u64), u64> = Map.new()
     let tris: u64 = 0
     let degenerate_faces: u64 = 0
     let signed_vol6: f64 = 0.0
@@ -131,6 +139,34 @@ pub fn compute(m: scalpta.mesh.PolyMesh) -> MeshInvariants {
             degenerate_faces += 1
             topo_bad = true
             continue
+        }
+
+        // Deduplicate consecutive repeated vertex ids, matching Sculta's corner fans.
+        let comp: Vec<u64> = []
+        for i in 0..n {
+            let cu = f.verts[i]
+            let cn = f.verts[(i + 1) % n]
+            if cu != cn { comp.push(cu) }
+        }
+        if comp.len() >= 3 {
+            let m = comp.len()
+            for k in 0..m {
+                let prev = comp[(k + m - 1) % m]
+                let cv = comp[k]
+                let next = comp[(k + 1) % m]
+                let cid = corner_verts.len()
+                corner_verts.push(cv)
+                corner_dsu.push(cid)
+                corners_by_v[cv].push(cid)
+                for nbr in [prev, next] {
+                    let key = (cv, nbr)
+                    if corner_first.lookup(key) is .Some(other) {
+                        dsu_union(mut corner_dsu, other, cid)
+                    } else {
+                        corner_first.insert(key, cid)
+                    }
+                }
+            }
         }
 
         let v_first = f.verts[0]
@@ -171,6 +207,20 @@ pub fn compute(m: scalpta.mesh.PolyMesh) -> MeshInvariants {
     let boundary_edges: u64 = 0
     let non_manifold_edges: u64 = 0
     let consistent_winding = !topo_bad
+    let non_manifold_verts: u64 = 0
+    for v in 0..vcount {
+        let cs = corners_by_v[v]
+        if cs.len() <= 1 { continue }
+        let r0 = dsu_find(mut corner_dsu, cs[0])
+        let bad = false
+        for idx in 1..cs.len() {
+            if dsu_find(mut corner_dsu, cs[idx]) != r0 {
+                bad = true
+                break
+            }
+        }
+        if bad { non_manifold_verts += 1 }
+    }
 
     let edge_vals = edge_counts.values_view()
     for i in 0..edge_vals.len() {
@@ -200,7 +250,7 @@ pub fn compute(m: scalpta.mesh.PolyMesh) -> MeshInvariants {
         }
     }
 
-    let watertight = !topo_bad && fcount > 0 && boundary_edges == 0 && non_manifold_edges == 0 && nan_verts == 0
+    let watertight = !topo_bad && fcount > 0 && boundary_edges == 0 && non_manifold_edges == 0 && non_manifold_verts == 0 && nan_verts == 0
     let signed_volume = signed_vol6 / 6.0
     let volume = scalpta.math.abs_f64(signed_volume)
     let compactness = if surface_area > 1e-15 {
@@ -210,11 +260,12 @@ pub fn compute(m: scalpta.mesh.PolyMesh) -> MeshInvariants {
     }
     let euler = used_verts.to_i64() - edge_count.to_i64() + fcount.to_i64()
     // For closed orientable surface with C components: chi = 2C - 2g => g = (2C - chi) / 2
-    let genus = if watertight && consistent_winding {
+    let genus_raw = if watertight && consistent_winding {
         (2 * components.to_i64() - euler) / 2
     } else {
         0
     }
+    let genus = if genus_raw < 0 { 0 } else { genus_raw }
 
     let bmin = if bb.is_valid() { bb.min } else { scalpta.math.Vec3.zero() }
     let bmax = if bb.is_valid() { bb.max } else { scalpta.math.Vec3.zero() }
@@ -229,6 +280,7 @@ pub fn compute(m: scalpta.mesh.PolyMesh) -> MeshInvariants {
         watertight
         consistent_winding
         non_manifold_edges
+        non_manifold_verts
         boundary_edges
         degenerate_faces
         nan_verts
@@ -242,6 +294,29 @@ pub fn compute(m: scalpta.mesh.PolyMesh) -> MeshInvariants {
         size: bb.size()
         tags
     }
+}
+
+pub fn MeshInvariants.has_negligible_volume(inv: MeshInvariants) -> bool {
+    let area = inv.surface_area
+    let c = if area > 0.0 {
+        inv.signed_volume / (area * scalpta.math.sqrt_f64(area))
+    } else {
+        0.0
+    }
+    !(inv.signed_volume.is_finite()
+        && area.is_finite()
+        && area > 0.0
+        && c.is_finite()
+        && c > MIN_COMPACTNESS)
+}
+
+pub fn MeshInvariants.is_valid_solid(inv: MeshInvariants) -> bool {
+    inv.watertight
+        && inv.consistent_winding
+        && inv.non_manifold_edges == 0
+        && inv.non_manifold_verts == 0
+        && inv.nan_verts == 0
+        && !inv.has_negligible_volume()
 }
 
 pub fn MeshInvariants.strict_failure(inv: MeshInvariants) -> Option<str> {
@@ -316,4 +391,646 @@ test "invariants on watertight unit cube" {
     assert scalpta.math.abs_f64(inv.volume - 1.0) < 1e-12
     assert scalpta.math.abs_f64(inv.surface_area - 6.0) < 1e-12
     assert inv.is_strict_ok()
+}
+
+/// Severity of a deterministic Layer A craftsmanship lint finding.
+@derive(Copy, Eq, Show)
+pub enum LintSeverity {
+    Warn
+    Info
+}
+
+pub fn LintSeverity.as_str(s: LintSeverity) -> str {
+    match s {
+        .Warn => "WARN"
+        .Info => "INFO"
+    }
+}
+
+/// Domain-specific threshold presets for deterministic craftsmanship lint.
+@derive(Copy, Eq, Show)
+pub enum LintProfile {
+    General
+    Mechanical
+    Print
+    Visual
+}
+
+pub struct UnknownLintProfile {
+    pub raw: str
+}
+
+pub fn LintProfile.parse(s: str) -> LintProfile fails { UnknownLintProfile } {
+    let low = scalpta.units.to_ascii_lower(s.trim())
+    match low {
+        "general" | "default" => .General
+        "mechanical" | "mech" => .Mechanical
+        "print" | "dfm" | "3dp" => .Print
+        "visual" | "prop" | "asset" => .Visual
+        _ => fail UnknownLintProfile { raw: s.clone() }
+    }
+}
+
+pub fn parse_lint_profile(s: str) -> LintProfile {
+    let low = scalpta.units.to_ascii_lower(s.trim())
+    match low {
+        "mechanical" | "mech" => .Mechanical
+        "print" | "dfm" | "3dp" => .Print
+        "visual" | "prop" | "asset" => .Visual
+        _ => .General
+    }
+}
+
+pub fn LintProfile.default() -> LintProfile {
+    .General
+}
+
+pub fn LintProfile.as_str(p: LintProfile) -> str {
+    match p {
+        .General => "general"
+        .Mechanical => "mechanical"
+        .Print => "print"
+        .Visual => "visual"
+    }
+}
+
+/// Configuration for deterministic Layer A craftsmanship lint.
+@derive(Copy)
+pub struct LintOptions {
+    /// Minimum (2 * vol / area) / bbox_diag ratio before flagging paper-thin walls.
+    pub wall_proxy_min: f64 = 0.005
+    /// Maximum max_dim / min_dim ratio for 1D rods/needles.
+    pub aspect_max: f64 = 45.0
+    /// Maximum max_dim / min_dim ratio for 2D flat sheets/panels/PCBs.
+    pub sheet_aspect_max: f64 = 200.0
+    /// Maximum degenerate_faces / faces ratio before flagging sliver faces.
+    pub degen_ratio_max: f64 = 0.005
+    /// Scale-relative grazing gap ceiling 0 < clearance < grazing_ratio * pair_diag.
+    pub grazing_ratio: f64 = 0.0003
+    /// Absolute near-gap window in model units; replaces grazing_ratio when set.
+    pub contact_tolerance: Option<f64> = .None
+    /// Also list pairs of parts that are apart, with their distance.
+    pub report_disjoint: bool = false
+    /// Opt-in advisory lint for raw un-beveled single 6-face boxes.
+    pub include_raw_box: bool = false
+    /// Include intermediate parts consumed as boolean/refinement operands.
+    pub include_consumed_helpers: bool = false
+    /// Allow small seated hardware/fastener overlaps without blocking PART_INTERSECTION warnings.
+    pub allow_seated_hardware_overlaps: bool = false
+}
+
+pub fn LintOptions.new() -> LintOptions {
+    LintOptions.default()
+}
+
+pub fn LintOptions.default() -> LintOptions {
+    LintOptions {
+        wall_proxy_min: 0.005
+        aspect_max: 45.0
+        sheet_aspect_max: 200.0
+        degen_ratio_max: 0.005
+        grazing_ratio: 0.0003
+        contact_tolerance: .None
+        report_disjoint: false
+        include_raw_box: false
+        include_consumed_helpers: false
+        allow_seated_hardware_overlaps: false
+    }
+}
+
+pub fn LintOptions.for_profile(profile: LintProfile) -> LintOptions {
+    match profile {
+        .General => LintOptions.default()
+        .Mechanical => LintOptions {
+            wall_proxy_min: 0.005
+            aspect_max: 25.0
+            sheet_aspect_max: 100.0
+            degen_ratio_max: 0.005
+            grazing_ratio: 0.0005
+            contact_tolerance: .None
+            report_disjoint: false
+            include_raw_box: false
+            include_consumed_helpers: false
+            allow_seated_hardware_overlaps: false
+        }
+        .Print => LintOptions {
+            wall_proxy_min: 0.01
+            aspect_max: 20.0
+            sheet_aspect_max: 80.0
+            degen_ratio_max: 0.005
+            grazing_ratio: 0.0005
+            contact_tolerance: .None
+            report_disjoint: false
+            include_raw_box: false
+            include_consumed_helpers: false
+            allow_seated_hardware_overlaps: false
+        }
+        .Visual => LintOptions {
+            wall_proxy_min: 0.003
+            aspect_max: 80.0
+            sheet_aspect_max: 300.0
+            degen_ratio_max: 0.005
+            grazing_ratio: 0.0003
+            contact_tolerance: .None
+            report_disjoint: false
+            include_raw_box: false
+            include_consumed_helpers: false
+            allow_seated_hardware_overlaps: true
+        }
+    }
+}
+
+/// A single deterministic craftsmanship lint finding.
+pub struct LintFinding {
+    pub severity: LintSeverity
+    pub code: str
+    pub part: str
+    pub message: str
+}
+
+/// Deterministic Layer A geometric critique and pairwise assembly contact report.
+pub struct LintReport {
+    pub clean: bool
+    pub findings: Vec<LintFinding>
+    pub contacts: Vec<scalpta.spatial.PartContact>
+}
+
+pub fn LintReport.has_warnings(rep: LintReport) -> bool {
+    for f in rep.findings {
+        if f.severity == .Warn { return true }
+    }
+    false
+}
+
+/// Compact critique string for --critique / eval output: None when clean.
+pub fn LintReport.critique_text(rep: LintReport) -> Option<str> {
+    let b = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for f in rep.findings {
+        if f.code == "EMPTY_SCENE" { continue }
+        if count > 0 { b.push_byte('\n') }
+        let sev = f.severity.as_str()
+        b.push_str("lint[$sev|${f.code}]: ${f.part}: ${f.message}")
+        count += 1
+    }
+    if count == 0 { .None } else { .Some(b.to_str() ?? "") }
+}
+
+/// Full formatted report for explicit lint / MCP inspect(lint=true) calls.
+pub fn LintReport.full_text(rep: LintReport) -> str {
+    let b = std.bytes.Bytes.new()
+    if rep.findings.is_empty() {
+        b.push_str("OK lint: 0 findings")
+    } else {
+        b.push_str("LINT: ${rep.findings.len()} finding(s)")
+        for f in rep.findings {
+            b.push_byte('\n')
+            let sev = f.severity.as_str()
+            b.push_str("- [$sev|${f.code}] ${f.part}: ${f.message}")
+        }
+    }
+    if !rep.contacts.is_empty() {
+        b.push_byte('\n')
+        b.push_str("contacts: ")
+        for i in 0..rep.contacts.len() {
+            if i > 0 { b.push_str(", ") }
+            let c = rep.contacts[i]
+            let kind = match c.kind {
+                .Intersecting => "INTERSECTING"
+                .NearGap => "NEAR_GAP"
+                .Disjoint => "DISJOINT"
+                _ => "CONTACT"
+            }
+            b.push_str("${c.part_a}<->${c.part_b}=$kind")
+            if c.distance > 0.0 {
+                b.push_str("(${scalpta.math.fmt_f64(c.distance, 4)})")
+            }
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn lint_json_escape(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2)
+    b.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' { b.push_str("\\\"") }
+        else if c == '\\' { b.push_str("\\\\") }
+        else if c == '\n' { b.push_str("\\n") }
+        else if c == '\r' { b.push_str("\\r") }
+        else if c == '\t' { b.push_str("\\t") }
+        else if c < 32 { b.push_str(" ") }
+        else { b.push_byte(c) }
+    }
+    b.push_byte('"')
+    b.to_str() ?? "\"\""
+}
+
+pub fn LintReport.to_json(rep: LintReport) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"clean\":")
+    b.push_str(if rep.clean { "true" } else { "false" })
+    b.push_str(",\"findings\":[")
+    for i in 0..rep.findings.len() {
+        if i > 0 { b.push_byte(',') }
+        let f = rep.findings[i]
+        let sev = match f.severity { .Info => "info", .Warn => "warn" }
+        b.push_str("{\"code\":")
+        b.push_str(lint_json_escape(f.code))
+        b.push_str(",\"severity\":")
+        b.push_str(lint_json_escape(sev))
+        b.push_str(",\"part\":")
+        b.push_str(lint_json_escape(f.part))
+        b.push_str(",\"message\":")
+        b.push_str(lint_json_escape(f.message))
+        b.push_byte('}')
+    }
+    b.push_str("],\"contacts\":[")
+    for i in 0..rep.contacts.len() {
+        if i > 0 { b.push_byte(',') }
+        let c = rep.contacts[i]
+        let kind = match c.kind {
+            .Intersecting => "INTERSECTING"
+            .NearGap => "NEAR_GAP"
+            .Disjoint => "DISJOINT"
+            _ => "CONTACT"
+        }
+        b.push_str("{\"part_a\":")
+        b.push_str(lint_json_escape(c.part_a))
+        b.push_str(",\"part_b\":")
+        b.push_str(lint_json_escape(c.part_b))
+        b.push_str(",\"kind\":")
+        b.push_str(lint_json_escape(kind))
+        b.push_str(",\"distance\":")
+        scalpta.math.push_f64_trim(mut b, c.distance, 6)
+        b.push_byte('}')
+    }
+    b.push_str("]}")
+    b.to_str() ?? "{}"
+}
+
+/// Evaluate per-part deterministic craftsmanship checks.
+pub fn lint_part_invariants(
+    name: str
+    inv: MeshInvariants
+    total_parts: u64
+    opts: LintOptions
+    mut out: Vec<LintFinding>
+) {
+    let no_intents: Set<str> = Set.new()
+    lint_part(name, inv, 1, no_intents, 0, total_parts, opts, mut out)
+}
+
+/// Per-part linter with placement count, intent tags, sealed-cavity count, and total objects.
+pub fn lint_part(
+    name: str
+    inv: MeshInvariants
+    placement_count: u64
+    intents: Set<str>
+    sealed_cavities: u64
+    total_parts: u64
+    opts: LintOptions
+    mut out: Vec<LintFinding>
+) {
+    if !inv.is_valid_solid() {
+        out.push(LintFinding {
+            severity: .Warn
+            code: "INVALID_SOLID"
+            part: name.clone()
+            message: "non-manifold/open solid (WT=${inv.watertight} CW=${inv.consistent_winding} NM=${inv.non_manifold_edges} NMV=${inv.non_manifold_verts} B=${inv.boundary_edges})"
+        })
+        return
+    }
+    let is_pure_text = inv.faces > 0 && (inv.tags.lookup("text") ?? 0) == inv.faces
+    let expected = if placement_count < 1 { 1 } else { placement_count }
+    let bodies = if inv.components > expected && !is_pure_text {
+        if inv.components > sealed_cavities { inv.components - sealed_cavities } else { 0 }
+    } else {
+        inv.components
+    }
+    if bodies > expected && !is_pure_text {
+        out.push(LintFinding {
+            severity: .Warn
+            code: "FLOATING_SHELL"
+            part: name.clone()
+            message: "${bodies} disconnected shells in one part (overlap/union or split into named parts)"
+        })
+    }
+    let degen_ratio = inv.degenerate_faces.to_f64() / if inv.faces > 0 { inv.faces.to_f64() } else { 1.0 }
+    if degen_ratio > opts.degen_ratio_max {
+        out.push(LintFinding {
+            severity: .Warn
+            code: "DEGENERATE_FACES"
+            part: name.clone()
+            message: "${inv.degenerate_faces}/${inv.faces} micro-sliver faces (${scalpta.math.fmt_f64(degen_ratio * 100.0, 2)}% > ${scalpta.math.fmt_f64(opts.degen_ratio_max * 100.0, 2)}%)"
+        })
+    }
+    let dims = [inv.size.x, inv.size.y, inv.size.z]
+    dims.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let d0 = dims[0]
+    let d1 = dims[1]
+    let d2 = dims[2]
+    let diag = scalpta.math.sqrt_f64(d0 * d0 + d1 * d1 + d2 * d2)
+    if diag > 1e-12 && inv.surface_area > 1e-18 {
+        let wall_proxy = (2.0 * inv.volume / inv.surface_area) / diag
+        if wall_proxy < opts.wall_proxy_min {
+            if intents.contains("display") {
+                out.push(LintFinding {
+                    severity: .Info
+                    code: "THIN_WALL"
+                    part: name.clone()
+                    message: "paper-thin geometry (wall_proxy=${scalpta.math.fmt_f64(wall_proxy, 4)} < ${scalpta.math.fmt_f64(opts.wall_proxy_min, 4)}; intended: display)"
+                })
+            } else if intents.contains("sheet") {
+                out.push(LintFinding {
+                    severity: .Info
+                    code: "THIN_WALL"
+                    part: name.clone()
+                    message: "paper-thin geometry (wall_proxy=${scalpta.math.fmt_f64(wall_proxy, 4)} < ${scalpta.math.fmt_f64(opts.wall_proxy_min, 4)}; intended: sheet)"
+                })
+            } else {
+                out.push(LintFinding {
+                    severity: .Warn
+                    code: "THIN_WALL"
+                    part: name.clone()
+                    message: "paper-thin geometry (wall_proxy=${scalpta.math.fmt_f64(wall_proxy, 4)} < ${scalpta.math.fmt_f64(opts.wall_proxy_min, 4)})"
+                })
+            }
+        }
+    }
+    if d0 > 1e-12 {
+        let aspect = d2 / d0
+        let is_flat_sheet = d1 >= 3.0 * d0
+        let limit = if is_flat_sheet { opts.sheet_aspect_max } else { opts.aspect_max }
+        if aspect > limit {
+            if intents.contains("display") {
+                out.push(LintFinding {
+                    severity: .Info
+                    code: "EXTREME_ASPECT"
+                    part: name.clone()
+                    message: "extreme aspect ratio (${scalpta.math.fmt_f64(aspect, 1)}:1 > ${scalpta.math.fmt_f64(limit, 1)}:1; intended: display)"
+                })
+            } else {
+                out.push(LintFinding {
+                    severity: .Warn
+                    code: "EXTREME_ASPECT"
+                    part: name.clone()
+                    message: "extreme aspect ratio (${scalpta.math.fmt_f64(aspect, 1)}:1 > ${scalpta.math.fmt_f64(limit, 1)}:1)"
+                })
+            }
+        }
+    }
+    if opts.include_raw_box && total_parts == 1 && inv.faces == 6 && inv.verts == 8 {
+        out.push(LintFinding {
+            severity: .Info
+            code: "RAW_BOX"
+            part: name.clone()
+            message: "un-beveled raw 6-face CAD box (consider bevel() or feature detail)"
+        })
+    }
+}
+
+priv struct LintShell {
+    tris: Vec<(scalpta.math.Vec3, scalpta.math.Vec3, scalpta.math.Vec3)>
+    bounds: scalpta.math.Aabb
+    vol6: f64
+    first: scalpta.math.Vec3
+    has_first: bool
+}
+
+priv fn face_components(m: scalpta.mesh.PolyMesh) -> Vec<Vec<u64>> {
+    let n = m.faces.len()
+    let groups: Vec<Vec<u64>> = []
+    if n == 0 { return groups }
+    let parent: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { parent.push(i) }
+    let edge_first: Map<(u64, u64), u64> = Map.new()
+    for fi in 0..n {
+        let f = m.faces[fi]
+        let nv = f.verts.len()
+        if nv < 3 { continue }
+        for i in 0..nv {
+            let u = f.verts[i]
+            let v = f.verts[(i + 1) % nv]
+            if u == v { continue }
+            let key = if u < v { (u, v) } else { (v, u) }
+            if edge_first.lookup(key) is .Some(other) {
+                dsu_union(mut parent, other, fi)
+            } else {
+                edge_first.insert(key, fi)
+            }
+        }
+    }
+    let root_group: Map<u64, u64> = Map.new()
+    for fi in 0..n {
+        let root = dsu_find(mut parent, fi)
+        if root_group.lookup(root) is .Some(gi) {
+            groups[gi].push(fi)
+        } else {
+            let gi = groups.len()
+            root_group.insert(root, gi)
+            groups.push([fi])
+        }
+    }
+    groups
+}
+
+priv fn build_lint_shell(m: scalpta.mesh.PolyMesh, faces: Vec<u64>) -> LintShell {
+    let tris: Vec<(scalpta.math.Vec3, scalpta.math.Vec3, scalpta.math.Vec3)> = []
+    let bounds = scalpta.math.Aabb.empty()
+    let first = scalpta.math.Vec3.zero()
+    let has_first = false
+    let vol6: f64 = 0.0
+    for fi in faces {
+        let indices = scalpta.mesh.triangulate_face_indices(m, fi)
+        for tri in indices {
+            let (ia, ib, ic) = tri
+            let a = m.verts[ia]
+            let b = m.verts[ib]
+            let c = m.verts[ic]
+            bounds.include(a)
+            bounds.include(b)
+            bounds.include(c)
+            if !has_first {
+                first = a
+                has_first = true
+            }
+            vol6 += a.sub(first).dot(b.sub(first).cross(c.sub(first)))
+            tris.push((a, b, c))
+        }
+    }
+    LintShell { tris, bounds, vol6, first, has_first }
+}
+
+priv fn lint_half_solid_angle(
+    a: scalpta.math.Vec3
+    b: scalpta.math.Vec3
+    c: scalpta.math.Vec3
+    p: scalpta.math.Vec3
+) -> f64 {
+    let va = a.sub(p)
+    let vb = b.sub(p)
+    let vc = c.sub(p)
+    let la = va.len()
+    let lb = vb.len()
+    let lc = vc.len()
+    if la < 1e-14 || lb < 1e-14 || lc < 1e-14 { return 0.0 }
+    let det = va.dot(vb.cross(vc))
+    let denom = la * lb * lc + va.dot(vb) * lc + vb.dot(vc) * la + vc.dot(va) * lb
+    std.f64.atan2(det, denom)
+}
+
+priv fn lint_winding_at(shell: LintShell, p: scalpta.math.Vec3) -> f64 {
+    let point_bb = scalpta.math.Aabb { min: p, max: p }
+    if !shell.bounds.overlaps(point_bb, 0.0) { return 0.0 }
+    let sum: f64 = 0.0
+    for tri in shell.tris {
+        let (a, b, c) = tri
+        sum += lint_half_solid_angle(a, b, c, p)
+    }
+    sum / (2.0 * scalpta.math.PI)
+}
+
+/// Count shells that bound a sealed void inside the part's own material.
+pub fn count_sealed_cavities(m: scalpta.mesh.PolyMesh) -> u64 {
+    let groups = face_components(m)
+    if groups.len() < 2 { return 0 }
+    let shells: Vec<LintShell> = []
+    for g in groups { shells.push(build_lint_shell(m, g)) }
+    let count: u64 = 0
+    for ci in 0..shells.len() {
+        let sh = shells[ci]
+        if !sh.has_first || sh.vol6 >= 0.0 { continue }
+        let winding: f64 = 0.0
+        for cj in 0..shells.len() {
+            if cj == ci { continue }
+            winding += lint_winding_at(shells[cj], sh.first)
+        }
+        if winding > 0.5 { count += 1 }
+    }
+    count
+}
+
+priv fn lint_seg_pierces_tri(
+    p0: scalpta.math.Vec3
+    p1: scalpta.math.Vec3
+    a: scalpta.math.Vec3
+    b: scalpta.math.Vec3
+    c: scalpta.math.Vec3
+) -> bool {
+    let dir = p1.sub(p0)
+    let e1 = b.sub(a)
+    let e2 = c.sub(a)
+    let h = dir.cross(e2)
+    let det = e1.dot(h)
+    if scalpta.math.abs_f64(det) < 1e-14 { return false }
+    let inv = 1.0 / det
+    let s = p0.sub(a)
+    let u = inv * s.dot(h)
+    if u < 1e-7 || u > 1.0 - 1e-7 { return false }
+    let q = s.cross(e1)
+    let v = inv * dir.dot(q)
+    if v < 1e-7 || u + v > 1.0 - 1e-7 { return false }
+    let t = inv * e2.dot(q)
+    t > 1e-7 && t < 1.0 - 1e-7
+}
+
+priv fn lint_tri_tri_strict(
+    a0: scalpta.math.Vec3, a1: scalpta.math.Vec3, a2: scalpta.math.Vec3
+    b0: scalpta.math.Vec3, b1: scalpta.math.Vec3, b2: scalpta.math.Vec3
+) -> bool {
+    if lint_seg_pierces_tri(a0, a1, b0, b1, b2) { return true }
+    if lint_seg_pierces_tri(a1, a2, b0, b1, b2) { return true }
+    if lint_seg_pierces_tri(a2, a0, b0, b1, b2) { return true }
+    if lint_seg_pierces_tri(b0, b1, a0, a1, a2) { return true }
+    if lint_seg_pierces_tri(b1, b2, a0, a1, a2) { return true }
+    if lint_seg_pierces_tri(b2, b0, a0, a1, a2) { return true }
+    false
+}
+
+priv fn lint_shells_cross(a: LintShell, b: LintShell) -> bool {
+    if !a.bounds.overlaps(b.bounds, 0.0) { return false }
+    for ta in a.tris {
+        let (a0, a1, a2) = ta
+        let ba = scalpta.math.Aabb.empty()
+        ba.include(a0)
+        ba.include(a1)
+        ba.include(a2)
+        for tb in b.tris {
+            let (b0, b1, b2) = tb
+            let bb = scalpta.math.Aabb.empty()
+            bb.include(b0)
+            bb.include(b1)
+            bb.include(b2)
+            if !ba.overlaps(bb, 0.0) { continue }
+            if lint_tri_tri_strict(a0, a1, a2, b0, b1, b2) { return true }
+        }
+    }
+    false
+}
+
+/// True when separate shells of one mesh cross or one solid shell lies inside another.
+pub fn has_overlapping_shells(m: scalpta.mesh.PolyMesh) -> bool {
+    let groups = face_components(m)
+    if groups.len() < 2 { return false }
+    let shells: Vec<LintShell> = []
+    for g in groups { shells.push(build_lint_shell(m, g)) }
+    for i in 0..shells.len() {
+        let si = shells[i]
+        if !si.has_first { continue }
+        for j in (i + 1)..shells.len() {
+            let sj = shells[j]
+            if !sj.has_first { continue }
+            if !si.bounds.overlaps(sj.bounds, 0.0) { continue }
+            if lint_shells_cross(si, sj) { return true }
+            if si.vol6 > 0.0 && lint_winding_at(sj, si.first) > 0.5 { return true }
+            if sj.vol6 > 0.0 && lint_winding_at(si, sj.first) > 0.5 { return true }
+        }
+    }
+    false
+}
+
+priv struct LintTri {
+    a: scalpta.math.Vec3
+    b: scalpta.math.Vec3
+    c: scalpta.math.Vec3
+    bounds: scalpta.math.Aabb
+    v0: u64
+    v1: u64
+    v2: u64
+}
+
+/// True when faces of one shell pass through each other (non-adjacent triangle pair).
+pub fn has_self_intersections(m: scalpta.mesh.PolyMesh) -> bool {
+    let tris: Vec<LintTri> = []
+    for fi in 0..m.faces.len() {
+        let indices = scalpta.mesh.triangulate_face_indices(m, fi)
+        for tri in indices {
+            let (ia, ib, ic) = tri
+            let a = m.verts[ia]
+            let b = m.verts[ib]
+            let c = m.verts[ic]
+            let bounds = scalpta.math.Aabb.empty()
+            bounds.include(a)
+            bounds.include(b)
+            bounds.include(c)
+            tris.push(LintTri { a, b, c, bounds, v0: ia, v1: ib, v2: ic })
+        }
+    }
+    if tris.len() < 2 { return false }
+    tris.sort_by { x, y => if x.bounds.min.x < y.bounds.min.x { .Less } else if x.bounds.min.x > y.bounds.min.x { .Greater } else { .Equal } }
+    for i in 0..tris.len() {
+        let ti = tris[i]
+        for j in (i + 1)..tris.len() {
+            let tj = tris[j]
+            if tj.bounds.min.x > ti.bounds.max.x { break }
+            if !ti.bounds.overlaps(tj.bounds, 0.0) { continue }
+            if ti.v0 == tj.v0 || ti.v0 == tj.v1 || ti.v0 == tj.v2
+                || ti.v1 == tj.v0 || ti.v1 == tj.v1 || ti.v1 == tj.v2
+                || ti.v2 == tj.v0 || ti.v2 == tj.v1 || ti.v2 == tj.v2 { continue }
+            if lint_tri_tri_strict(ti.a, ti.b, ti.c, tj.a, tj.b, tj.c) { return true }
+        }
+    }
+    false
 }

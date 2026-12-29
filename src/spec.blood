@@ -8,8 +8,10 @@ namespace scalpta.spec
 
 pub fn spec_pipe() -> str {
 """
-SCALPTA-PIPE v0.1.0 (pure-Blood polyhedral solid modeling language, right-handed Z-up)
+SCALPTA-PIPE v0.2.0 (pure-Blood polyhedral solid modeling language, right-handed Z-up)
 Syntax: name = prim(...) | op(...) | op(...)   # comments start with #
+Files:  include("library.scalpta")  load("part.stl")  load_scene("assembly.glb")
+        load_csv("sizes.csv", header=true)  load_json("config.json", key="plate.height")
 Units:  units("mm"|"cm"|"m"|"um"|"in"|"ft")    # default: m
 
 PRIMITIVES (all accept at=(x,y,z) or at=[(x,y,z),...], z0=val):
@@ -17,7 +19,7 @@ PRIMITIVES (all accept at=(x,y,z) or at=[(x,y,z),...], z0=val):
   cone(r0, r1, h, segs=32)                sphere(r, segs=32, rings=16)
   icosphere(r, subdiv=1)                  torus(R, r, segs=32, rings=16)
   pipe(ro, ri, h, segs=32)                revolve([(r,z),...], segs=32)
-  extrude2d(outer_or_region, z0, z1, holes=[])
+  extrude2d(outer_or_region, z0, z1, holes=[], plane="xy"|"xz"|"yz")
   loft([(z, [(x,y),...]), ...], segs=24)  sweep(profile2d, path3d, scale_end=1, twist=0, closed=false)
   tube(path3d, r=0.08, segs=16)           arc_tube(center=(x,y,z), rx=, rz=, start=-90, end=90, r=0.08)
   gear(teeth, module=1, h=1, pressure_angle=20, bore=0)
@@ -28,6 +30,7 @@ OPERATORS (chain with |):
   add(b, at=)  cut(b, at=)  intersect(b)  smooth_add(b, r)  smooth_cut(b, r)  smooth_intersect(b, r)
   bevel(edges, w, segs=1)                 shell(t, open_top=true)   solidify(t, open_top=false)
   extrude(faces, d)                       inset(faces, amt, depth=0)
+  map_surface(target, mode="project"|"wrap"|"radial", dir="top", axis=z, offset=0, subdivs=0)
   subsurf(levels=1, crease=false)         deform("bend"|"twist"|"taper"|"shear", axis=z, angle=0, factor=0, subdivs=1)
   move(x, y, z)  rot(rx, ry, rz)          scale(sx, sy, sz)
   align(x|y|z, min|center|max, val=0)     align_z0(z=0)             on(base, gap=0)
@@ -39,6 +42,7 @@ OPERATORS (chain with |):
 2D SKETCHES:
   rect2d(w, h, at=(0,0), r=0, segs=6)  circle2d(r, at=(0,0), segs=32)  ellipse2d(rx, ry, at=(0,0), segs=32)
   slot2d(length, width, at=(0,0), segs=24)  regpoly2d(n, r, at=(0,0), rot=0)
+  fillet2d([(x,y,radius), ...], segs=6, closed=true)
   fillet2d(r, segs=6)  chamfer2d(d)  offset2d(d, join="miter"|"round")
   union2d(b)  cut2d(b)  intersect2d(b)  -> pipe into extrude2d(z0, z1)
 
@@ -88,12 +92,15 @@ pub fn spec_topic(topic_in: str) -> Option<str> {
     match scalpta.units.to_ascii_lower(topic_in.trim()) {
         "deform" => .Some("""
 TOPIC: deform
+  detail | map_surface(target, mode="project"|"wrap"|"radial", dir="top", axis=z, offset=0, anchor="base", subdivs=0)
   solidify(t, open_top=false)
   deform("bend"|"twist"|"taper"|"shear", axis="z", angle=0, factor=0, subdivs=1)
   smooth_add(b, r) | smooth_cut(b, r) | smooth_intersect(b, r)
 """)
         "curves" => .Some("""
 TOPIC: curves & 2D sketches
+  fillet2d([(x,y,radius), ...], segs=6, closed=true) | extrude2d(-1,1,plane="xz")
+  Plane xy extrudes along Z; xz along Y; yz along X.
   rect2d(w, h, at=(0,0), r=0)  circle2d(r, at=(0,0))  ellipse2d(rx, ry)  slot2d(len, w)  regpoly2d(n, r)
   fillet2d(r)  chamfer2d(d)  offset2d(d, join="miter"|"round")  union2d(b)  cut2d(b)  intersect2d(b)
   bezier([(x,y,z),...], segs=24)  nurbs([(x,y,z),...], degree=3, segs=32)
@@ -122,6 +129,13 @@ TOPIC: stdlib mechanical idioms
   def heatset_boss(r_outer, r_insert, h) = cyl(r_outer, h) | cut(cyl(r_insert, h + 1))
   def gusset(w, h, t) = extrude2d([(0,0), (w,0), (0,h)], -t/2, t/2) | rot(90, 0, 0)
   def d_shaft(r, flat_cut, h) = cyl(r, h) | cut(box(r*2, r*2, h+2) | move(r*2 - flat_cut, 0, 0))
+""")
+        "limits" => .Some("""
+TOPIC: limits
+  CLI imports: 33554432 bytes per file, 200000 faces per imported mesh by default.
+  Include depth: 32. Use --no-fs for scripts that require no files.
+  Explicit camera: 1..2048 pixels per dimension. Turntable: 1..3600 frames.
+  MCP request limit: 16 MiB per line.
 """)
         "patterns" => .Some("""
 TOPIC: patterns & multi-part composition

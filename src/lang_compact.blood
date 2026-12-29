@@ -60,235 +60,866 @@ priv fn split_compact_tokens(line: str) -> Vec<str> {
     out
 }
 
-priv fn parse_num(tok: str) -> f64 fails { LangError } {
-    std.num.parse_f64(tok) catch {
-        _ => fail LangError.msg("expected number, got '$tok'")
+priv fn strip_compact_comment(raw: str) -> str {
+    let parts = raw.split("#")
+    if parts.is_empty() { return "" }
+    parts[0].clone()
+}
+
+priv fn parse_compact_literal(s: str) -> Option<f64> {
+    let parsed: Option<f64> = try std.num.parse_f64(s)
+    parsed
+}
+
+priv fn parse_compact_num(s: str, line: u64) -> f64 fails { LangError } {
+    let direct = parse_compact_literal(s)
+    if direct is .Some(v) {
+        if !std.f64.is_finite(v) {
+            fail LangError.msg("line $line: non-finite number '$s'")
+        }
+        return v
+    }
+    let parts = s.split("/")
+    if parts.len() == 2 {
+        let xa = parse_compact_literal(parts[0])
+        let yb = parse_compact_literal(parts[1])
+        if xa is .Some(x) && yb is .Some(y) {
+            if !std.f64.is_finite(x) || !std.f64.is_finite(y) {
+                fail LangError.msg("line $line: non-finite number '$s'")
+            }
+            let v = x / y
+            if !std.f64.is_finite(v) {
+                fail LangError.msg("line $line: non-finite number '$s'")
+            }
+            return v
+        }
+    }
+    let mparts = s.split("*")
+    if mparts.len() == 2 {
+        let xa = parse_compact_literal(mparts[0])
+        let yb = parse_compact_literal(mparts[1])
+        if xa is .Some(x) && yb is .Some(y) {
+            if !std.f64.is_finite(x) || !std.f64.is_finite(y) {
+                fail LangError.msg("line $line: non-finite number '$s'")
+            }
+            let v = x * y
+            if !std.f64.is_finite(v) {
+                fail LangError.msg("line $line: non-finite number '$s'")
+            }
+            return v
+        }
+    }
+    fail LangError.msg("line $line: expected number, got '$s'")
+}
+
+priv fn parse_compact_pair(s: str, line: u64) -> scalpta.math.Vec2 fails { LangError } {
+    let parts = s.split(",")
+    if parts.len() < 2 {
+        fail LangError.msg("line $line: expected 'r,z' pair, got '$s'")
+    }
+    let a = parse_compact_num(parts[0], line)?
+    let bstr = parts[1].clone()
+    let i: u64 = 2
+    while i < parts.len() {
+        bstr.push(",")
+        bstr.push(parts[i])
+        i += 1
+    }
+    let b = parse_compact_num(bstr, line)?
+    scalpta.math.Vec2.new(a, b)
+}
+
+priv fn parse_compact_triple(s: str, line: u64) -> scalpta.math.Vec3 fails { LangError } {
+    let parts = s.split(",")
+    if parts.len() != 3 {
+        fail LangError.msg("line $line: expected 'x,y,z' triple, got '$s'")
+    }
+    scalpta.math.Vec3.new(
+        parse_compact_num(parts[0], line)?
+        parse_compact_num(parts[1], line)?
+        parse_compact_num(parts[2], line)?
+    )
+}
+
+priv fn compact_axis_byte(tok: str) -> Option<u8> {
+    match tok {
+        "x" | "X" => .Some('x')
+        "y" | "Y" => .Some('y')
+        "z" | "Z" => .Some('z')
+        _ => .None
     }
 }
 
-priv fn build_compact_prim(toks: Vec<str>, start: u64) -> (scalpta.mesh.PolyMesh, u64) fails { LangError } {
-    if start >= toks.len() {
-        fail LangError.msg("expected primitive name")
+priv fn is_compact_opt(tok: str) -> bool {
+    tok == "@" || tok == "z0" || tok == "ax" || tok == "rot"
+}
+
+priv fn is_compact_prim_kw(tok: str) -> bool {
+    tok == "box" || tok == "cyl" || tok == "cone" || tok == "sph" || tok == "sphere"
+        || tok == "ico" || tok == "icosphere" || tok == "tor" || tok == "torus"
+        || tok == "rev" || tok == "arc" || tok == "tube" || tok == "ext2" || tok == "pipe"
+}
+
+priv fn compact_count(v: f64) -> u64 {
+    if v <= 0.0 { 0 } else if v > 1000000000.0 { 1000000000 } else { v.to_u64() }
+}
+
+priv fn compact_ico_faces(subdiv: u64) -> u64 {
+    let count: u64 = 20
+    let i: u64 = 0
+    while i < subdiv {
+        if count > 1000000000000000 { return 999999999999999999 }
+        count *= 4
+        i += 1
     }
-    let kind = scalpta.units.to_ascii_lower(toks[start])
-    let n = toks.len()
-    match kind {
+    count
+}
+
+priv fn compact_revolve_should_warn(pts: Vec<scalpta.math.Vec2>) -> bool {
+    if pts.len() < 3 { return false }
+    let p0 = pts[0]
+    let p1 = pts[pts.len() - 1]
+    if p0.x <= 1e-7 || p1.x <= 1e-7 || p0.y == p1.y { return false }
+    let has_side = false
+    let side = false
+    let i: u64 = 1
+    while i + 1 < pts.len() {
+        let p = pts[i]
+        let t = (p.y - p0.y) / (p1.y - p0.y)
+        if p.x <= 1e-7 || t < 0.0 || t > 1.0 { return false }
+        let dr = p.x - p0.x
+        let closing_dr = (p1.x - p0.x) * t
+        let delta = dr - closing_dr
+        let scale = scalpta.math.max_f64(scalpta.math.abs_f64(dr), scalpta.math.abs_f64(closing_dr))
+        if scalpta.math.abs_f64(delta) <= 1e-12 * scale { return false }
+        let positive = delta > 0.0
+        if has_side && side != positive { return false }
+        side = positive
+        has_side = true
+        i += 1
+    }
+    true
+}
+
+/// Parse a primitive expression starting at `toks[start]`, returning `(mesh, next, placements)`.
+priv fn parse_compact_prim(
+    mut sc: scalpta.scene.Scene,
+    toks: Vec<str>,
+    start: u64,
+    line: u64
+) -> (scalpta.mesh.PolyMesh, u64, Vec<scalpta.math.Vec3>) fails { LangError } {
+    if start >= toks.len() {
+        fail LangError.msg("line $line: expected primitive")
+    }
+    let idx = start
+    let kind = toks[idx].clone()
+    idx += 1
+    let op_id = sc.next_op()
+    let axis: u8 = 'z'
+    let mesh = match kind {
         "box" => {
-            if start + 3 >= n { fail LangError.msg("box requires sx sy sz") }
-            let sx = parse_num(toks[start + 1])?
-            let sy = parse_num(toks[start + 2])?
-            let sz = parse_num(toks[start + 3])?
-            (scalpta.primitives.make_box(sx, sy, sz), start + 4)
+            if idx + 3 > toks.len() { fail LangError.msg("line $line: box requires sx sy sz") }
+            let sx = parse_compact_num(toks[idx], line)?
+            let sy = parse_compact_num(toks[idx + 1], line)?
+            let sz = parse_compact_num(toks[idx + 2], line)?
+            idx += 3
+            if !std.f64.is_finite(sx) || !std.f64.is_finite(sy) || !std.f64.is_finite(sz)
+                || sx <= 1e-9 || sy <= 1e-9 || sz <= 1e-9 {
+                fail LangError.msg("line $line: box requires finite dimensions > 1e-9 (sx=$sx, sy=$sy, sz=$sz)")
+            }
+            scalpta.primitives.make_box(sx, sy, sz)
         }
         "cyl" => {
-            if start + 2 >= n { fail LangError.msg("cyl requires r h [segs]") }
-            let r = parse_num(toks[start + 1])?
-            let h = parse_num(toks[start + 2])?
-            let next = start + 3
+            if idx + 2 > toks.len() { fail LangError.msg("line $line: cyl requires r h [segs] [ax]") }
+            let r = parse_compact_num(toks[idx], line)?
+            let h = parse_compact_num(toks[idx + 1], line)?
+            idx += 2
+            if !std.f64.is_finite(r) || !std.f64.is_finite(h) || r <= 1e-9 || h <= 1e-9 {
+                fail LangError.msg("line $line: cyl requires positive radius and height (r=$r, h=$h)")
+            }
             let segs: u64 = 32
-            if next < n && toks[next] != "@" {
-                let parsed: Option<u64> = try std.num.parse_u64(toks[next])
-                if parsed is .Some(sg) {
-                    segs = sg
-                    next += 1
+            if idx < toks.len() && !is_compact_opt(toks[idx]) && compact_axis_byte(toks[idx]).is_none() {
+                segs = compact_count(parse_compact_num(toks[idx], line)?)
+                idx += 1
+            }
+            if idx < toks.len() {
+                let axo = compact_axis_byte(toks[idx])
+                if axo is .Some(a) {
+                    axis = a
+                    idx += 1
                 }
             }
-            (scalpta.primitives.make_cyl(r, h, segs, 'z'), next)
+            scalpta.primitives.make_cyl(r, h, segs, 'z')
         }
         "cone" => {
-            if start + 3 >= n { fail LangError.msg("cone requires r0 r1 h [segs]") }
-            let r0 = parse_num(toks[start + 1])?
-            let r1 = parse_num(toks[start + 2])?
-            let h = parse_num(toks[start + 3])?
-            (scalpta.primitives.make_cone(r0, r1, h, 32), start + 4)
-        }
-        "sphere" => {
-            if start + 1 >= n { fail LangError.msg("sphere requires r [segs]") }
-            let r = parse_num(toks[start + 1])?
-            (scalpta.primitives.make_sphere(r, 32, 16), start + 2)
-        }
-        "ico" | "icosphere" => {
-            if start + 1 >= n { fail LangError.msg("ico requires r [subdiv]") }
-            let r = parse_num(toks[start + 1])?
-            let subdiv: u64 = 1
-            let next = start + 2
-            if next < n && toks[next] != "@" {
-                let parsed: Option<u64> = try std.num.parse_u64(toks[next])
-                if parsed is .Some(sd) {
-                    if sd > 5 { fail LangError.msg("icosphere subdiv must be 0..=5") }
-                    subdiv = sd
-                    next += 1
+            if idx + 3 > toks.len() { fail LangError.msg("line $line: cone requires r0 r1 h [segs] [ax]") }
+            let r0 = parse_compact_num(toks[idx], line)?
+            let r1 = parse_compact_num(toks[idx + 1], line)?
+            let h = parse_compact_num(toks[idx + 2], line)?
+            idx += 3
+            if !std.f64.is_finite(h) || h <= 1e-9 || !std.f64.is_finite(r0) || !std.f64.is_finite(r1)
+                || r0 < 0.0 || r1 < 0.0 || scalpta.math.max_f64(r0, r1) <= 1e-9 {
+                fail LangError.msg("line $line: cone requires positive height and at least one positive radius")
+            }
+            let segs: u64 = 32
+            if idx < toks.len() && !is_compact_opt(toks[idx]) && compact_axis_byte(toks[idx]).is_none() {
+                segs = compact_count(parse_compact_num(toks[idx], line)?)
+                idx += 1
+            }
+            if idx < toks.len() {
+                let axo = compact_axis_byte(toks[idx])
+                if axo is .Some(a) {
+                    axis = a
+                    idx += 1
                 }
             }
-            (scalpta.primitives.make_icosphere(r, subdiv), next)
+            scalpta.primitives.make_cone(r0, r1, h, segs)
         }
-        "torus" => {
-            if start + 2 >= n { fail LangError.msg("torus requires R r") }
-            let rm = parse_num(toks[start + 1])?
-            let rn = parse_num(toks[start + 2])?
-            (scalpta.primitives.make_torus(rm, rn, 32, 16), start + 3)
+        "sph" | "sphere" => {
+            if idx >= toks.len() { fail LangError.msg("line $line: sph requires r") }
+            let r = parse_compact_num(toks[idx], line)?
+            idx += 1
+            if !std.f64.is_finite(r) || r <= 1e-9 {
+                fail LangError.msg("line $line: sphere requires positive radius (r=$r)")
+            }
+            let segs: u64 = 32
+            if idx < toks.len() && !is_compact_opt(toks[idx]) {
+                segs = compact_count(parse_compact_num(toks[idx], line)?)
+                idx += 1
+            }
+            let half = segs / 2
+            let rings: u64 = if half > 12 { half } else { 12 }
+            scalpta.primitives.make_sphere(r, segs, rings)
+        }
+        "ico" | "icosphere" => {
+            if idx >= toks.len() { fail LangError.msg("line $line: ico requires r") }
+            let r = parse_compact_num(toks[idx], line)?
+            idx += 1
+            let level: f64 = 1.0
+            if idx < toks.len() && !is_compact_opt(toks[idx]) {
+                level = parse_compact_num(toks[idx], line)?
+                idx += 1
+            }
+            if !std.f64.is_finite(r) || r <= 1e-9 {
+                fail LangError.msg("line $line: ico: icosphere requires a positive radius (r=$r)")
+            }
+            if std.f64.round(level) != level || level < 0.0 || level > 1000000000.0 {
+                fail LangError.msg("line $line: ico: icosphere subdivision levels must be whole numbers >= 0 and at most 1e9 (got $level)")
+            }
+            let subdiv = level.to_u64()
+            if subdiv > 5 {
+                let faces = compact_ico_faces(subdiv)
+                fail LangError.msg("line $line: ico: icosphere subdiv=$subdiv ($faces faces) exceeds max subdiv 5 (20480 faces)")
+            }
+            scalpta.primitives.make_icosphere(r, subdiv)
+        }
+        "tor" | "torus" => {
+            if idx + 2 > toks.len() { fail LangError.msg("line $line: tor requires R r") }
+            let maj = parse_compact_num(toks[idx], line)?
+            let min = parse_compact_num(toks[idx + 1], line)?
+            idx += 2
+            if !std.f64.is_finite(maj) || !std.f64.is_finite(min) || maj <= 1e-9 || min <= 1e-9 {
+                fail LangError.msg("line $line: torus requires positive major and minor radii (R=$maj, r=$min)")
+            }
+            if min >= maj {
+                fail LangError.msg("line $line: torus minor radius (r=$min) must be less than the major radius (R=$maj)")
+            }
+            scalpta.primitives.make_torus(maj, min, 32, 16)
         }
         "pipe" => {
-            if start + 3 >= n { fail LangError.msg("pipe requires ro ri h") }
-            let ro = parse_num(toks[start + 1])?
-            let ri = parse_num(toks[start + 2])?
-            let h = parse_num(toks[start + 3])?
-            (scalpta.primitives.make_pipe(ro, ri, h, 32), start + 4)
+            if idx + 3 > toks.len() { fail LangError.msg("line $line: pipe requires ro ri h") }
+            let ro = parse_compact_num(toks[idx], line)?
+            let ri = parse_compact_num(toks[idx + 1], line)?
+            let h = parse_compact_num(toks[idx + 2], line)?
+            idx += 3
+            if !std.f64.is_finite(ro) || !std.f64.is_finite(ri) || !std.f64.is_finite(h)
+                || ro <= 1e-9 || ri < 0.0 || h <= 1e-9 {
+                fail LangError.msg("line $line: pipe requires positive radii and height")
+            }
+            let segs: u64 = 32
+            if idx < toks.len() && !is_compact_opt(toks[idx]) && compact_axis_byte(toks[idx]).is_none() {
+                segs = compact_count(parse_compact_num(toks[idx], line)?)
+                idx += 1
+            }
+            if idx < toks.len() {
+                let axo = compact_axis_byte(toks[idx])
+                if axo is .Some(a) {
+                    axis = a
+                    idx += 1
+                }
+            }
+            scalpta.primitives.make_pipe(ro, ri, h, segs)
         }
-        _ => fail LangError.msg("unknown compact primitive '$kind'")
+        "rev" => {
+            if idx + 3 > toks.len() {
+                fail LangError.msg("line $line: rev requires segs r0,z0 r1,z1 ...")
+            }
+            let segs = compact_count(parse_compact_num(toks[idx], line)?)
+            idx += 1
+            let first_tok = toks[idx].clone()
+            let prof: Vec<scalpta.math.Vec2> = []
+            while idx < toks.len() && !is_compact_opt(toks[idx]) {
+                prof.push(parse_compact_pair(toks[idx], line)?)
+                idx += 1
+            }
+            if prof.len() < 2 {
+                fail LangError.msg("line $line: revolve profile requires at least 2 (r, z) points")
+            }
+            let i: u64 = 0
+            while i < prof.len() {
+                let p = prof[i]
+                if p.x < 0.0 {
+                    fail LangError.msg("line $line: revolve: profile point $i has a negative radius (${p.x}); keep the outline at r >= 0")
+                }
+                i += 1
+            }
+            let cleaned: Vec<scalpta.math.Vec2> = []
+            for p in prof {
+                if cleaned.is_empty() || cleaned[cleaned.len() - 1].sub(p).len() >= 1e-9 {
+                    cleaned.push(p)
+                }
+            }
+            if cleaned.len() < 2 {
+                fail LangError.msg("line $line: revolve profile collapsed to fewer than 2 distinct points")
+            }
+            let closed = cleaned[0].sub(cleaned[cleaned.len() - 1]).len() < 1e-7
+            if !closed && compact_revolve_should_warn(cleaned) {
+                sc.warnings.push("line $line: The open rev profile never reaches r=0, so both ends were joined to the axis. For a hollow ring, repeat $first_tok at the end of the profile.")
+            }
+            let mesh_prof: Vec<scalpta.math.Vec2> = []
+            if closed {
+                for i in 0..(cleaned.len() - 1) {
+                    mesh_prof.push(cleaned[i])
+                }
+                mesh_prof.push(cleaned[0])
+            } else {
+                for p in cleaned {
+                    mesh_prof.push(p)
+                }
+            }
+            scalpta.primitives.make_revolve(mesh_prof, segs)
+        }
+        "arc" => {
+            if idx + 8 > toks.len() {
+                fail LangError.msg("line $line: arc requires cx cy cz rx rz a0 a1 r [segs]")
+            }
+            let cx = parse_compact_num(toks[idx], line)?
+            let cy = parse_compact_num(toks[idx + 1], line)?
+            let cz = parse_compact_num(toks[idx + 2], line)?
+            let rx = parse_compact_num(toks[idx + 3], line)?
+            let rz = parse_compact_num(toks[idx + 4], line)?
+            let a0 = parse_compact_num(toks[idx + 5], line)?
+            let a1 = parse_compact_num(toks[idx + 6], line)?
+            let r = parse_compact_num(toks[idx + 7], line)?
+            idx += 8
+            let segs: u64 = 16
+            if idx < toks.len() && !is_compact_opt(toks[idx]) {
+                segs = compact_count(parse_compact_num(toks[idx], line)?)
+                idx += 1
+            }
+            if !std.f64.is_finite(r) || r <= 1e-9 {
+                fail LangError.msg("line $line: arc_tube requires r > 0 (got $r)")
+            }
+            if !std.f64.is_finite(rx) || !std.f64.is_finite(rz)
+                || (scalpta.math.abs_f64(rx) <= 1e-9 && scalpta.math.abs_f64(rz) <= 1e-9) {
+                fail LangError.msg("line $line: arc_tube requires non-zero rx or rz (got rx=$rx, rz=$rz)")
+            }
+            if !std.f64.is_finite(a1 - a0) || scalpta.math.abs_f64(a1 - a0) <= 1e-6 {
+                fail LangError.msg("line $line: arc_tube requires non-zero angular span")
+            }
+            let arc_segs = if segs < 4 { 4 } else if segs > 128 { 128 } else { segs }
+            let center = scalpta.math.Vec3.new(cx, cy, cz)
+            scalpta.primitives.make_arc_tube(center, rx, rz, a0, a1, r, arc_segs)
+        }
+        "tube" => {
+            if idx + 3 > toks.len() {
+                fail LangError.msg("line $line: tube requires r x0,y0,z0 x1,y1,z1 ...")
+            }
+            let r = parse_compact_num(toks[idx], line)?
+            idx += 1
+            let pts: Vec<scalpta.math.Vec3> = []
+            while idx < toks.len() && !is_compact_opt(toks[idx]) {
+                pts.push(parse_compact_triple(toks[idx], line)?)
+                idx += 1
+            }
+            if !std.f64.is_finite(r) || r <= 1e-9 {
+                fail LangError.msg("line $line: tube requires radius > 0 (got $r)")
+            }
+            if pts.len() < 2 {
+                fail LangError.msg("line $line: tube requires at least 2 path points")
+            }
+            if pts.len() > 256 {
+                fail LangError.msg("line $line: tube path exceeds maximum of 256 points")
+            }
+            let reach = r * 1e-6
+            let reach_sq = reach * reach
+            let path: Vec<scalpta.math.Vec3> = []
+            for p in pts {
+                if path.is_empty() || path[path.len() - 1].sub(p).len_sq() > reach_sq {
+                    path.push(p)
+                }
+            }
+            let closed_path = false
+            if path.len() >= 3 && path[0].sub(path[path.len() - 1]).len_sq() <= reach_sq {
+                let _ = try path.pop()
+                closed_path = true
+            }
+            let needed: u64 = if closed_path { 3 } else { 2 }
+            if path.len() < needed {
+                fail LangError.msg("line $line: tube: path needs at least $needed distinct points (got ${path.len()})")
+            }
+            scalpta.primitives.make_tube(path, r, 12)
+        }
+        "ext2" => {
+            if idx + 5 > toks.len() {
+                fail LangError.msg("line $line: ext2 requires z0 z1 x0,y0 x1,y1 x2,y2 ...")
+            }
+            let z0 = parse_compact_num(toks[idx], line)?
+            let z1 = parse_compact_num(toks[idx + 1], line)?
+            idx += 2
+            let pts: Vec<scalpta.math.Vec2> = []
+            while idx < toks.len() && !is_compact_opt(toks[idx]) {
+                pts.push(parse_compact_pair(toks[idx], line)?)
+                idx += 1
+            }
+            if pts.len() < 3 {
+                fail LangError.msg("line $line: extrude_2d requires at least 3 2D points")
+            }
+            if !std.f64.is_finite(z0) || !std.f64.is_finite(z1)
+                || scalpta.math.abs_f64(z1 - z0) <= 1e-9 {
+                fail LangError.msg("line $line: extrude_2d requires |z1 - z0| > 0 (got z0=$z0, z1=$z1)")
+            }
+            let area2: f64 = 0.0
+            let i: u64 = 0
+            while i < pts.len() {
+                let a = pts[i]
+                let b = pts[(i + 1) % pts.len()]
+                area2 += a.x * b.y - b.x * a.y
+                i += 1
+            }
+            if !std.f64.is_finite(area2) || scalpta.math.abs_f64(area2) <= 1e-12 {
+                fail LangError.msg("line $line: extrude_2d requires non-degenerate 2D polygon with positive area")
+            }
+            let holes: Vec<Vec<scalpta.math.Vec2>> = []
+            scalpta.primitives.make_extrude2d(pts, z0, z1, holes)
+        }
+        _ => fail LangError.msg("line $line: unknown primitive '$kind'")
     }
+
+    let placements: Vec<scalpta.math.Vec3> = []
+    let z0_opt: Option<f64> = .None
+    let rot_opt: Option<scalpta.math.Vec3> = .None
+    while idx < toks.len() {
+        let opt = toks[idx].clone()
+        match opt {
+            "ax" => {
+                idx += 1
+                if idx >= toks.len() { fail LangError.msg("line $line: ax requires x|y|z") }
+                let axo = compact_axis_byte(toks[idx])
+                if axo is .Some(a) {
+                    axis = a
+                } else {
+                    let bad = toks[idx].clone()
+                    fail LangError.msg("line $line: ax: invalid axis '$bad' (usage: ax x|y|z)")
+                }
+                idx += 1
+            }
+            "rot" => {
+                if idx + 4 > toks.len() { fail LangError.msg("line $line: rot requires rx ry rz") }
+                let rx = parse_compact_num(toks[idx + 1], line)?
+                let ry = parse_compact_num(toks[idx + 2], line)?
+                let rz = parse_compact_num(toks[idx + 3], line)?
+                rot_opt = .Some(scalpta.math.Vec3.new(rx, ry, rz))
+                idx += 4
+            }
+            "z0" => {
+                if idx + 2 > toks.len() { fail LangError.msg("line $line: z0 requires value") }
+                z0_opt = .Some(parse_compact_num(toks[idx + 1], line)?)
+                idx += 2
+            }
+            "@" => {
+                idx += 1
+                let rest = ""
+                let j = idx
+                while j < toks.len() {
+                    if j > idx { rest.push(" ") }
+                    rest.push(toks[j])
+                    j += 1
+                }
+                idx = toks.len()
+                for group in rest.split(",") {
+                    let g = split_compact_tokens(group)
+                    if g.is_empty() { continue }
+                    if g.len() != 3 {
+                        fail LangError.msg("line $line: '@' placement expects 'x y z', got '$group'")
+                    }
+                    placements.push(scalpta.math.Vec3.new(
+                        parse_compact_num(g[0], line)?
+                        parse_compact_num(g[1], line)?
+                        parse_compact_num(g[2], line)?
+                    ))
+                }
+            }
+            _ => fail LangError.msg("line $line: unexpected trailing token '$opt'")
+        }
+    }
+
+    mesh.set_op_id(op_id)
+    if axis == 'x' {
+        mesh.rotate_euler_deg(0.0, 90.0, 0.0)
+    } else if axis == 'y' {
+        mesh.rotate_euler_deg(90.0, 0.0, 0.0)
+    }
+    if rot_opt is .Some(r) {
+        mesh.rotate_euler_deg(r.x, r.y, r.z)
+    }
+    if z0_opt is .Some(z) {
+        let bb = mesh.aabb()
+        if bb.is_valid() {
+            mesh.translate(0.0, 0.0, z - bb.min.z)
+        }
+    }
+    if placements.is_empty() {
+        placements.push(scalpta.math.Vec3.zero())
+    }
+    (mesh, idx, placements)
 }
 
 /// Evaluate Scalpta-DSL (`compact`) statements directly against `sc`.
 pub fn eval_compact_inner(mut sc: scalpta.scene.Scene, src: str) fails { LangError } {
-    let lines = src.lines()
+    let body: str = if src.len() >= 3 && src.byte(0) == 0xef && src.byte(1) == 0xbb && src.byte(2) == 0xbf {
+        src[3..].clone()
+    } else {
+        src.clone()
+    }
+    let lines = body.lines()
+    let stmts: u64 = 0
     for li in 0..lines.len() {
-        let toks = split_compact_tokens(lines[li])
+        let line = li + 1
+        let stripped = strip_compact_comment(lines[li]).trim()
+        if stripped.is_empty() { continue }
+        stmts += 1
+        if stmts > 4096 {
+            fail LangError.msg("script exceeds maximum statement limit (4096). Batch placements with '@' or split across multiple eval calls")
+        }
+        let normalized = stripped.replace(" ,", ",").replace(", ", " , ")
+        let toks = split_compact_tokens(normalized)
         if toks.is_empty() { continue }
-        let cmd = scalpta.units.to_ascii_lower(toks[0])
-        match cmd {
-            "units" | "unit" => {
-                if toks.len() < 2 { fail LangError.msg("line ${li + 1}: units requires name") }
-                let u = scalpta.units.Unit.parse(toks[1]) catch {
-                    e => fail LangError.msg("line ${li + 1}: unknown unit '${e.raw}'")
-                }
-                sc.unit = u
+        let cmd = toks[0].clone()
+
+        let fixed_max: Option<u64> = match cmd {
+            "undo" => .Some(1)
+            "del" => .Some(2)
+            "ckpt" => .Some(2)
+            "rb" => .Some(2)
+            "units" => .Some(2)
+            "subdiv" => .Some(3)
+            "z0" => .Some(3)
+            "mir" => .Some(3)
+            "shl" => .Some(4)
+            "ext" => .Some(4)
+            "bev" => .Some(5)
+            "ins" => .Some(5)
+            "mov" => .Some(5)
+            "rot" => .Some(5)
+            "scl" => .Some(5)
+            _ => .None
+        }
+        if fixed_max is .Some(max) {
+            let usage = match cmd {
+                "undo" => "undo"
+                "del" => "del ID"
+                "ckpt" => "ckpt ID"
+                "rb" => "rb ID"
+                "units" => "units m|cm|mm|um|in|ft"
+                "subdiv" => "subdiv ID n"
+                "z0" => "z0 ID z"
+                "mir" => "mir ID x|y|z"
+                "shl" => "shl ID t [open|closed]"
+                "ext" => "ext ID face_sel d"
+                "bev" => "bev ID edge_sel w [segs]"
+                "ins" => "ins ID face_sel a [d]"
+                "mov" => "mov ID dx dy dz"
+                "rot" => "rot ID rx ry rz"
+                _ => "scl ID sx sy sz"
             }
-            "new" => {
-                if toks.len() < 3 { fail LangError.msg("line ${li + 1}: new requires <name> <prim> ...") }
-                let name = toks[1]
-                let (m, after) = build_compact_prim(toks, 2)?
-                let op_id = sc.next_op()
-                m.set_op_id(op_id)
-                if after + 3 < toks.len() && toks[after] == "@" {
-                    let dx = parse_num(toks[after + 1])?
-                    let dy = parse_num(toks[after + 2])?
-                    let dz = parse_num(toks[after + 3])?
-                    m.translate(dx, dy, dz)
+            if toks.len() > max {
+                fail LangError.msg("line $line: $cmd: unexpected trailing token '${toks[max]}' (usage: $usage)")
+            }
+            if cmd == "shl" && toks.len() >= 4 {
+                let mode = toks[3].clone()
+                if mode != "open" && mode != "closed" {
+                    fail LangError.msg("line $line: shl: expected open or closed, got '$mode' (usage: $usage)")
                 }
-                sc.set_part(name, move m)
+            }
+            if cmd == "mir" && toks.len() >= 3 {
+                let ax = toks[2].clone()
+                if ax != "x" && ax != "y" && ax != "z" {
+                    fail LangError.msg("line $line: mir: invalid axis '$ax' (usage: $usage)")
+                }
+            }
+        }
+        if cmd == "bev" || cmd == "subdiv" {
+            let at: u64 = if cmd == "bev" { 4 } else { 2 }
+            let what = if cmd == "bev" { "segs" } else { "n" }
+            if toks.len() > at {
+                let count = toks[at].clone()
+                let v = parse_compact_num(count, line)?
+                if !(v >= 0.0 && v <= 1024.0 && std.f64.round(v) == v) {
+                    fail LangError.msg("line $line: $cmd: $what must be a whole number >= 0 and <= 1024, got '$count'")
+                }
+            }
+        }
+
+        match cmd {
+            "new" => {
+                if toks.len() < 3 { fail LangError.msg("line $line: new requires ID prim...") }
+                let id = toks[1].clone()
+                let (mesh, _after, placements) = parse_compact_prim(mut sc, toks, 2, line)?
+                let p0 = placements[0]
+                if p0.len_sq() > 1e-12 {
+                    mesh.translate(p0.x, p0.y, p0.z)
+                }
+                sc.set_part(id, move mesh)
             }
             "add" | "sub" | "int" => {
-                if toks.len() < 3 { fail LangError.msg("line ${li + 1}: $cmd requires <target> <tool>") }
-                let target_name = toks[1]
-                let base = sc.get_part(target_name) catch { e => fail LangError.from_scene(e) }
-                let (tool, after) = if sc.parts.contains(toks[2]) {
-                    (sc.get_part(toks[2]) catch { e => fail LangError.from_scene(e) }, 3u64)
+                if toks.len() < 3 {
+                    fail LangError.msg("line $line: $cmd requires TARGET (PART | prim...)")
+                }
+                let target = toks[1].clone()
+                let op_kind: scalpta.boolean.BoolOp = if cmd == "add" {
+                    .Union
+                } else if cmd == "sub" {
+                    .Difference
                 } else {
-                    build_compact_prim(toks, 2)?
+                    .Intersection
                 }
-                if after + 3 < toks.len() && toks[after] == "@" {
-                    let dx = parse_num(toks[after + 1])?
-                    let dy = parse_num(toks[after + 2])?
-                    let dz = parse_num(toks[after + 3])?
-                    tool.translate(dx, dy, dz)
+                if is_compact_prim_kw(toks[2]) {
+                    let (prim_mesh, _after, placements) = parse_compact_prim(mut sc, toks, 2, line)?
+                    let cur = sc.get_part(target) catch {
+                        e => fail LangError.msg("line $line: ${e.message}")
+                    }
+                    for p in placements {
+                        let inst = prim_mesh.clone()
+                        if p.len_sq() > 1e-12 {
+                            inst.translate(p.x, p.y, p.z)
+                        }
+                        let op_id = sc.next_op()
+                        let res = scalpta.boolean.boolean_op(cur, inst, op_kind, op_id)
+                        let approx = res.approximate
+                        let shift = res.max_shift
+                        let out = res.mesh
+                        if approx {
+                            sc.boolean_approximate = true
+                            if shift > sc.max_boolean_shift { sc.max_boolean_shift = shift }
+                        }
+                        cur = out
+                    }
+                    sc.set_part(target, move cur)
+                } else {
+                    let other = toks[2].clone()
+                    let base = sc.get_part(target) catch {
+                        e => fail LangError.msg("line $line: ${e.message}")
+                    }
+                    let tool = sc.get_part(other) catch {
+                        e => fail LangError.msg("line $line: ${e.message}")
+                    }
+                    let op_id = sc.next_op()
+                    let res = scalpta.boolean.boolean_op(base, tool, op_kind, op_id)
+                    let approx = res.approximate
+                    let shift = res.max_shift
+                    let out = res.mesh
+                    if approx {
+                        sc.boolean_approximate = true
+                        if shift > sc.max_boolean_shift { sc.max_boolean_shift = shift }
+                    }
+                    sc.set_part(target, move out)
+                    if other != target {
+                        sc.delete_part(other)
+                    }
                 }
-                let op: scalpta.boolean.BoolOp = if cmd == "add" { .Union } else if cmd == "sub" { .Difference } else { .Intersection }
-                let op_id = sc.next_op()
-                let res = scalpta.boolean.boolean_op(base, tool, op, op_id)
-                if res.approximate {
-                    sc.boolean_approximate = true
-                    if res.max_shift > sc.max_boolean_shift { sc.max_boolean_shift = res.max_shift }
-                }
-                sc.set_part(target_name, move res.mesh)
             }
             "bev" => {
-                if toks.len() < 4 { fail LangError.msg("line ${li + 1}: bev requires <target> <edges> <w>") }
-                let m = sc.get_part(toks[1]) catch { e => fail LangError.from_scene(e) }
-                let sel = scalpta.selector.parse_edge_selector(toks[2]) catch { e => fail LangError.msg(e.message) }
-                let w = parse_num(toks[3])?
-                let segs: u64 = if toks.len() >= 5 {
-                    let parsed: Option<u64> = try std.num.parse_u64(toks[4])
-                    parsed ?? 1
-                } else { 1 }
+                if toks.len() < 4 { fail LangError.msg("line $line: bev requires ID edge_sel width [segs]") }
+                let target = toks[1].clone()
+                let m = sc.get_part(target) catch {
+                    e => fail LangError.msg("line $line: ${e.message}")
+                }
+                let sel = scalpta.selector.parse_edge_selector(toks[2]) catch {
+                    e => fail LangError.msg("line $line: ${e.message}")
+                }
+                let w = parse_compact_num(toks[3], line)?
+                let segs: u64 = 1
+                if toks.len() > 4 {
+                    segs = parse_compact_num(toks[4], line)?.to_u64()
+                }
                 let op_id = sc.next_op()
-                sc.set_part(toks[1], scalpta.ops.bevel_edges(m, sel, w, segs, op_id))
+                sc.set_part(target, scalpta.ops.bevel_edges(m, sel, w, segs, op_id))
             }
             "shl" => {
-                if toks.len() < 3 { fail LangError.msg("line ${li + 1}: shl requires <target> <t>") }
-                let m = sc.get_part(toks[1]) catch { e => fail LangError.from_scene(e) }
-                let t = parse_num(toks[2])?
-                let open_top = if toks.len() >= 4 { scalpta.units.to_ascii_lower(toks[3]) != "closed" } else { true }
+                if toks.len() < 3 { fail LangError.msg("line $line: shl requires ID thickness [open|closed]") }
+                let target = toks[1].clone()
+                let m = sc.get_part(target) catch {
+                    e => fail LangError.msg("line $line: ${e.message}")
+                }
+                let t = parse_compact_num(toks[2], line)?
+                let open_top = if toks.len() >= 4 { toks[3] != "closed" } else { true }
                 let op_id = sc.next_op()
-                sc.set_part(toks[1], scalpta.ops.shell_mesh(m, t, open_top, op_id))
+                sc.set_part(target, scalpta.ops.shell_mesh(m, t, open_top, op_id))
             }
             "ext" => {
-                if toks.len() < 4 { fail LangError.msg("line ${li + 1}: ext requires <target> <faces> <d>") }
-                let m = sc.get_part(toks[1]) catch { e => fail LangError.from_scene(e) }
-                let sel = scalpta.selector.parse_face_selector(toks[2]) catch { e => fail LangError.msg(e.message) }
-                let d = parse_num(toks[3])?
+                if toks.len() < 4 { fail LangError.msg("line $line: ext requires ID face_sel dist") }
+                let target = toks[1].clone()
+                let m = sc.get_part(target) catch {
+                    e => fail LangError.msg("line $line: ${e.message}")
+                }
+                let sel = scalpta.selector.parse_face_selector(toks[2]) catch {
+                    e => fail LangError.msg("line $line: ${e.message}")
+                }
+                let dist = parse_compact_num(toks[3], line)?
                 let op_id = sc.next_op()
-                sc.set_part(toks[1], scalpta.ops.extrude_faces(m, sel, d, op_id))
+                sc.set_part(target, scalpta.ops.extrude_faces(m, sel, dist, op_id))
             }
             "ins" => {
-                if toks.len() < 4 { fail LangError.msg("line ${li + 1}: ins requires <target> <faces> <amt> [depth]") }
-                let m = sc.get_part(toks[1]) catch { e => fail LangError.from_scene(e) }
-                let sel = scalpta.selector.parse_face_selector(toks[2]) catch { e => fail LangError.msg(e.message) }
-                let amt = parse_num(toks[3])?
-                let depth = if toks.len() >= 5 { parse_num(toks[4])? } else { 0.0 }
+                if toks.len() < 4 { fail LangError.msg("line $line: ins requires ID face_sel amt [depth]") }
+                let target = toks[1].clone()
+                let m = sc.get_part(target) catch {
+                    e => fail LangError.msg("line $line: ${e.message}")
+                }
+                let sel = scalpta.selector.parse_face_selector(toks[2]) catch {
+                    e => fail LangError.msg("line $line: ${e.message}")
+                }
+                let amt = parse_compact_num(toks[3], line)?
+                let depth: f64 = if toks.len() > 4 { parse_compact_num(toks[4], line)? } else { 0.0 }
                 let op_id = sc.next_op()
-                sc.set_part(toks[1], scalpta.ops.inset_faces(m, sel, amt, depth, op_id))
+                sc.set_part(target, scalpta.ops.inset_faces(m, sel, amt, depth, op_id))
             }
             "subdiv" => {
-                if toks.len() < 2 { fail LangError.msg("line ${li + 1}: subdiv requires <target>") }
-                let m = sc.get_part(toks[1]) catch { e => fail LangError.from_scene(e) }
-                let lvls: u64 = if toks.len() >= 3 {
-                    let parsed: Option<u64> = try std.num.parse_u64(toks[2])
-                    parsed ?? 1
-                } else { 1 }
+                if toks.len() < 3 { fail LangError.msg("line $line: subdiv requires ID levels") }
+                let target = toks[1].clone()
+                let m = sc.get_part(target) catch {
+                    e => fail LangError.msg("line $line: ${e.message}")
+                }
+                let lvls = parse_compact_num(toks[2], line)?.to_u64()
+                if lvls > 4 {
+                    sc.warnings.push("subsurf: levels=$lvls clamped to 4 (supported range 0..=4)")
+                }
                 let op_id = sc.next_op()
-                sc.set_part(toks[1], scalpta.ops.subsurf_catmull_clark(m, lvls, false, op_id))
+                sc.set_part(target, scalpta.ops.subsurf_catmull_clark(m, lvls, false, op_id))
             }
             "mov" => {
-                if toks.len() < 5 { fail LangError.msg("line ${li + 1}: mov requires <target> <x> <y> <z>") }
-                let m = sc.get_part(toks[1]) catch { e => fail LangError.from_scene(e) }
-                m.translate(parse_num(toks[2])?, parse_num(toks[3])?, parse_num(toks[4])?)
-                sc.set_part(toks[1], move m)
+                if toks.len() < 5 { fail LangError.msg("line $line: mov requires ID dx dy dz") }
+                let target = toks[1].clone()
+                let m = sc.get_part(target) catch {
+                    e => fail LangError.msg("line $line: ${e.message}")
+                }
+                let dx = parse_compact_num(toks[2], line)?
+                let dy = parse_compact_num(toks[3], line)?
+                let dz = parse_compact_num(toks[4], line)?
+                m.translate(dx, dy, dz)
+                sc.set_part(target, move m)
             }
             "rot" => {
-                if toks.len() < 5 { fail LangError.msg("line ${li + 1}: rot requires <target> <rx> <ry> <rz>") }
-                let m = sc.get_part(toks[1]) catch { e => fail LangError.from_scene(e) }
-                m.rotate_euler_deg(parse_num(toks[2])?, parse_num(toks[3])?, parse_num(toks[4])?)
-                sc.set_part(toks[1], move m)
+                if toks.len() < 5 { fail LangError.msg("line $line: rot requires ID rx ry rz") }
+                let target = toks[1].clone()
+                let m = sc.get_part(target) catch {
+                    e => fail LangError.msg("line $line: ${e.message}")
+                }
+                let rx = parse_compact_num(toks[2], line)?
+                let ry = parse_compact_num(toks[3], line)?
+                let rz = parse_compact_num(toks[4], line)?
+                m.rotate_euler_deg(rx, ry, rz)
+                sc.set_part(target, move m)
             }
             "scl" => {
-                if toks.len() < 3 { fail LangError.msg("line ${li + 1}: scl requires <target> <sx> [sy sz]") }
-                let m = sc.get_part(toks[1]) catch { e => fail LangError.from_scene(e) }
-                let sx = parse_num(toks[2])?
-                let sy = if toks.len() >= 4 { parse_num(toks[3])? } else { sx }
-                let sz = if toks.len() >= 5 { parse_num(toks[4])? } else { sx }
+                if toks.len() < 5 { fail LangError.msg("line $line: scl requires ID sx sy sz") }
+                let target = toks[1].clone()
+                let m = sc.get_part(target) catch {
+                    e => fail LangError.msg("line $line: ${e.message}")
+                }
+                let sx = parse_compact_num(toks[2], line)?
+                let sy = parse_compact_num(toks[3], line)?
+                let sz = parse_compact_num(toks[4], line)?
+                if !std.f64.is_finite(sx) || !std.f64.is_finite(sy) || !std.f64.is_finite(sz)
+                    || scalpta.math.abs_f64(sx) <= 1e-9 || scalpta.math.abs_f64(sy) <= 1e-9
+                    || scalpta.math.abs_f64(sz) <= 1e-9 {
+                    fail LangError.msg("line $line: scale requires non-zero finite axes (sx=$sx, sy=$sy, sz=$sz)")
+                }
                 m.scale_xyz(sx, sy, sz)
-                sc.set_part(toks[1], move m)
+                sc.set_part(target, move m)
             }
             "z0" => {
-                if toks.len() < 2 { fail LangError.msg("line ${li + 1}: z0 requires <target> [z]") }
-                let m = sc.get_part(toks[1]) catch { e => fail LangError.from_scene(e) }
-                let z = if toks.len() >= 3 { parse_num(toks[2])? } else { 0.0 }
+                if toks.len() < 3 { fail LangError.msg("line $line: z0 requires ID z") }
+                let target = toks[1].clone()
+                let m = sc.get_part(target) catch {
+                    e => fail LangError.msg("line $line: ${e.message}")
+                }
+                let z = parse_compact_num(toks[2], line)?
                 scalpta.ops.align_z0(mut m, z)
-                sc.set_part(toks[1], move m)
+                sc.set_part(target, move m)
             }
             "mir" => {
-                if toks.len() < 3 { fail LangError.msg("line ${li + 1}: mir requires <target> <x|y|z>") }
-                let m = sc.get_part(toks[1]) catch { e => fail LangError.from_scene(e) }
-                let ax = scalpta.units.to_ascii_lower(toks[2]).byte(0)
+                if toks.len() < 3 { fail LangError.msg("line $line: mir requires ID x|y|z") }
+                let target = toks[1].clone()
+                let m = sc.get_part(target) catch {
+                    e => fail LangError.msg("line $line: ${e.message}")
+                }
+                let ax = toks[2].byte(0)
                 let op_id = sc.next_op()
-                sc.set_part(toks[1], scalpta.ops.mirror_mesh(m, ax, true, false, op_id))
+                sc.set_part(target, scalpta.ops.mirror_mesh(m, ax, true, false, op_id))
             }
             "del" => {
-                if toks.len() >= 2 { sc.delete_part(toks[1]) }
+                if toks.len() < 2 { fail LangError.msg("line $line: del requires ID") }
+                let name = toks[1].clone()
+                if !sc.parts.contains(name) {
+                    fail LangError.msg("line $line: unknown part '$name'")
+                }
+                sc.delete_part(name)
             }
             "ckpt" => {
-                if toks.len() >= 2 { sc.checkpoint(toks[1]) }
+                if toks.len() < 2 { fail LangError.msg("line $line: ckpt requires TAG") }
+                sc.checkpoint(toks[1].clone())
             }
             "rb" => {
-                if toks.len() >= 2 {
-                    sc.rollback(toks[1]) catch { e => fail LangError.from_scene(e) }
+                if toks.len() < 2 { fail LangError.msg("line $line: rb requires TAG") }
+                sc.rollback(toks[1].clone()) catch {
+                    e => fail LangError.msg("line $line: ${e.message}")
                 }
             }
             "undo" => {
-                sc.undo() catch { e => fail LangError.from_scene(e) }
+                sc.undo() catch {
+                    e => {
+                        if e.message == "nothing to undo" {
+                            fail LangError.msg("line $line: nothing to undo. Undo reverts a whole earlier eval. Within this script, use ckpt x before editing and rb x to restore it.")
+                        }
+                        fail LangError.msg("line $line: ${e.message}")
+                    }
+                }
             }
-            _ => fail LangError.msg("line ${li + 1}: unknown compact command '$cmd'")
+            "units" => {
+                if toks.len() < 2 {
+                    fail LangError.msg("line $line: units requires NAME (m, cm, mm, um, in, ft)")
+                }
+                let u = scalpta.units.Unit.parse(toks[1]) catch {
+                    e => fail LangError.msg("line $line: unknown unit '${e.raw}'")
+                }
+                sc.unit = u
+            }
+            other if is_compact_prim_kw(other) => {
+                if toks.len() < 2 { fail LangError.msg("line $line: $other requires ID ...") }
+                let id = toks[1].clone()
+                let reordered: Vec<str> = [other.clone()]
+                for i in 2..toks.len() {
+                    reordered.push(toks[i].clone())
+                }
+                let (mesh, _after, placements) = parse_compact_prim(mut sc, reordered, 0, line)?
+                let p0 = placements[0]
+                if p0.len_sq() > 1e-12 {
+                    mesh.translate(p0.x, p0.y, p0.z)
+                }
+                sc.set_part(id, move mesh)
+            }
+            _ => fail LangError.msg("line $line: unknown command '$cmd' (accepted: new, add, sub, int, bev, shl, ext, ins, subdiv, mov, rot, scl, z0, mir, del, ckpt, rb, undo, units)")
         }
     }
 }

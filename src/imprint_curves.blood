@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace scalpta.lang
+
+// Cancel shared edges of the highest planar cap, then follow each remaining
+// directed boundary once. This also recovers holes in triangulated caps.
+priv fn cap_curves(mesh: scalpta.mesh.PolyMesh, mut curves: Vec<scalpta.ops.ImprintCurve>) fails { LangError } {
+    let bb = mesh.aabb()
+    let eps = std.f64.max(1e-9,bb.diag()*1e-7)
+    let edges: Set<(u64,u64)> = Set.new()
+    for face in mesh.faces {
+        let cap = true
+        for i in face.verts {
+            if bb.max.z - mesh.verts[i].z > eps { cap = false; break }
+        }
+        if !cap { continue }
+        for i in 0..face.verts.len() {
+            let a = face.verts[i]
+            let b = face.verts[(i+1)%face.verts.len()]
+            if !edges.remove((b,a)) { let _ = edges.insert((a,b)) }
+        }
+    }
+    let next: Map<u64,u64> = Map.new()
+    for edge in edges.items_view() {
+        if next.contains(edge.0) { fail LangError.msg("imprint: branching cap boundary") }
+        next.insert(edge.0,edge.1)
+    }
+    if next.is_empty() { fail LangError.msg("imprint: mesh has no flat top cap") }
+    while !next.is_empty() {
+        let start = next.keys_view()[0]
+        let at = start
+        let pts: Vec<scalpta.math.Vec3> = []
+        loop {
+            let .Some(to) = next.remove(at) else { fail LangError.msg("imprint: broken cap boundary") }
+            pts.push(mesh.verts[at])
+            at = to
+            if at == start { break }
+        }
+        curves.push(scalpta.ops.ImprintCurve { pts, is_2d: true, closed: true })
+    }
+}
+
+priv fn parse_imprint(cv: Value, explicit_closed: Option<bool>, mut curves: Vec<scalpta.ops.ImprintCurve>, depth: u64) fails { LangError } {
+    if depth > 1 { fail LangError.msg("imprint: expected a list of polylines or meshes") }
+    match cv {
+        .List(items) => {
+            if items.is_empty() { fail LangError.msg("imprint: empty curve list") }
+            let dim: u64 = 0
+            if items[0] is .List(p) && (p.len() == 2 || p.len() == 3) && p[0] is .Num(_) { dim = p.len() }
+            if dim == 0 {
+                for item in items { parse_imprint(item,explicit_closed,mut curves,depth+1)? }
+                return
+            }
+            let pts: Vec<scalpta.math.Vec3> = []
+            for item in items {
+                if item is .List(x) && x.len() == dim { pts.push(val_as_vec3(item)?) }
+                else { fail LangError.msg("imprint: inconsistent point dimensions") }
+            }
+            let repeats = pts.len() >= 3 && pts[0].dist(pts[pts.len()-1]) < 1e-6
+            let closed = explicit_closed ?? (repeats || (dim == 2 && pts.len() >= 3))
+            if closed && repeats { let _ = try pts.pop() }
+            if pts.len() < 2 || (closed && pts.len() < 3) { fail LangError.msg("imprint: too few points") }
+            curves.push(scalpta.ops.ImprintCurve { pts, is_2d: dim == 2, closed })
+        }
+        .Mesh(mesh) => cap_curves(mesh,mut curves)?
+        _ => fail LangError.msg("imprint: expected polyline or mesh")
+    }
+}
+
+test "text and nested imprints preserve volume and leave counter unpainted" {
+    let sc = scalpta.scene.Scene.new()
+    let _ = eval_script(mut sc,.Pipe,"label = box(120,40,10) | imprint(text(\"PART 01\",height=12),faces=top)\nring = box(10,10,2) | imprint([[(-3,-3),(3,-3),(3,3),(-3,3)],[(-1,-1),(1,-1),(1,1),(-1,1)]],faces=top)",.None)?
+    let label = sc.get_part("label")?
+    assert std.f64.abs(scalpta.invariants.compute(label).volume - 48000.0) < 1e-6
+    let ring = sc.get_part("ring")?
+    let area: f64 = 0.0
+    for i in 0..ring.faces.len() { if ring.faces[i].has_tag("imprint") { area += ring.face_area(i) } }
+    assert std.f64.abs(area-32.0) < 1e-6
+}

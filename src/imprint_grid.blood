@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace scalpta.ops
+
+priv fn rectilinear(loop2: Vec<scalpta.math.Vec2>) -> bool {
+    for i in 0..loop2.len() {
+        let d = loop2[i].sub(loop2[(i+1)%loop2.len()])
+        if std.f64.abs(d.x) > 1e-9 && std.f64.abs(d.y) > 1e-9 { return false }
+    }
+    true
+}
+
+priv fn sorted_coordinates(move values: Vec<f64>) -> Vec<f64> {
+    values.sort_by { a,b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let out: Vec<f64> = []
+    for v in values {
+        if out.is_empty() || v-out[out.len()-1] > 1e-8 { out.push(v) }
+    }
+    out
+}
+
+// Bitmap text produces many disjoint rectangles. Partition a rectangular
+// face along their coordinates to avoid bridges between aligned glyph rows.
+priv fn imprint_rectangles(
+    mut out: scalpta.mesh.PolyMesh, face: scalpta.mesh.Face,
+    outer: Vec<scalpta.math.Vec2>, contours: Vec<Vec<scalpta.math.Vec2>>,
+    origin: scalpta.math.Vec3, u: scalpta.math.Vec3, v: scalpta.math.Vec3,
+    tag: str, op: u64
+) -> bool fails { OpError } {
+    if outer.len() != 4 || !rectilinear(outer) { return false }
+    let xx: Vec<f64> = []
+    let yy: Vec<f64> = []
+    let x0 = std.f64.min(outer[0].x,outer[2].x)
+    let x1 = std.f64.max(outer[0].x,outer[2].x)
+    let y0 = std.f64.min(outer[0].y,outer[2].y)
+    let y1 = std.f64.max(outer[0].y,outer[2].y)
+    for path in contours {
+        if !rectilinear(path) { return false }
+        for q in path { xx.push(q.x); yy.push(q.y) }
+    }
+    let inset = std.f64.INFINITY
+    for x in xx { inset = std.f64.min(inset,std.f64.min(x-x0,x1-x)) }
+    for y in yy { inset = std.f64.min(inset,std.f64.min(y-y0,y1-y)) }
+    if inset <= 1e-7 { return false }
+    xx.push(x0+inset*0.5); xx.push(x1-inset*0.5)
+    yy.push(y0+inset*0.5); yy.push(y1-inset*0.5)
+    let xs = sorted_coordinates(move xx)
+    let ys = sorted_coordinates(move yy)
+    let w = xs.len()
+    if w*ys.len() > 250000 { fail OpError.msg("imprint: too many grid cells") }
+    let base = out.verts.len()
+    for y in ys {
+        for x in xs { out.verts.push(origin.add(u.scale(x)).add(v.scale(y))) }
+    }
+    // Connect the inset grid to the original four corners. Each strip
+    // shares one unsplit outer edge with the adjacent untouched face.
+    let corners: Vec<u64> = []
+    for q in [scalpta.math.Vec2.new(x0,y0),scalpta.math.Vec2.new(x1,y0),scalpta.math.Vec2.new(x1,y1),scalpta.math.Vec2.new(x0,y1)] {
+        let p = origin.add(u.scale(q.x)).add(v.scale(q.y))
+        let best = face.verts[0]
+        for i in face.verts { if out.verts[i].dist(p) < out.verts[best].dist(p) { best = i } }
+        corners.push(best)
+    }
+    for side in 0..4 {
+        let row: Vec<u64> = []
+        if side == 0 { for i in 0..w { row.push(base+i) } }
+        if side == 1 { for i in 0..ys.len() { row.push(base+i*w+w-1) } }
+        if side == 2 { for i in 0..w { row.push(base+ys.len()*w-1-i) } }
+        if side == 3 { for i in 0..ys.len() { row.push(base+(ys.len()-1-i)*w) } }
+        row.push(corners[(side+1)%4])
+        for i in 1..row.len() {
+            out.add_face(scalpta.mesh.Face { verts: [corners[side],row[i],row[i-1]], tags: face.tags.clone(), material_id: face.material_id, op_id: op, uvs: [] })
+        }
+    }
+    for j in 1..ys.len() {
+        let y = (ys[j]+ys[j-1])*0.5
+        let crossings: Vec<f64> = []
+        for path in contours {
+            for k in 0..path.len() {
+                let a = path[k]
+                let b = path[(k+1)%path.len()]
+                if (a.y > y) != (b.y > y) { crossings.push(a.x) }
+            }
+        }
+        crossings.sort_by { a,b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        let pos: u64 = 0
+        for i in 1..w {
+            let x = (xs[i]+xs[i-1])*0.5
+            while pos < crossings.len() && crossings[pos] < x { pos += 1 }
+            let idx = base+j*w+i
+            let f = scalpta.mesh.Face { verts: [idx-w-1,idx-w,idx,idx-1], tags: face.tags.clone(), material_id: face.material_id, op_id: op, uvs: [] }
+            if pos%2 == 1 {
+                f.add_tag("imprint")
+                if tag != "imprint" && !tag.is_empty() { f.add_tag(tag) }
+            }
+            out.add_face(move f)
+        }
+    }
+    true
+}

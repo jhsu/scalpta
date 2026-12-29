@@ -1,0 +1,359 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scalpta contributors, 2026-12-28: stdio JSON-RPC 2.0 MCP server for scalpta.cad.
+
+namespace scalpta.cad
+
+priv fn mcp_compact(s: str) -> str {
+    s.replace("\n", " ").replace("\r", " ")
+}
+
+priv fn mcp_args_obj(args_opt: Option<std.json.DocNode>) -> Option<std.json.DocNode> {
+    if args_opt is .Some(a) && a.is_object() { .Some(a) } else { .None }
+}
+
+priv fn mcp_arg_str(args_opt: Option<std.json.DocNode>, key: str) -> Option<str> {
+    if args_opt is .Some(a) && a.is_object() {
+        if a.get(key) is .Some(v) && v.as_str() is .Some(s) { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn mcp_arg_f64(args_opt: Option<std.json.DocNode>, key: str) -> Option<f64> {
+    if args_opt is .Some(a) && a.is_object() {
+        if a.get(key) is .Some(v) && v.as_f64() is .Some(x) { return .Some(x) }
+    }
+    .None
+}
+
+priv fn mcp_arg_bool(args_opt: Option<std.json.DocNode>, key: str, fallback: bool) -> bool {
+    if args_opt is .Some(a) && a.is_object() {
+        if a.get(key) is .Some(v) && v.as_bool() is .Some(x) { return x }
+    }
+    fallback
+}
+
+priv fn mcp_arg_vec3(args_opt: Option<std.json.DocNode>, key: str) -> Option<[f64; 3]> {
+    if args_opt is .Some(a) && a.is_object() {
+        if a.get(key) is .Some(v) && v.is_array() && v.len() == 3 {
+            let x = v.at(0)?.as_f64()?
+            let y = v.at(1)?.as_f64()?
+            let z = v.at(2)?.as_f64()?
+            return .Some([x, y, z])
+        }
+    }
+    .None
+}
+
+priv fn mcp_load_step_bytes(input: str) -> Vec<u8> needs { std.sys.Fs } fails { CadError } {
+    let t = input.trim()
+    if t.starts_with("ISO-10303-21;") {
+        return std.bytes.of_str(t)
+    }
+    let r = load_step_file_bounded(t)?
+    r
+}
+
+priv fn mcp_load_cad_arg(input: str, roots: Vec<str>) -> CadLoaded needs { std.sys.Fs } fails { CadError } {
+    let t = input.trim()
+    if t.is_empty() { fail CadError { message: "empty input", usage: false } }
+    if t.starts_with("ISO-10303-21;") {
+        let raw = std.bytes.of_str(t)
+        let imported = import_step_bytes(raw.view_of())?
+        return CadLoaded { is_scene: true, scene: imported.scene, metas: imported.metas }
+    }
+    if !t.contains("\n") {
+        let exists = std.sys.Fs.exists(t) catch { _ => false }
+        if exists {
+            let r = load_cad_rooted(t,roots)?
+            return r
+        }
+    }
+    let sc = scalpta.scene.Scene.new()
+    sc.strict = false
+    sc.import_roots = roots.clone()
+    sc.script_dir = "."
+    let _ = scalpta.lang.eval_script_fs(mut sc, .Pipe, input, .None) catch {
+        e => fail CadError { message: "sculta-lang evaluation error: ${e.message}", usage: false }
+    }
+    if sc.parts.len() == 0 {
+        fail CadError { message: "Sculta-Pipe script produced no parts", usage: false }
+    }
+    CadLoaded { is_scene: true, scene: sc, metas: [] }
+}
+
+priv fn mcp_load_script(input: str) -> (str, str) needs { std.sys.Fs } fails { CadError } {
+    let t = input.trim()
+    if !t.contains("\n") {
+        let exists = std.sys.Fs.exists(t) catch { _ => false }
+        if exists {
+            let text = std.sys.Fs.read_text(t) catch {
+                _ => fail CadError { message: "failed to read '$t'", usage: false }
+            }
+            return (text, std.path.parent(t) ?? ".")
+        }
+    }
+    (input.clone(), ".")
+}
+
+priv fn cad_mcp_tools_list() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"tools\":[")
+    b.push_str("{\"name\":\"cad_inspect_step\",\"description\":\"Inspect a STEP (.step/.stp) file or inline STEP text: schema, units, assembly hierarchy, AP214 colors, and analytic/NURBS surface counts.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"input\":{\"type\":\"string\"}},\"required\":[\"input\"]}},")
+    b.push_str("{\"name\":\"cad_import_step\",\"description\":\"Import a STEP file into Scalpta geometry and optionally export to .glb/.png/.svg/.3mf/.stl/.obj/.step.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"input\":{\"type\":\"string\"},\"out\":{\"type\":\"string\"},\"view\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"}},\"required\":[\"input\"]}},")
+    b.push_str("{\"name\":\"cad_cnc_check\",\"description\":\"Audit CNC machinability (6 checks) on .sculta/.step/.glb/.obj/.stl or inline Sculta-Pipe.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"input\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"material\":{\"type\":\"string\"},\"min_endmill_radius_mm\":{\"type\":\"number\"},\"scale_to_mm\":{\"type\":\"number\"}},\"required\":[\"input\"]}},")
+    b.push_str("{\"name\":\"cad_iso_fit\",\"description\":\"Compute an ISO 286 hole/shaft fit or look up metric fastener dimensions.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"nominal_mm\":{\"type\":\"number\"},\"hole\":{\"type\":\"string\"},\"shaft\":{\"type\":\"string\"},\"fastener\":{\"type\":\"string\"}}}},")
+    b.push_str("{\"name\":\"cad_params\",\"description\":\"Extract slider parameter schema, apply bounded overrides, and optionally evaluate/export geometry.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"input\":{\"type\":\"string\"},\"overrides\":{\"type\":\"object\"},\"enforce_bounds\":{\"type\":\"boolean\"},\"out\":{\"type\":\"string\"},\"view\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"}},\"required\":[\"input\"]}},")
+    b.push_str("{\"name\":\"cad_probe\",\"description\":\"Probe the closest analytic surface to a 3D point or verify Named Spot anchors.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"input\":{\"type\":\"string\"},\"point\":{\"type\":\"array\"},\"part\":{\"type\":\"string\"},\"anchors\":{\"type\":\"array\"}},\"required\":[\"input\"]}},")
+    b.push_str("{\"name\":\"cad_solve_sketch\",\"description\":\"Solve a dimensioned 2D parametric sketch.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"entities\":{\"type\":\"array\"},\"constraints\":{\"type\":\"array\"}},\"required\":[\"entities\",\"constraints\"]}},")
+    b.push_str("{\"name\":\"cad_resolve_workplane\",\"description\":\"Resolve persistent face-attached workplane references against a scene.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"input\":{\"type\":\"string\"},\"references\":{\"type\":\"array\"}},\"required\":[\"input\",\"references\"]}}")
+    b.push_str("]}")
+    b.to_str() ?? "{}"
+}
+
+priv fn mcp_tool_ok(text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"isError\":false,\"content\":[{\"type\":\"text\",\"text\":")
+    b.push_str(jstr(text))
+    b.push_str("}]}")
+    b.to_str() ?? "{}"
+}
+
+priv fn mcp_tool_err(msg: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":")
+    b.push_str(jstr(msg))
+    b.push_str("}]}")
+    b.to_str() ?? "{}"
+}
+
+priv fn cad_mcp_call(name: str, args_opt: Option<std.json.DocNode>, roots: Vec<str>) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let res = cad_mcp_call_result(name, args_opt,roots) catch {
+        e => return mcp_tool_err("error: ${e.message}")
+    }
+    mcp_tool_ok(res)
+}
+
+priv fn cad_mcp_call_result(name: str, args_opt: Option<std.json.DocNode>, roots: Vec<str>) -> str needs { std.sys.Fs } fails { CadError } {
+    for key in ["input","out"] {
+        if mcp_arg_str(args_opt,key) is .Some(value) && !roots.is_empty() {
+            let path = if key == "input" { value.trim() } else { value.clone() }
+            if key == "input" && (path.starts_with("ISO-10303-21;") || (name != "cad_inspect_step" && name != "cad_import_step" && (path.contains("\n") || path.contains("=") || path.contains("(")) && !(std.sys.Fs.exists(path) ?? false))) { continue }
+            let abs = if std.path.OsPath.from_str(path).is_absolute() { path.clone() } else { std.path.join(std.path.resolve(".") ?? ".",path) }
+            if scalpta.mcp.check_path_allowed(roots,abs) is .Some(err) { fail CadError { message: err, usage: false } }
+        }
+    }
+    match name {
+        "cad_inspect_step" => {
+            let input = mcp_arg_str(args_opt, "input") ?? fail CadError { message: "missing required string argument 'input'", usage: true }
+            let raw = mcp_load_step_bytes(input)?
+            let summary = inspect_step_bytes(raw.view_of())?
+            mcp_compact(step_summary_json(summary))
+        }
+        "cad_import_step" => {
+            let input = mcp_arg_str(args_opt, "input") ?? fail CadError { message: "missing required string argument 'input'", usage: true }
+            let raw = mcp_load_step_bytes(input)?
+            let imported = import_step_bytes(raw.view_of())?
+            let out_opt = mcp_arg_str(args_opt, "out")
+            let view = mcp_arg_str(args_opt, "view") ?? "iso"
+            let size = mcp_arg_u64(args_opt, "size", 512)
+            let exported: Option<(str, u64)> = .None
+            if out_opt is .Some(outp) {
+                let written = export_scene_to_path(imported.scene, outp, view, size)?
+                exported = .Some((outp.clone(), written))
+            }
+            mcp_compact(imported.report_json(exported))
+        }
+        "cad_cnc_check" => {
+            let input = mcp_arg_str(args_opt, "input") ?? fail CadError { message: "missing required string argument 'input'", usage: true }
+            let opts = CncOptions {}
+            if mcp_arg_str(args_opt, "machine") is .Some(ms) { opts.machine = CncMachine.parse(ms)? }
+            if mcp_arg_str(args_opt, "material") is .Some(ms) { opts.material = CncMaterial.parse(ms)? }
+            if mcp_arg_f64(args_opt, "min_endmill_radius_mm") is .Some(r) { opts.min_endmill_radius_mm = r }
+            if mcp_arg_f64(args_opt, "scale_to_mm") is .Some(s) { opts.scale_to_mm = s }
+            let loaded = mcp_load_cad_arg(input,roots)?
+            let reports: Vec<CncReport> = []
+            if loaded.is_scene {
+                reports = audit_cnc_scene_with_metas(loaded.scene, loaded.metas, opts)?
+            } else {
+                let mesh = loaded.scene.get_part("part") catch {
+                    _ => fail CadError { message: "mesh not found", usage: false }
+                }
+                reports.push(audit_cnc_mesh("part", mesh, opts)?)
+            }
+            mcp_compact(cnc_parts_json(reports))
+        }
+        "cad_iso_fit" => {
+            if mcp_arg_str(args_opt, "fastener") is .Some(fastener) {
+                if fastener.trim() == "all" {
+                    let b = std.bytes.Bytes.new()
+                    b.push_str("{\"fasteners\": ")
+                    b.push_str(hardware_list_json())
+                    b.push_str("}")
+                    return b.to_str() ?? "{}"
+                }
+                let spec = lookup_metric_fastener(fastener)?
+                return hardware_json(spec)
+            }
+            let nominal = mcp_arg_f64(args_opt, "nominal_mm") ?? fail CadError { message: "provide either 'fastener' or ('nominal_mm', 'hole', 'shaft')", usage: true }
+            let hole = mcp_arg_str(args_opt, "hole") ?? fail CadError { message: "missing required string argument 'hole'", usage: true }
+            let shaft = mcp_arg_str(args_opt, "shaft") ?? fail CadError { message: "missing required string argument 'shaft'", usage: true }
+            let fit = compute_iso_fit(nominal, hole, shaft)?
+            mcp_compact(fit_json(fit))
+        }
+        "cad_params" => {
+            let input = mcp_arg_str(args_opt, "input") ?? fail CadError { message: "missing required string argument 'input'", usage: true }
+            let (script, dir) = mcp_load_script(input)?
+            let baseline = extract_params(script)
+            let overrides: Map<str, f64> = Map.new()
+            if args_opt is .Some(obj) && obj.get("overrides") is .Some(values) {
+                if !values.is_object() { fail CadError { message: "expected overrides object", usage: true } }
+                let it = values.fields()
+                while it.next(values) is .Some(field) {
+                    let key = field.key_str()
+                    let .Some(num) = mcp_arg_f64(.Some(values),key) else { fail CadError { message: "invalid override '$key'", usage: true } }
+                    overrides.insert(key.clone(),num)
+                }
+            }
+            let enforce_bounds = mcp_arg_bool(args_opt, "enforce_bounds", true)
+            let out_opt = mcp_arg_str(args_opt, "out")
+            if overrides.len() == 0 && out_opt is .None {
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"schema\": ")
+                b.push_str(param_schema_json(baseline))
+                b.push_str(", \"deltas\": []}")
+                return b.to_str() ?? "{}"
+            }
+            let deltas = diff_params(baseline.clone(), overrides.clone())
+            let eval_res = eval_rooted_params(script, overrides, enforce_bounds, false, dir,roots)?
+            let exported: Option<(str, u64)> = .None
+            if out_opt is .Some(outp) {
+                let view = mcp_arg_str(args_opt, "view") ?? "iso"
+                let size = mcp_arg_u64(args_opt, "size", 512)
+                let written = export_scene_to_path(eval_res.scene, outp, view, size)?
+                exported = .Some((outp.clone(), written))
+            }
+            let b = std.bytes.Bytes.new()
+            b.push_str("{\"schema\": ")
+            b.push_str(param_schema_json(eval_res.schema.clone()))
+            b.push_str(", \"deltas\": ")
+            b.push_str(param_deltas_json(deltas))
+            b.push_str(", \"parts\": ")
+            b.push_str(obs_names_json(eval_res.scene))
+            b.push_str(", \"exported\": ")
+            if exported is .Some(ex) {
+                b.push_str("{\"out\": ")
+                b.push_str(jstr(ex.0))
+                b.push_str(", \"bytes\": ${ex.1}}")
+            } else { b.push_str("null") }
+            b.push_str("}")
+            b.to_str() ?? "{}"
+        }
+        "cad_probe" => {
+            let input = mcp_arg_str(args_opt, "input") ?? fail CadError { message: "missing required string argument 'input'", usage: true }
+            let loaded = mcp_load_cad_arg(input,roots)?
+            if args_opt is .Some(a) && a.get("anchors") is .Some(arr) { return anchor_report(loaded.scene,args_opt,arr)? }
+            let pt = mcp_arg_vec3(args_opt, "point") ?? fail CadError { message: "provide either 'point': [x,y,z] or 'anchors': [...]", usage: true }
+            let part = mcp_arg_str(args_opt, "part")
+            let hit = if loaded.is_scene {
+                probe_scene_surface_with_metas(loaded.scene, loaded.metas, pt, part)?
+            } else {
+                let pname = part ?? "part"
+                let mesh = loaded.scene.get_part("part") catch {
+                    _ => fail CadError { message: "mesh not found", usage: false }
+                }
+                probe_mesh_surface_with_meta(pname, mesh, pt, CadPartMeta.empty())?
+            }
+            mcp_compact(probe_result_json(hit))
+        }
+        "cad_solve_sketch" => {
+            solve_dimensions(args_opt)?
+        }
+        "cad_resolve_workplane" => {
+            resolve_frames(args_opt,roots)?
+        }
+        other => fail CadError { message: "unknown tool '$other'", usage: true }
+    }
+}
+
+priv fn mcp_arg_u64(args_opt: Option<std.json.DocNode>, key: str, fallback: u64) -> u64 {
+    if args_opt is .Some(a) && a.is_object() {
+        if a.get(key) is .Some(v) && v.as_u64() is .Some(x) { return x }
+    }
+    fallback
+}
+
+priv fn mcp_rpc_ok(id_s: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_s},\"result\":${result}}"
+}
+
+priv fn mcp_rpc_err(id_s: str, code: i64, msg: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_s},\"error\":{\"code\":${code},\"message\":${jstr(msg)}}}"
+}
+
+pub fn cad_mcp_handle_line(line: str, roots: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let doc = std.json.Doc.parse(line) catch { _ => return .Some(mcp_parse_error()) }
+    let root = doc.root()
+    if !root.is_object() { return .Some(mcp_parse_error()) }
+    let id_node = root.get("id")
+    if id_node is .None { return .None }
+    let id_s = if id_node is .Some(n) {
+        if n.as_u64() is .Some(v) { "${v}".clone() }
+        else if n.as_str() is .Some(s) { jstr(s) }
+        else { "null" }
+    } else { "null" }
+    let method = mcp_arg_str(.Some(root), "method") ?? ""
+    if method == "initialize" {
+        let res = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"scalpta-cad\",\"version\":\"${CAD_VERSION}\"}}"
+        return .Some(mcp_rpc_ok(id_s, res))
+    }
+    if method == "ping" { return .Some(mcp_rpc_ok(id_s, "{}")) }
+    if method == "tools/list" { return .Some(mcp_rpc_ok(id_s, cad_mcp_tools_list())) }
+    if method == "tools/call" {
+        let params = root.get("params")
+        if params is .None { return .Some(mcp_rpc_err(id_s, -32602, "missing params")) }
+        let p = params ?? root
+        let tname = if p.get("name") is .Some(n) { n.as_str() ?? "" } else { "" }
+        let args_opt = p.get("arguments")
+        let res_json = cad_mcp_call(tname, args_opt,roots)
+        return .Some(mcp_rpc_ok(id_s, res_json))
+    }
+    .Some(mcp_rpc_err(id_s, -32601, "method not found: ${method}"))
+}
+
+priv fn mcp_parse_error() -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error\"}}"
+}
+
+pub fn run_cad_mcp(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    scalpta.mcp.companion_main("cad",args)
+}
+
+test "cad mcp tools list and compact json" {
+    let list = cad_mcp_tools_list()
+    assert list.contains("cad_inspect_step") && list.contains("cad_import_step")
+    assert list.contains("cad_cnc_check") && list.contains("cad_iso_fit")
+    assert list.contains("cad_params") && list.contains("cad_probe")
+    assert mcp_compact("{\n  \"ok\": true}\n") == "{   \"ok\": true} "
+}
+
+priv fn anchor_report(sc: scalpta.scene.Scene, args: Option<std.json.DocNode>, arr: std.json.DocNode) -> str fails { CadError } {
+    if !arr.is_array() { fail CadError { message: "expected anchors array", usage: true } }
+    let anchors: Vec<NamedAnchor> = []
+    for i in 0..arr.len() {
+        let item = arr.at(i)
+        let name = mcp_arg_str(item,"name") ?? fail CadError { message: "missing anchor name", usage: true }
+        let point = mcp_arg_vec3(item,"point") ?? fail CadError { message: "missing anchor point", usage: true }
+        anchors.push(NamedAnchor { name, part: mcp_arg_str(item,"part"), point, expected_normal: mcp_arg_vec3(item,"expected_normal") })
+    }
+    let results = verify_anchors(sc,anchors,mcp_arg_f64(args,"pos_tol") ?? 0.25,mcp_arg_f64(args,"detach_tol") ?? 5.0,mcp_arg_f64(args,"normal_tol_deg") ?? 10.0)
+    let rows: Vec<str> = []
+    for r in results {
+        let status = match r.status { .OnSurface => "on_surface", .Drifted => "drifted", .Detached => "detached" }
+        let dist = if r.displacement.is_finite() { "${r.displacement}" } else { "null" }
+        let pt = if r.closest_point is .Some(v) { "[${v[0]},${v[1]},${v[2]}]" } else { "null" }
+        let surface = if r.surface is .Some(s) { probed_surface_json(s) } else { "null" }
+        let info = "\"name\":${jstr(r.name)},\"status\":\"$status\",\"part\":${std.json.encode(r.part)},\"displacement\":$dist"
+        rows.push("{$info,\"normal_angle_deg\":${std.json.encode(r.normal_angle_deg)},\"closest_point\":$pt,\"surface\":$surface,\"message\":${jstr(r.message)}}")
+    }
+    "{\"anchors\":[${std.text.join(rows,",")}]}"
+}

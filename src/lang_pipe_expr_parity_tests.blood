@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace scalpta.lang
+
+priv fn pipe_eval(src: str) -> scalpta.scene.Scene fails { LangError } {
+    let sc = scalpta.scene.Scene.new()
+    let _ = eval_script(mut sc, .Pipe, src, .None)?
+    sc
+}
+
+priv fn pipe_err(src: str) -> str {
+    let sc = scalpta.scene.Scene.new()
+    let res = try eval_script(mut sc, .Pipe, src, .None)
+    match res {
+        .Ok(_) => "no error"
+        .Err(e) => e.message.clone()
+    }
+}
+
+test "leading plus, trailing plus, backslash continuation and BOM" {
+    let sc = pipe_eval("""
+pts = [(0, 0), (10, 0)]
+  + [(10, 6), (0, 6)]
+total = 1.0 +
+  2.0
+  + 3.0
+plate = extrude2d(pts, 0, total)
+""")?
+    let m = sc.get_part("plate")?
+    assert scalpta.math.abs_f64(m.aabb().size().z - 6.0) < 1e-6
+
+    let sc2 = pipe_eval("p = box(1, 1, 1) \\\n  | bevel(vertical, 0.1)\nq = box(2, 2, 2)\n")?
+    assert sc2.parts.len() == 2
+
+    let sc3 = pipe_eval("\u{FEFF}p = box(1, 2, 3)")?
+    assert sc3.parts.len() == 1
+    assert pipe_err("\u{FEFF}\u{FEFF}p = box(1, 2, 3)").contains("line 1:")
+}
+
+test "operators, power, floored division and comparisons" {
+    let sc = pipe_eval("""
+assert 7 % 3 == 1
+assert -1 % 3 == 2
+assert 7 % -3 == -2
+assert -7 % -3 == -1
+assert 5.5 % 2 == 1.5
+assert 1.0 // 0.1 == 9
+assert -7 // 2 == -4
+assert 2 + 7 % 3 == 3
+assert 8 / 4 % 3 == 2
+assert 7 % 4 * 2 == 6
+assert 2 ** 3 ** 2 == 512
+assert -2 ** 2 == -4
+assert 2 ** -2 == 0.25
+assert (10 if true and not false else 20) == 10
+assert (10 if false or (2 < 1) else 20) == 20
+assert (1 if 0 <= 3 < 5 else 0) == 1
+assert (0 if 0 <= 5 < 5 else 0) == 0
+assert (1 if -2 < -1 < 0 < 1 else 0) == 1
+assert (1 if "a" == "a" else 0) == 1
+assert (1 if z == "z" else 0) == 1
+assert (1 if (1, 2) == [1, 2] else 0) == 1
+x = 0
+v = 1 if x != 0 and 10 / x > 2 else 7
+w = 1 if x == 0 or 10 / x > 2 else 0
+assert v == 7 and w == 1
+def fact(n) = 1 if n <= 1 else n * fact(n - 1)
+assert fact(5) == 120
+ts = [x * 2 for x in range(600)]
+assert len(ts) == 600
+rs = [i for i in range(0, 0, 2)]
+assert len(rs) == 0
+""")?
+    assert pipe_err("v = 2 % 0") == "line 1: arithmetic: '%' by zero"
+    assert pipe_err("v = 1 / 0") == "line 1: arithmetic: non-finite numeric result (inf)"
+    assert pipe_err("v = \"a\" % 2") == "line 1: arithmetic: expected number"
+    assert pipe_err("v = % 2") == "line 1: unexpected '%'"
+    assert pipe_err("v = 1 if x < 5 else 0").contains("expected number, got axis name 'x'")
+    assert pipe_err("v = !true").contains("use 'not' for negation")
+    assert pipe_err("v = true && false").contains("use 'and' for logical AND")
+}
+
+test "math and list helpers plus slicing and indexing" {
+    let sc = pipe_eval("""
+xs = [1, 2, 3, 4, 5]
+assert xs[1:4] == [2, 3, 4]
+assert xs[::-1] == [5, 4, 3, 2, 1]
+assert xs[-1] == 5
+assert rev(xs) == [5, 4, 3, 2, 1]
+assert concat([1, 2], [3, 4]) == [1, 2, 3, 4]
+ls = linspace(0, 10, 5)
+assert len(ls) == 5
+assert ls[2] == 5
+assert abs(lerp(2, 10, 0.25) - 4.0) < 1e-9
+assert abs(smoothstep(0, 1, 0.5) - 0.5) < 1e-9
+assert smoothstep(0, 1, -1) == 0
+assert smoothstep(0, 1, 2) == 1
+assert sign(-7) == -1
+assert sign(0) == 0
+assert round(0.5) == 1 and round(2.5) == 3 and round(-2.5) == -3 and round(-0.4) == 0
+assert floor(-2.2) == -3 and ceil(-2.7) == -2
+assert abs(hypot(3, 4) - 5.0) < 1e-9
+assert abs(log(exp(2.5)) - 2.5) < 1e-9
+assert len([false, [], [[3], 4], 'ab']) == 4
+assert len("") == 0
+assert len(xs='abc') == 3
+assert sum([10, -4, 0.25, 0.25]) == 6.5
+assert sum(list=[3, 4]) == 7
+assert len("hé") == 2
+assert "é" == "é"[0]
+assert "aé"[1] == "é"
+assert "aé"[::-1] == "éa"
+assert len("ä🚀字z") == 5
+label = "tile_" + 1.5
+assert label == "tile_1.5"
+pairs = [(0, 0), (1, 0), (0, 1.1), (1, 1.1)]
+u = union([box(0.9, 0.03, 1.0, at=[(x, 0, z) for (x, z) in pairs])])
+n1 = noise(0, 0, 0, seed=7)
+n2 = noise(1, 2, 3, seed=7)
+n1_same = noise(0, 0, 0, seed=7)
+assert n1 == n1_same
+assert n1 >= 0 and n1 <= 1 and n2 >= 0 and n2 <= 1
+assert n1 != n2
+tri_count = len([(i, j) for i in range(4) for j in range(i + 1)])
+assert tri_count == 10
+""")?
+    assert sc.parts.len() == 1
+    assert pipe_err("v = min(1)") == "line 1: min(): takes at least 2 positional arguments, got 1"
+    assert pipe_err("v = max()") == "line 1: max(): takes at least 2 positional arguments, got 0"
+    assert pipe_err("v = clamp(1, 5, 2)") == "line 1: clamp(): lo (5) must not be greater than hi (2)"
+    assert pipe_err("v = pow(-8, 1 / 3)") == "line 1: pow(): non-finite numeric result (NaN)"
+    assert pipe_err("v = pow(10, 400)") == "line 1: pow(): non-finite numeric result (inf)"
+    assert pipe_err("v = rand(0.5)").contains("whole number from -2^32 to 2^32")
+    assert pipe_err("v = floor(1, 2)") == "line 1: floor(): takes at most 1 positional argument(s), got 2; keywords: x"
+    assert pipe_err("v = sqrt(y=1)") == "line 1: sqrt(): unknown keyword argument 'y' — did you mean 'x'? (valid: x)"
+    assert pipe_err("v = sqrt(\"a\")") == "line 1: sqrt(): expected number"
+    assert pipe_err("v = sqrt()") == "line 1: sqrt(): missing argument 'x' (pos 0)"
+    assert pipe_err("v = pow(1, 2, 3)") == "line 1: pow(): takes at most 2 positional argument(s), got 3; keywords: base, exp"
+    assert pipe_err("v = clamp(1, 2, 3, 4)") == "line 1: clamp(): takes at most 3 positional argument(s), got 4; keywords: x, lo, hi"
+    assert pipe_err("v = rand(1, sed=2)").starts_with("line 1: rand(): unknown keyword argument 'sed'") && pipe_err("v = rand(1, sed=2)").contains("did you mean 'seed'?")
+    assert pipe_err("v = min(1, x=2)") == "line 1: min(): unknown keyword argument 'x' (accepts positional arguments only)"
+    assert pipe_err("v = clamp(1, 0)").contains("missing argument 'hi' (pos 2)")
+    assert pipe_err("v = len()") == "line 1: len(): missing argument 'xs'"
+    assert pipe_err("v = len(list=[], xs=[])") == "line 1: len(): multiple values for argument 'xs'"
+    assert pipe_err("v = sum(\"abc\")") == "line 1: sum(): expected list of numbers"
+    assert pipe_err("v = len(-2.5)") == "line 1: len(): expected list or string"
+    assert pipe_err("xs = [i for i in range(3.5)]").contains("whole integers")
+    assert pipe_err("xs = [i for i in range(0, 10, 0)]").contains("step must not be 0")
+    assert pipe_err("big = 9e307\n\nv = sum([big, big])") == "line 3: sum(): non-finite numeric result (inf)"
+    assert pipe_err("v = round(-0.4)") == "no error"
+    assert pipe_err("grad = box(1, 1, 1) \\\n  | nope()").contains("line 2:")
+    let join_src = "s = \"x\"\n"
+    for _ in 0..24 { join_src.push("s = s + s\n") }
+    assert pipe_err(join_src).contains("string joins exceed")
+    assert pipe_err("xs = [i for i in range(3000)]") == "line 1: list comprehension: range count (3000) exceeds limit (2048). Split into ranges of 2048 or fewer, one call each"
+    assert pipe_err("v = 1e309") == "line 1: non-finite number '1e309' (out of range)"
+    assert pipe_err("xs = [10, 20]\ny = xs[5]").contains("line 2:") && pipe_err("xs = [10, 20]\ny = xs[5]").contains("out of range")
+}
+
+test "comprehensions unpacking scope and statement errors" {
+    let sc = pipe_eval("""
+x = 7
+xs = [x + w for (x, w) in [(1, 2)]]
+v = x
+one = [w * 2 for (w,) in [(1,), (3,)]]
+assert v == 7
+assert len(xs) == 1
+assert one == [2, 6]
+def post(h=10) = cyl(2, h, segs=12) | align_z0(0)
+base = rect2d(30, 20, r=2) | cut2d(circle2d(4, segs=16)) | extrude2d(0, 3)
+posts = post(12) | move(10, 0, 3) | radial(4, axis=z)
+""")?
+    assert sc.parts.len() == 2
+    assert pipe_err("v = w").contains("unknown identifier 'w'")
+    assert pipe_err("v = [1 / x for x in [0, 1, 2] if x != 0]") == "no error"
+    assert pipe_err("v = [1 / x for x in [0, 1, 2]]").contains("arithmetic: non-finite")
+    assert pipe_err("xs = [i for i in range(5) if]").contains("missing condition after 'if'")
+    assert pipe_err("xs = [1:2 for x in [0]]").contains("unexpected ':'")
+    assert pipe_err("def f(a) = 1:2").contains("unexpected character ':'")
+    assert pipe_err("c = box(z, 1, 1)") == "line 1: box(): expected number, got axis name 'z' (assign a number to 'z' before use)"
+    assert pipe_err("c = box(1, 1, 1) | move(x, 0, 0)") == "line 1: | move(): expected number, got axis name 'x' (assign a number to 'x' before use)"
+    assert pipe_err("v = z * 2") == "line 1: arithmetic: expected number, got axis name 'z' (assign a number to 'z' before use)"
+    assert pipe_err("z = 2\nc = box(z, 1, 1)") == "no error"
+    assert pipe_err("c = box(\"a\", 1, 1)") == "line 1: box(): expected number"
+    assert pipe_err("z = 2\nc = box(\"z\", 1, 1)") == "line 2: box(): expected number"
+    assert pipe_err("v = [x for x in 123]").contains("expected 'range(...)' or list after 'in'")
+    assert pipe_err("v = [a for a, b in [(0, 0), 5]]").contains("element 2 of 2 is number '5', expected 2 values")
+    assert pipe_err("v = [x for (x,) in [5]]").contains("element 1 of 1 is number '5', expected 1 value")
+    assert pipe_err("v = [x for (x, x) in [(1, 2)]]").contains("loop variable 'x' is named twice")
+    assert pipe_err("v = [x for x, in [(1,)]]").contains("expected loop variable name after ',', got identifier 'in'")
+    assert pipe_err("v = 1 if true").contains("missing 'else'")
+    assert pipe_err("v = 1 if false else").contains("missing expression after 'else'")
+    assert pipe_err("if x < 0:\n    a = box(1, 1, 1)").contains("a if cond else b")
+    assert pipe_err("if true\nbox(1, 1, 1)").contains("a if cond else b")
+    assert pipe_err("for i in range(3):\n    a = box(1, 1, 1)").contains("[expr for x in range(n)]")
+    assert pipe_err("for = box(1, 1, 1)\nres = for | move(1, 0, 0)") == "no error"
+    assert pipe_err("// a comment\nb = box(1,1,1)").contains("'//' is floor division, not a comment")
+    assert pipe_err("v = 1; // a comment").contains("'//' is floor division, not a comment")
+    assert pipe_err("p = box(1, 1\n").contains("expected ')'") && pipe_err("p = box(1, 1\n").contains("end of input")
+    assert pipe_err("x = 5 2").contains("unexpected") && pipe_err("x = 5 2").contains("end of statement")
+    assert pipe_err("x = 5 (2)").contains("'('")
+    assert pipe_err("a = box(1,1,1) box(2,2,2)").contains("identifier 'box'")
+    assert pipe_err("p = box(1,1,1, sx=1, sx=2)").contains("duplicate keyword argument 'sx'")
+    assert pipe_err("s = \"one\ntwo\nthree\"\nvalue = 1 % 0") == "line 4: arithmetic: '%' by zero"
+    assert pipe_err("s = \"one\ntwo\"\nt = \"open") == "line 3: unterminated string literal"
+}
+
+test "mesh list assignments warn unless they are helpers" {
+    let sc = scalpta.scene.Scene.new()
+    let obs = eval_script(mut sc, .Pipe, "rods = [box(1, 1, 1), box(1, 1, 1, at=(2, 0, 0))]\n_rods = [box(1, 1, 1)]\n", .None)?
+    let found = false
+    let quiet = true
+    for w in obs.warnings.clone() {
+        if w.contains("'rods' holds a list of meshes") { found = true }
+        if w.contains("'_rods' holds") { quiet = false }
+    }
+    assert found && quiet && obs.warnings.len() == 1
+}
+
+test "rollback clears stale variables and del removes bindings" {
+    let sc = scalpta.scene.Scene.new()
+    let _ = eval_script(mut sc, .Pipe, "x = 1
+checkpoint(\"c\")
+x = 2
+a = box(2, 2, 2)
+rollback(\"c\")\ny = x", .None)?
+    assert sc.parts.len() == 0
+    assert sc.scalars.lookup("x") == .Some(1.0)
+    assert sc.scalars.lookup("y") == .Some(1.0)
+    assert pipe_err("a = box(1, 1, 1)\ndel(\"a\")\nb = a").contains("unknown identifier 'a'")
+    assert pipe_err("a = box(1, 1, 1)\ndel(\"missing\")").contains("unknown part 'missing'")
+}
+
+test "ternary branches with pipelines stay lazy" {
+    let sc = pipe_eval("""
+flag = 1
+a = box(1, 1, 1) | move(2, 0, 0) if flag == 1 else cyl(0.5, 1) | move(-2, 0, 0)
+b = (box(1, 1, 1) if flag == 0 else cyl(0.5, 2)) | move(0, 0, 1)
+def bucket(n) = 1 if n < 0 else 2 if n < 5 else 3
+x = bucket(-2)
+y = bucket(3)
+z = bucket(9)
+""")?
+    assert scalpta.math.abs_f64(sc.get_part("a")?.aabb().center().x - 2.0) < 1e-9
+    assert scalpta.math.abs_f64(sc.get_part("b")?.aabb().size().z - 2.0) < 1e-9
+    assert sc.scalars.lookup("x") == .Some(1.0)
+    assert sc.scalars.lookup("y") == .Some(2.0)
+    assert sc.scalars.lookup("z") == .Some(3.0)
+}
+
+test "nested brackets respect parser depth limit" {
+    let opens = ""
+    let closes = ""
+    for _ in 0..200 {
+        opens.push("(")
+        closes.push(")")
+    }
+    let src = "x = ${opens}1${closes}"
+    assert pipe_err(src).contains("nesting exceeds limit") && pipe_err(src).contains("about 63 deep")
+    let o63 = ""
+    let c63 = ""
+    let o64 = ""
+    let c64 = ""
+    for _ in 0..63 {
+        o63.push("(")
+        c63.push(")")
+    }
+    for _ in 0..64 {
+        o64.push("(")
+        c64.push(")")
+    }
+    let b63 = ""
+    let b63c = ""
+    let b64 = ""
+    let b64c = ""
+    for _ in 0..63 { b63.push("["); b63c.push("]") }
+    for _ in 0..64 { b64.push("["); b64c.push("]") }
+    assert pipe_err("x = ${o63}1${c63}") == "no error"
+    assert pipe_err("x = ${o64}1${c64}").contains("nesting exceeds limit")
+    assert pipe_err("x = ${b63}1${b63c}") == "no error"
+    assert pipe_err("x = ${b64}1${b64c}").contains("nesting exceeds limit")
+    let abs63 = ""
+    let abs64 = ""
+    let close63 = ""
+    let close64 = ""
+    for _ in 0..63 { abs63.push("abs("); close63.push(")") }
+    for _ in 0..64 { abs64.push("abs("); close64.push(")") }
+    assert pipe_err("x = ${abs63}1${close63}") == "no error"
+    assert pipe_err("x = ${abs64}1${close64}").contains("nesting exceeds limit")
+}
+
+test "macros, variables, selector assignments and planning errors" {
+    let sc = pipe_eval("""
+def varnish(m) = m | mat("amber", color=(0.75, 0.5, 0.125))
+def finish(m, r=0.3, col=(0.2, 0.4, 0.8)) = m | mat("coat", color=col, roughness=r)
+a = cyl(1.5, 0.8) | varnish()
+b = varnish(cone(1, 0.4, 2) | move(0, 5, 0))
+c = box(2, 2, 2) | finish(0.45, col=(0.1, 0.8, 0.2)) | move(3, 0, 0)
+w = 1
+w = box(1, 1, 1)
+d = w | move(0, 0, 1)
+""")?
+    assert sc.parts.len() == 5
+    assert pipe_err("def box(x) = x").contains("cannot redefine built-in 'box'")
+    assert pipe_err("def f(a=1, b) = a").contains("non-default parameter")
+    assert pipe_err("def f(a, a) = a").contains("duplicate parameter")
+    assert pipe_err("def f(a) = a\nv = f(1, 2)").contains("takes at most 1 positional argument")
+    assert pipe_err("def f(a) = a\nv = f(b=2)").contains("unknown keyword argument 'b'")
+    assert pipe_err("def inf(n) = inf(n + 1)\nx = inf(0)").contains("call depth exceeds limit")
+    for name in ["pi", "PI", "true", "false"] {
+        assert pipe_err("$name = box(2, 2, 1)").contains("cannot assign to built-in constant")
+    }
+    let strict_err = pipe_err("hinge = cyl(0.4, 2)\ncover = box(3, 2, 0.2)\nresult = all")
+    assert strict_err.contains("selector keyword 'all'") && strict_err.contains("cover")
+    assert pipe_err("flange = box(1, 1, 1)\nflnge").contains("did you mean 'flange'")
+    assert pipe_err("_tmp = box(1, 1, 1)\nv = _gone").contains("local to a single eval")
+    let sel_ok = pipe_err("sel = vertical\np = box(2, 2, 1) | bevel(sel, 0.2)") == "no error"
+    assert sel_ok
+    assert pipe_err("box(4, 2, 0.4) | cut(cyl(0.5, 1))") == "no error"
+    assert pipe_err("plate = box(4, 2, 0.4)\nplate | cut(cyl(0.5, 1))").contains("prefix the statement with 'plate = '")
+    assert pipe_err("plate = box(4, 2, 0.4)\nplate | cut(cyl(0.5, 1)) | move(1, 0, 0)").contains("plate = plate | cut(...) | ...")
+
+    let sc2 = scalpta.scene.Scene.new()
+    let script = """
+def wood_uv(p, n) = (0.55 + 0.40 * clamp(p[1] + 0.5, 0, 1), p[0] * 2.0)
+crate_def = box(2.0, 0.4, 0.1) | uv(fn=wood_uv)
+crate_board = box(2.0, 0.4, 0.1)
+  | vcolor(fn=(p, n) -> (0.2 + 0.6 * clamp(n[2], 0, 1), 0.4, 0.3, clamp(p[2] + 0.5, 0, 1)))
+"""
+    let _ = eval_script(mut sc2, .Pipe, script, .None)?
+    assert sc2.parts.len() == 2
+}

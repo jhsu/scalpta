@@ -2,9 +2,19 @@
   <img src="./scalpta-halftone.png" alt="Scalpta" width="320">
 </h1>
 
-**A pure-Blood rewrite of [Sculta](https://github.com/wrong-nebula/sculta) — zero-dependency headless 3D polyhedral modeling engine, CLI, studio software renderer, and 4-tool MCP server.**
+**Scalpta is a headless 3D modeling engine written in [Blood](https://github.com/anomalyco/blood).** Describe a part in a script, check that the mesh is watertight, then export a model, render a PNG, or draw a dimensioned SVG. The native CLI and MCP servers ship in one standalone executable.
 
-Scalpta implements Sculta's declarative pipe language (`Scalpta-Pipe`), compact imperative dialect (`Scalpta-DSL`), double-precision polyhedral mesh kernel, semantic face/edge selectors, strict-by-default watertight CSG booleans, 2D parametric sketches, C¹ smooth SDF booleans, deterministic Layer A craftsmanship linting, multi-format 3D/2D I/O, zero-GPU PNG studio rendering, dimensioned 3-view SVG blueprints, and a stdio JSON-RPC 2.0 MCP server — compiled into a **~1.6 MiB native binary** with zero external package dependencies.
+Scalpta is an independent rewrite of [Sculta](https://github.com/wrong-nebula/sculta). It supports both the declarative `Scalpta-Pipe` language and the compact `Scalpta-DSL` dialect.
+
+[Install](#install) · [Quickstart](#quickstart) · [CLI reference](#cli-subcommands) · [Python, JavaScript and WASM](#optional-integrations)
+
+## What's new in 0.2.0
+
+- **Model and inspect assemblies.** Create repeated parts with `inst()`, organize them into nested groups, and [export a GLB](#assemblies-and-glb) with named nodes or GPU instances.
+- **Build curved parts.** Loft smooth or hollow profiles, map geometry onto a surface, and use `scatter()` to place details on selected faces.
+- **Review designs.** Check assembly contacts, render a turntable, and annotate bores, bolt circles, and fits on technical drawings.
+- **Prepare for manufacturing.** Use [CAD, sheet metal, printing and FEM commands](#manufacturing-and-analysis) to inspect STEP files, unfold brackets, check print orientation, and estimate elastic deflection.
+- **Automate workflows.** Use the Python or JavaScript API, run the Bun HTTP server, or build the offline WASM module. MCP sessions can record a journal for `scalpta ledger`.
 
 ## Install
 
@@ -52,7 +62,7 @@ complete model or [copy a setup prompt](#install-with-an-ai-agent) for your agen
   SHA-256 with `SHA256SUMS`, extract it, and place `scalpta` or `scalpta.exe`
   on PATH. On Unix use `chmod +x scalpta` if needed.
 - Rerun the installer to upgrade. Set `SCALPTA_VERSION` to a published tag
-  such as `v0.1.0` to pin a release, or `SCALPTA_INSTALL_DIR` to an absolute
+  such as `v0.2.0` to pin a release, or `SCALPTA_INSTALL_DIR` to an absolute
   directory to change the destination. Run a saved PowerShell installer with
   `-NoPath` to skip PATH edits.
 - To uninstall, remove the executable and any PATH entry dedicated to Scalpta.
@@ -75,6 +85,33 @@ On Windows use `.\install.ps1 -Source`. Intel Mac binaries are cross-built on
 Apple Silicon. For a development build without installing, run `blood check`,
 `blood test`, and `blood build scalpta.main -o ./scalpta`, then use `./scalpta`
 in place of `scalpta`.
+
+### Optional integrations
+
+The [Python API](python/README.md), [JavaScript API](js/README.md), and
+[Bun HTTP server](server/README.md) use the native executable or an HTTP endpoint.
+For offline use in a browser or Node, build the WASI module:
+
+```sh
+mkdir -p dist
+blood build scalpta.wasm.main --dev --target wasm32-wasip1 -o dist/scalpta.wasm
+node wasm/test.mjs dist/scalpta.wasm
+```
+
+```js
+import { compileScalpta, Session } from "./wasm/index.mjs";
+const run = await compileScalpta(await (await fetch("./dist/scalpta.wasm")).arrayBuffer());
+const session = new Session(run);
+session.eval('units("mm")\nplate = box(40, 20, 2)');
+const glb = session.export("glb");
+```
+
+Each WASI batch uses an in-memory filesystem. Use `session.insertAsset(path, bytes)`
+before loading a file. The JS session replays successful edits on each call.
+For long sequences, send a single batch such as
+`run([{op: "eval", code: "p = box(1,2,3)"}, {op: "lint"}])`. The module
+accepts up to 64 MiB of JSON input per batch. It exposes a WASI command and
+uses a different ABI from Sculta's Rust WebAssembly library.
 
 ## Install with an AI agent
 
@@ -106,14 +143,17 @@ in Blood, added a specialized path for through-holes, indexed triangles for
 3D booleans, and added the optional `--fast-write` flag. Scalpta is an
 independently maintained project.
 
-Like [Sculta](https://github.com/wrong-nebula/sculta/blob/v0.5.1/README.md#license),
-Scalpta is free software. You may redistribute and modify it under the
+Scalpta incorporates changes adapted from [Sculta at 7d8270e](https://github.com/wrong-nebula/sculta/tree/7d8270e).
+See [Sculta's MIT notice](SCULTA-LICENSE) for those contributions. You may
+redistribute and modify Scalpta under the
 [GNU General Public License](LICENSE) as published by the Free Software
 Foundation, either version 3 or (at your option) any later version
 (`GPL-3.0-or-later`). Scalpta comes without warranty, including any implied
 warranty of merchantability or fitness for a particular purpose.
 
 ## Scalpta vs. Sculta
+
+These benchmarks describe the original 0.1.0 build, before the newer modeling and conversion features.
 
 On an Apple M4 Pro running macOS 26.5.1 (arm64), Scalpta's CLI was **69% smaller**.
 Scalpta evaluated the five-hole [Quickstart](#quickstart) flange in **3.17 ms**.
@@ -194,6 +234,73 @@ For regenerable previews and exports, add `--fast-write` to `eval`, `render`,
 (POSIX mode 0600 before umask) and skips disk sync. A power loss can lose the
 latest output. Omit the flag for durable writes.
 
+### Script files and diagnostics
+
+Use `include("library.scalpta")` to share definitions. Nested includes resolve
+relative to the including file. Mesh and data paths resolve relative to the main
+script. Use `--no-fs` to disable imports or `--fs-root DIR` to restrict them.
+Each imported file defaults to a 32 MiB limit, and imported meshes default to
+200,000 faces. Override these with `--max-import-bytes` and `--max-faces`.
+
+```text
+rows = load_csv("sizes.csv", header=true)
+height = load_json("dimensions.json", key="plate.height")
+plate = box(rows[0][0], rows[0][1], height)
+```
+
+`eval --profile visual --json` includes a lint report alongside the scene.
+Use `--contact-tolerance` to set the near-gap threshold in model units.
+The observation's `diff` lists changed parts. A fresh scene with more than
+six parts uses a short count such as `+7 parts`.
+
+### Assemblies and GLB
+
+Use `scalpta eval --scene -o assembly.glb model.scalpta` for individual
+named nodes. For a viewer that supports `EXT_mesh_gpu_instancing`, use
+`--gpu-instancing -o assembly.glb` instead. This includes the entire scene
+and writes one batch per nonempty `inst()` set. It does not apply Sculta's
+automatic spatial partitioning policy. Import accepts float transform
+accessors with up to 100,000 placements per batch, subject to the face limit.
+Use `load_scene("assembly.glb", frames=true)` to retain rigid group frames
+through edits. Scaled or mirrored parent frames require the default baked mode.
+
+### Manufacturing and analysis
+
+The companion commands share the native executable. This example exports a
+beam in millimetres and applies a 100 N axial load to its right face:
+
+```sh
+printf 'units("mm")\nbeam = box(40,10,10)\n' | scalpta eval -o beam.stl
+scalpta print check beam.stl --unit mm --json
+scalpta fem check beam.stl alu6061 left right 100 0 0
+scalpta cad fit 20 H7 g6 --json
+```
+
+Sheet-metal fold reports count connected planar patches and matched
+cylinders on the final mesh. These counts can differ from Sculta's analytic
+surface records. Folded STEP files use straight chord edges on bends and
+bores, so check tolerances before using them for manufacturing.
+
+FEM uses voxelized linear elastic elements. Check `converged` and
+`relative_residual` before interpreting stress or displacement. Thin features
+can disappear on the grid, and peak stress near a fixed edge depends on grid
+resolution. Use the estimates for preliminary comparisons. For safety-critical
+decisions, verify the model, loads and material properties independently.
+
+Run `scalpta cad mcp`, `scalpta sheet mcp`, `scalpta print mcp` or
+`scalpta fem mcp` to expose a companion's tools over stdio. Use
+`--root DIR` to restrict model files and `--log FILE` to record calls.
+The journal can contain sensitive inputs and results. Use absolute paths
+for file arguments when the process starts outside the model directory.
+
+### Regression checks
+
+After building the native CLI, run `python3 scripts/test-cli.py ./scalpta`.
+With a local Sculta checkout, `python3 scripts/test-upstream.py ../sculta`
+extracts literal raw-string `eval_strict` examples and evaluates them with
+filesystem access disabled. It checks successful execution; the surrounding
+Rust assertions and generated cases are outside this test.
+
 ## CLI Subcommands
 
 | Subcommand | Description |
@@ -201,11 +308,17 @@ latest output. Omit the flag for durable writes.
 | `scalpta eval [OPTIONS] [file\|-]` | Evaluate a `Scalpta-Pipe` or `Scalpta-DSL` script with strict manifold verification, optional `--out`, `--render`, `--draw`, `--critique`, `--scene`, `--json`. |
 | `scalpta lint [OPTIONS] [file\|-]` | Run deterministic Layer A craftsmanship checks and pairwise assembly contact graph (`INTERSECTING`, `CONTACT`, `NEAR_GAP`, `DISJOINT`). |
 | `scalpta render --out preview.png` | Render a zero-GPU studio PNG preview (`--view quad\|front\|back\|right\|left\|top\|iso`, `--mode shaded\|section\|wire\|scale`, `--size`, `--aa`, `--camera`). |
-| `scalpta draw --out blueprint.svg` | Generate a dimensioned 1200×900 3-view + isometric SVG technical blueprint. |
+| `scalpta render --turntable 36 --out frames model.scalpta` | Orbit the part and write numbered PNG frames. Use `--scene` for an assembly. |
+| `scalpta draw --out blueprint.svg` | Generate a dimensioned 1200×900 3-view + isometric SVG technical blueprint. Add `--callouts` for bores and bolt circles or repeat `--fit 20=H7` for diameter-specific labels. |
 | `scalpta inspect <file>` | Inspect topological invariants and geometric features of `.glb`, `.obj`, `.stl`, `.3mf`, `.ply`, `.off`, `.dxf`, `.svg`. |
 | `scalpta convert <in> -o <out,...>` | Convert between 3D/2D formats and `.scalpta` scripts with unit scaling (`--from-unit`/`--to-unit`), axis conversion, `--merge`, `--repair`, `--ascii`, `--extrude`, `--section`. |
 | `scalpta spec [--dialect\|--topic\|--gbnf]` | Print compiled language specs, progressive topic guides, or GBNF grammar. |
-| `scalpta mcp [--root DIR]...` | Run the stdio JSON-RPC 2.0 MCP server (`eval`, `inspect`, `tx`, `export`, plus resources & prompts). |
+| `scalpta mcp [--root DIR]... [--log FILE]` | Run the stdio JSON-RPC 2.0 MCP server. The optional journal includes tool arguments, script source and response text. Keep it private. |
+| `scalpta ledger --json session.jsonl` | Summarize a session journal and estimate token use. |
+| `scalpta sheet bend 2 2 90 0.4` | Calculate bend allowance and deduction for thickness, inside radius, angle and K-factor. |
+| `scalpta cad --help` | STEP inspection and import, CNC checks, probes, parameters, ISO fits and fasteners. |
+| `scalpta print --help` | Check printability, choose an orientation, calculate clearance or export a print file. |
+| `scalpta fem materials` | List material IDs and elastic properties for static analysis. |
 
 ## Architecture
 

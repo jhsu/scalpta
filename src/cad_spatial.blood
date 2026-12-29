@@ -1,0 +1,847 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scalpta contributors, 2026-12-28: pure-Blood port of sculta-cad spatial probing,
+// analytic surface metadata, geometric cylinder inference, and named anchors.
+
+namespace scalpta.cad
+
+@derive(Copy)
+pub enum AnalyticSurface {
+    Plane { origin: scalpta.math.Vec3, normal: scalpta.math.Vec3, ref_dir: scalpta.math.Vec3 }
+    Cylinder { origin: scalpta.math.Vec3, axis: scalpta.math.Vec3, ref_dir: scalpta.math.Vec3, radius: f64 }
+    Cone { origin: scalpta.math.Vec3, axis: scalpta.math.Vec3, ref_dir: scalpta.math.Vec3, base_radius: f64, semi_angle: f64 }
+    Sphere { center: scalpta.math.Vec3, axis: scalpta.math.Vec3, ref_dir: scalpta.math.Vec3, radius: f64 }
+    Torus { center: scalpta.math.Vec3, axis: scalpta.math.Vec3, ref_dir: scalpta.math.Vec3, major_radius: f64, minor_radius: f64 }
+}
+
+@derive(Copy)
+pub struct CadSurfaceRef {
+    pub id: u64
+    pub same_sense: bool
+}
+
+pub struct CadPartMeta {
+    pub surfaces: Vec<AnalyticSurface>
+    pub face_surface: Vec<Option<CadSurfaceRef>>
+}
+
+pub fn CadPartMeta.empty() -> CadPartMeta {
+    CadPartMeta { surfaces: [], face_surface: [] }
+}
+
+@derive(Copy)
+pub enum ProbedSurfaceKind {
+    Plane { normal: scalpta.math.Vec3 }
+    Cylinder { diameter: f64, radius: f64, axis: scalpta.math.Vec3, origin: scalpta.math.Vec3, concave_bore: bool }
+    Cone { apex: scalpta.math.Vec3, axis: scalpta.math.Vec3, half_angle_deg: f64, concave: bool }
+    Sphere { center: scalpta.math.Vec3, diameter: f64, radius: f64, concave: bool }
+    Torus { center: scalpta.math.Vec3, axis: scalpta.math.Vec3, major_diameter: f64, minor_diameter: f64, concave: bool }
+    Freeform { normal: scalpta.math.Vec3 }
+}
+
+pub struct SurfaceProbeResult {
+    pub part: str
+    pub face_index: u64
+    pub face_tag: Option<str>
+    pub query_point: scalpta.math.Vec3
+    pub closest_point: scalpta.math.Vec3
+    pub distance: f64
+    pub normal: scalpta.math.Vec3
+    pub surface: ProbedSurfaceKind
+}
+
+pub struct CylinderFeature {
+    pub kind: str
+    pub axis_label: str
+    pub axis: scalpta.math.Vec3
+    pub center: scalpta.math.Vec3
+    pub radius: f64
+    pub diameter: f64
+    pub height: f64
+    pub arc_deg: f64
+    pub face_count: u64
+    pub face_indices: Vec<u64>
+    pub concave_bore: bool
+}
+
+pub fn canonical_axis(a: scalpta.math.Vec3) -> scalpta.math.Vec3 {
+    let u = a.normalized()
+    if u.len_sq() < 0.5 { return scalpta.math.Vec3.unit_z() }
+    let ax = scalpta.math.abs_f64(u.x)
+    let ay = scalpta.math.abs_f64(u.y)
+    let az = scalpta.math.abs_f64(u.z)
+    if az >= ay && az >= ax {
+        if u.z < 0.0 { u.scale(-1.0) } else { u }
+    } else if ay >= ax {
+        if u.y < 0.0 { u.scale(-1.0) } else { u }
+    } else if u.x < 0.0 {
+        u.scale(-1.0)
+    } else {
+        u
+    }
+}
+
+pub fn axis_label(a: scalpta.math.Vec3) -> str {
+    let c = canonical_axis(a)
+    if std.f64.abs(c.z) >= 0.996 { "+z" }
+    else if std.f64.abs(c.x) >= 0.996 { "+x" }
+    else if std.f64.abs(c.y) >= 0.996 { "+y" }
+    else { "oblique" }
+}
+
+pub fn ortho_basis(axis: scalpta.math.Vec3) -> (scalpta.math.Vec3, scalpta.math.Vec3) {
+    let z = axis.normalized()
+    let fb = if std.f64.abs(z.x) < 0.9 { scalpta.math.Vec3.unit_x() } else { scalpta.math.Vec3.unit_y() }
+    let u = z.cross(fb).normalized()
+    let v = z.cross(u).normalized()
+    (u, v)
+}
+
+pub fn part_meta_face_surface(meta: CadPartMeta, fi: u64) -> Option<(AnalyticSurface, bool)> {
+    if fi >= meta.face_surface.len() { return .None }
+    if meta.face_surface[fi] is .Some(sr) {
+        if sr.id < meta.surfaces.len() {
+            return .Some((meta.surfaces[sr.id], sr.same_sense))
+        }
+    }
+    .None
+}
+
+pub fn classify_face_surface(mesh: scalpta.mesh.PolyMesh, meta: CadPartMeta, face_idx: u64, fallback_normal: scalpta.math.Vec3, features: Vec<CylinderFeature>) -> ProbedSurfaceKind {
+    if part_meta_face_surface(meta, face_idx) is .Some(pair) {
+        let surf = pair.0
+        let same = pair.1
+        match surf {
+            AnalyticSurface.Plane { normal, .. } => {
+                let n = if same { normal } else { normal.scale(-1.0) }
+                return .Plane { normal: n }
+            }
+            AnalyticSurface.Cylinder { origin, axis, radius, .. } => {
+                return .Cylinder {
+                    diameter: radius * 2.0
+                    radius
+                    axis
+                    origin
+                    concave_bore: !same
+                }
+            }
+            AnalyticSurface.Cone { origin, axis, base_radius, semi_angle, .. } => {
+                let tan_a = std.f64.tan(semi_angle)
+                let apex = if std.f64.abs(tan_a) > 1e-12 {
+                    origin.sub(axis.scale(base_radius / tan_a))
+                } else { origin }
+                return .Cone {
+                    apex
+                    axis
+                    half_angle_deg: scalpta.math.rad_to_deg(semi_angle)
+                    concave: !same
+                }
+            }
+            AnalyticSurface.Sphere { center, radius, .. } => {
+                return .Sphere { center, diameter: radius * 2.0, radius, concave: !same }
+            }
+            AnalyticSurface.Torus { center, axis, major_radius, minor_radius, .. } => {
+                return .Torus {
+                    center
+                    axis
+                    major_diameter: major_radius * 2.0
+                    minor_diameter: minor_radius * 2.0
+                    concave: !same
+                }
+            }
+        }
+    }
+    for cf in features {
+        if cf.face_indices.contains(face_idx) {
+            let origin = cf.center.sub(cf.axis.scale(cf.center.dot(cf.axis)))
+            return .Cylinder {
+                diameter: cf.diameter
+                radius: cf.radius
+                axis: cf.axis
+                origin
+                concave_bore: cf.concave_bore
+            }
+        }
+    }
+    let tag_is_curved = if mesh.faces[face_idx].tags.len() > 0 {
+        let t = mesh.faces[face_idx].tags[0]
+        t == "surface" || t == "step_sphere" || t == "step_torus" || t == "step_cone"
+    } else { false }
+    if tag_is_curved {
+        return .Freeform { normal: fallback_normal }
+    }
+    .Plane { normal: fallback_normal }
+}
+
+// --- Circle fit and cylinder detection ---------------------------------------
+
+priv fn solve_3x3(m: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
+    let a: [[f64; 3]; 3] = m
+    let rhs: [f64; 3] = b
+    let m00 = m[0][0]; let m01 = m[0][1]; let m02 = m[0][2]
+    let m10 = m[1][0]; let m11 = m[1][1]; let m12 = m[1][2]
+    let m20 = m[2][0]; let m21 = m[2][1]; let m22 = m[2][2]
+    let a00 = m00; let a01 = m01; let a02 = m02; let b0 = b[0]
+    let a10 = m10; let a11 = m11; let a12 = m12; let b1 = b[1]
+    let a20 = m20; let a21 = m21; let a22 = m22; let b2 = b[2]
+    // Gaussian elimination with partial pivoting
+    if std.f64.abs(a00) < std.f64.abs(a10) && std.f64.abs(a00) < std.f64.abs(a20) {
+        let t = a00; a00 = a10; a10 = t; let t = a01; a01 = a11; a11 = t; let t = a02; a02 = a12; a12 = t; let t = b0; b0 = b1; b1 = t
+    } else if std.f64.abs(a00) < std.f64.abs(a20) {
+        let t = a00; a00 = a20; a20 = t; let t = a01; a01 = a21; a21 = t; let t = a02; a02 = a22; a22 = t; let t = b0; b0 = b2; b2 = t
+    }
+    if std.f64.abs(a00) < 1e-14 { return .None }
+    let f10 = a10 / a00; a10 = 0.0; a11 -= f10 * a01; a12 -= f10 * a02; b1 -= f10 * b0
+    let f20 = a20 / a00; a20 = 0.0; a21 -= f20 * a01; a22 -= f20 * a02; b2 -= f20 * b0
+    if std.f64.abs(a11) < std.f64.abs(a21) {
+        let t = a11; a11 = a21; a21 = t; let t = a12; a12 = a22; a22 = t; let t = b1; b1 = b2; b2 = t
+    }
+    if std.f64.abs(a11) < 1e-14 { return .None }
+    let f21 = a21 / a11; a21 = 0.0; a22 -= f21 * a12; b2 -= f21 * b1
+    if std.f64.abs(a22) < 1e-14 { return .None }
+    let x2 = b2 / a22
+    let x1 = (b1 - a12 * x2) / a11
+    let x0 = (b0 - a01 * x1 - a02 * x2) / a00
+    if !std.f64.is_finite(x0) || !std.f64.is_finite(x1) || !std.f64.is_finite(x2) { return .None }
+    .Some([x0, x1, x2])
+}
+
+priv fn fit_circle_2d(pts: Vec<(f64, f64)>) -> Option<(f64, f64, f64)> {
+    if pts.len() < 3 { return .None }
+    let n = pts.len().to_f64()
+    let mx: f64 = 0.0
+    let my: f64 = 0.0
+    for p in pts {
+        mx += p.0
+        my += p.1
+    }
+    mx /= n; my /= n
+    let sxx: f64 = 0.0; let sxy: f64 = 0.0; let syy: f64 = 0.0
+    let sx: f64 = 0.0; let sy: f64 = 0.0
+    let bx: f64 = 0.0; let by: f64 = 0.0; let b1: f64 = 0.0
+    for p in pts {
+        let x = p.0 - mx; let y = p.1 - my
+        let z = x * x + y * y
+        sxx += x * x; sxy += x * y; syy += y * y
+        sx += x; sy += y
+        bx += x * z; by += y * z; b1 += z
+    }
+    let m: [[f64; 3]; 3] = [
+        [2.0 * sxx, 2.0 * sxy, sx],
+        [2.0 * sxy, 2.0 * syy, sy],
+        [2.0 * sx, 2.0 * sy, n]
+    ]
+    let sol = solve_3x3(m, [bx, by, b1])
+    if sol is .Some(s) {
+        let r2 = s[0] * s[0] + s[1] * s[1] + s[2]
+        if std.f64.is_finite(r2) && r2 > 0.0 {
+            return .Some((s[0] + mx, s[1] + my, std.f64.sqrt(r2)))
+        }
+    }
+    .None
+}
+
+priv fn face_has_tag(face: scalpta.mesh.Face, tag: str) -> bool {
+    for t in face.tags {
+        if t == tag { return true }
+    }
+    false
+}
+
+priv fn faces_connected(mesh: scalpta.mesh.PolyMesh, pool: Vec<u64>) -> Vec<Vec<u64>> {
+    let n = pool.len()
+    let comp: Vec<i64> = Vec.filled(n, -1i64)
+    let cid: i64 = 0
+    // Build vertex -> pool index list
+    let vmap: Map<u64, Vec<u64>> = Map.new()
+    for pi in 0..n {
+        let f = mesh.faces[pool[pi]]
+        for v in f.verts {
+            if vmap.lookup(v) is .None { vmap.insert(v, []) }
+            let lst = vmap.get_cloned(v) ?? []
+            lst.push(pi)
+            vmap.insert(v, move lst)
+        }
+    }
+    for start in 0..n {
+        if comp[start] >= 0 { continue }
+        let queue: Vec<u64> = [start]
+        let head: u64 = 0
+        comp[start] = cid
+        while head < queue.len() {
+            let cur = queue[head]
+            head += 1
+            let f = mesh.faces[pool[cur]]
+            for v in f.verts {
+                if vmap.get_cloned(v) is .Some(lst) {
+                    for nb in lst {
+                        if comp[nb] < 0 {
+                            comp[nb] = cid
+                            queue.push(nb)
+                        }
+                    }
+                }
+            }
+        }
+        cid += 1
+    }
+    let groups: Vec<Vec<u64>> = Vec.filled(cid.to_u64(), [])
+    for pi in 0..n {
+        if comp[pi] >= 0 {
+            groups[comp[pi].to_u64()].push(pool[pi])
+        }
+    }
+    groups
+}
+
+priv fn sort_f64s(mut v: Vec<f64>) {
+    let n = v.len()
+    for i in 1..n {
+        let x = v[i]
+        let j = i
+        while j > 0 && v[j - 1] > x {
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        v[j] = x
+    }
+}
+
+priv fn face_center(mesh: scalpta.mesh.PolyMesh, fi: u64) -> scalpta.math.Vec3 {
+    let f = mesh.faces[fi]
+    if f.verts.len() == 0 { return scalpta.math.Vec3.zero() }
+    let s = scalpta.math.Vec3.zero()
+    for v in f.verts { s = s.add(mesh.verts[v]) }
+    s.div(f.verts.len().to_f64())
+}
+
+pub fn cylinder_from_faces(mesh: scalpta.mesh.PolyMesh, face_ids: Vec<u64>, known_surf: Option<(scalpta.math.Vec3, scalpta.math.Vec3, f64, bool)>) -> Option<CylinderFeature> {
+    if face_ids.len() == 0 { return .None }
+    let bb = mesh.aabb()
+    let diag = bb.size().len()
+    if diag <= 1e-12 { return .None }
+    let axis = scalpta.math.Vec3.unit_z()
+    let origin = scalpta.math.Vec3.zero()
+    let radius: f64 = 0.0
+    let concave_bore = false
+    if known_surf is .Some(ks) {
+        origin = ks.0
+        axis = ks.1
+        radius = ks.2
+        concave_bore = ks.3
+    } else {
+        // Find pair of non-parallel normals -> candidate cylinder axis.
+        let n0 = mesh.face_normal(face_ids[0])
+        let found_axis: Option<scalpta.math.Vec3> = .None
+        for fi in face_ids {
+            let n1 = mesh.face_normal(fi)
+            let cr = n0.cross(n1)
+            if cr.len() > 0.05 {
+                found_axis = .Some(cr.normalized())
+                break
+            }
+        }
+        if found_axis is .None { return .None }
+        let cand = found_axis ?? scalpta.math.Vec3.unit_z()
+        for fi in face_ids {
+            let n = mesh.face_normal(fi)
+            if std.f64.abs(n.dot(cand)) > 0.12 { return .None }
+        }
+        axis = cand
+        // Fit circle on projected unique vertices.
+        let (u, v) = ortho_basis(axis)
+        let pts: Vec<(f64, f64)> = []
+        let seen: Set<u64> = Set.new()
+        for fi in face_ids {
+            for vi in mesh.faces[fi].verts {
+                if seen.contains(vi) { continue }
+                let _ = seen.insert(vi)
+                let p = mesh.verts[vi]
+                pts.push((p.dot(u), p.dot(v)))
+            }
+        }
+        let fit = fit_circle_2d(pts.clone())
+        if fit is .None { return .None }
+        let (cx, cy, r) = fit ?? (0.0, 0.0, 0.0)
+        if !std.f64.is_finite(r) || r <= 1e-5 * diag || r > 100.0 * diag { return .None }
+        radius = r
+        let t_avg: f64 = 0.0
+        let tn: u64 = 0
+        for fi in face_ids {
+            for vi in mesh.faces[fi].verts {
+                t_avg += mesh.verts[vi].dot(axis)
+                tn += 1
+            }
+        }
+        if tn > 0 { t_avg /= tn.to_f64() }
+        origin = axis.scale(t_avg).add(u.scale(cx)).add(v.scale(cy))
+        // Determine bore vs boss from face normal radial direction.
+        let radial_sum: f64 = 0.0
+        for fi in face_ids {
+            let c = face_center(mesh, fi)
+            let d = c.sub(origin)
+            let radial = d.sub(axis.scale(d.dot(axis))).normalized()
+            radial_sum += mesh.face_normal(fi).dot(radial)
+        }
+        concave_bore = radial_sum < 0.0
+    }
+    // Axial span and rim check
+    let max_tol = std.f64.max(0.04 * radius, 1e-4 * diag)
+    let t_min = std.f64.INFINITY
+    let t_max = -std.f64.INFINITY
+    let seenv: Set<u64> = Set.new()
+    let vcount: u64 = 0
+    for fi in face_ids {
+        for vi in mesh.faces[fi].verts {
+            if seenv.contains(vi) { continue }
+            let _ = seenv.insert(vi)
+            vcount += 1
+            let p = mesh.verts[vi]
+            let d = p.sub(origin)
+            let t = p.dot(axis)
+            let radial = d.sub(axis.scale(d.dot(axis))).len()
+            if std.f64.abs(radial - radius) > max_tol { return .None }
+            if t < t_min { t_min = t }
+            if t > t_max { t_max = t }
+        }
+    }
+    if vcount < 6 { return .None }
+    let height = t_max - t_min
+    if !std.f64.is_finite(height) || height <= 1e-5 * diag { return .None }
+    let (u, v) = ortho_basis(axis)
+    let angles: Vec<f64> = []
+    for fi in face_ids {
+        let c = face_center(mesh, fi)
+        let d = c.sub(origin)
+        angles.push(std.f64.atan2(d.dot(v), d.dot(u)))
+    }
+    sort_f64s(mut angles)
+    let gaps: Vec<f64> = []
+    for i in 0..angles.len() {
+        let gap = if i + 1 < angles.len() {
+            angles[i + 1] - angles[i]
+        } else {
+            scalpta.math.TAU + angles[0] - angles[i]
+        }
+        if gap > 0.0 { gaps.push(gap) } else { gaps.push(0.0) }
+    }
+    sort_f64s(mut gaps)
+    let max_gap = if gaps.len() > 0 { gaps[gaps.len() - 1] } else { scalpta.math.TAU }
+    let med_gap = if gaps.len() > 0 { gaps[gaps.len() / 2] } else { scalpta.math.TAU }
+    let is_full = max_gap <= scalpta.math.deg_to_rad(52.0) && max_gap <= std.f64.max(1.6 * med_gap, 1e-6)
+    let arc_deg = if is_full {
+        360.0
+    } else {
+        std.f64.clamp(scalpta.math.rad_to_deg(360.0 - scalpta.math.rad_to_deg(max_gap) + scalpta.math.rad_to_deg(med_gap)), 0.0, 360.0)
+    }
+    if arc_deg < 175.0 { return .None }
+    let ca = canonical_axis(axis)
+    let t_mid = 0.5 * (t_min + t_max)
+    let center3d = origin.add(ca.scale(t_mid - origin.dot(ca)))
+    .Some(CylinderFeature {
+        kind: if concave_bore { "bore" } else { "boss" }
+        axis_label: axis_label(ca)
+        axis: ca
+        center: center3d
+        radius
+        diameter: 2.0 * radius
+        height
+        arc_deg
+        face_count: face_ids.len()
+        face_indices: face_ids.clone()
+        concave_bore
+    })
+}
+
+/// Detect cylindrical features from analytic metadata (STEP imports).
+pub fn analytic_cylinder_features(mesh: scalpta.mesh.PolyMesh, meta: CadPartMeta) -> Vec<CylinderFeature> {
+    let bb = mesh.aabb()
+    let diag = bb.size().len().max(1e-9)
+    let tol = std.f64.max(1e-4 * diag, 1e-7)
+    let out: Vec<CylinderFeature> = []
+    let used: Vec<bool> = Vec.filled(mesh.faces.len(), false)
+    for fi in 0..mesh.faces.len() {
+        if used[fi] { continue }
+        if part_meta_face_surface(meta, fi) is .Some(pair) {
+            match pair.0 {
+                AnalyticSurface.Cylinder { origin, axis, radius, .. } => {
+                    let same = pair.1
+                    let group: Vec<u64> = [fi]
+                    used[fi] = true
+                    for fj in (fi + 1)..mesh.faces.len() {
+                        if used[fj] { continue }
+                        if part_meta_face_surface(meta, fj) is .Some(p2) {
+                            match p2.0 {
+                                AnalyticSurface.Cylinder { origin: o2, axis: a2, radius: r2, .. } => {
+                                    if p2.1 == same && std.f64.abs(std.f64.abs(axis.dot(a2)) - 1.0) < 1e-4 && std.f64.abs(radius - r2) <= tol {
+                                        let d = o2.sub(origin)
+                                        let perp = d.sub(axis.scale(d.dot(axis))).len()
+                                        if perp <= tol {
+                                            used[fj] = true
+                                            group.push(fj)
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if cylinder_from_faces(mesh, group, .Some((origin, axis, radius, !same))) is .Some(cf) {
+                        out.push(cf.clone())
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Detect cylinder features geometrically from tagged side faces of scripts/meshes.
+pub fn geometric_cylinder_features(mesh: scalpta.mesh.PolyMesh) -> Vec<CylinderFeature> {
+    let side: Vec<u64> = []
+    for fi in 0..mesh.faces.len() {
+        let f = mesh.faces[fi]
+        if face_has_tag(f, "side") || face_has_tag(f, "step_cyl") {
+            side.push(fi)
+        }
+    }
+    if side.len() < 3 { return [] }
+    let groups = faces_connected(mesh, side)
+    let out: Vec<CylinderFeature> = []
+    for g in groups {
+        if g.len() < 3 { continue }
+        if cylinder_from_faces(mesh, g, .None) is .Some(cf) {
+            out.push(cf.clone())
+        }
+    }
+    out
+}
+
+pub fn mesh_cylinder_features(mesh: scalpta.mesh.PolyMesh, meta: CadPartMeta) -> Vec<CylinderFeature> {
+    let out = analytic_cylinder_features(mesh, meta)
+    let geo = geometric_cylinder_features(mesh)
+    for cf in move geo {
+        let duplicate = false
+        for existing in out {
+            if std.f64.abs(existing.radius - cf.radius) < 1e-4 && std.f64.abs(std.f64.abs(existing.axis.dot(cf.axis)) - 1.0) < 1e-3 {
+                let d = existing.center.sub(cf.center)
+                let perp = d.sub(existing.axis.scale(d.dot(existing.axis))).len()
+                if perp < 1e-3 {
+                    duplicate = true
+                    break
+                }
+            }
+        }
+        if !duplicate { out.push(cf.clone()) }
+    }
+    out
+}
+
+// --- Probing -----------------------------------------------------------------
+
+/// Standard Ericson closest point on triangle abc to p.
+pub fn closest_point_on_triangle(p: scalpta.math.Vec3, a: scalpta.math.Vec3, b: scalpta.math.Vec3, c: scalpta.math.Vec3) -> scalpta.math.Vec3 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return a }
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 { return b }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3)
+        return a.add(ab.scale(v))
+    }
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 { return c }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6)
+        return a.add(ac.scale(w))
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return b.add(c.sub(b).scale(w))
+    }
+    let denom = 1.0 / (va + vb + vc)
+    let v = vb * denom
+    let w = vc * denom
+    a.add(ab.scale(v)).add(ac.scale(w))
+}
+
+pub fn probe_mesh_surface_with_meta(part_name: str, mesh: scalpta.mesh.PolyMesh, query_point: [f64; 3], meta: CadPartMeta) -> SurfaceProbeResult fails { CadError } {
+    if mesh.faces.len() == 0 {
+        fail CadError { message: "part '$part_name' has no faces", usage: false }
+    }
+    let q = scalpta.math.Vec3.new(query_point[0], query_point[1], query_point[2])
+    let best_d2 = std.f64.INFINITY
+    let best_face: u64 = 0
+    let best_pt = scalpta.math.Vec3.zero()
+    for fi in 0..mesh.faces.len() {
+        let f = mesh.faces[fi]
+        if f.verts.len() < 3 { continue }
+        let p0 = mesh.verts[f.verts[0]]
+        for k in 1..(f.verts.len() - 1) {
+            let p1 = mesh.verts[f.verts[k]]
+            let p2 = mesh.verts[f.verts[k + 1]]
+            let c = closest_point_on_triangle(q, p0, p1, p2)
+            let d2 = q.sub(c).len_sq()
+            if d2 < best_d2 {
+                best_d2 = d2
+                best_face = fi
+                best_pt = c
+            }
+        }
+    }
+    if !std.f64.is_finite(best_d2) {
+        fail CadError { message: "part '$part_name' contains only degenerate faces", usage: false }
+    }
+    let n = mesh.face_normal(best_face)
+    let n_unit = if n.len_sq() > 1e-24 { n.normalized() } else { scalpta.math.Vec3.unit_z() }
+    let features = mesh_cylinder_features(mesh, meta.clone())
+    let surface = classify_face_surface(mesh, meta, best_face, n_unit, features)
+    let ftag: Option<str> = if mesh.faces[best_face].tags.len() > 0 {
+        .Some(mesh.faces[best_face].tags[0].clone())
+    } else { .None }
+    SurfaceProbeResult {
+        part: part_name.clone()
+        face_index: best_face
+        face_tag: ftag
+        query_point: q
+        closest_point: best_pt
+        distance: std.f64.sqrt(best_d2)
+        normal: n_unit
+        surface
+    }
+}
+
+pub fn probe_mesh_surface(part_name: str, mesh: scalpta.mesh.PolyMesh, query_point: [f64; 3]) -> SurfaceProbeResult fails { CadError } {
+    let r = probe_mesh_surface_with_meta(part_name, mesh, query_point, CadPartMeta.empty())?
+    r
+}
+
+pub fn probe_scene_surface_with_metas(scene: scalpta.scene.Scene, metas: Vec<CadPartMeta>, query_point: [f64; 3], part_filter: Option<str>) -> SurfaceProbeResult fails { CadError } {
+    let best: Option<SurfaceProbeResult> = .None
+    let (names, meshes) = scene.all_parts()
+    for pi in 0..names.len() {
+        let name = names[pi]
+        if part_filter is .Some(pf) && name != pf { continue }
+        let meta = if pi < metas.len() { metas[pi].clone() } else { CadPartMeta.empty() }
+        let hit = probe_mesh_surface_with_meta(name, meshes[pi], query_point, meta) catch { _ => continue }
+        if best is .None {
+            best = .Some(hit)
+        } else if best is .Some(prev) {
+            if hit.distance < prev.distance { best = .Some(hit) }
+        }
+    }
+    if best is .Some(b) { return b }
+    if part_filter is .Some(pf) {
+        fail CadError { message: "part '$pf' not found or has no faces", usage: false }
+    }
+    fail CadError { message: "scene has no faces to probe", usage: false }
+}
+
+pub fn probe_scene_surface(scene: scalpta.scene.Scene, query_point: [f64; 3], part_filter: Option<str>) -> SurfaceProbeResult fails { CadError } {
+    let r = probe_scene_surface_with_metas(scene, [], query_point, part_filter)?
+    r
+}
+
+// --- Named anchors -----------------------------------------------------------
+
+pub struct NamedAnchor {
+    pub name: str
+    pub part: Option<str>
+    pub point: [f64; 3]
+    pub expected_normal: Option<[f64; 3]>
+}
+
+@derive(Copy, Eq, Show)
+pub enum AnchorStatus {
+    OnSurface
+    Drifted
+    Detached
+}
+
+pub struct AnchorCheckResult {
+    pub name: str
+    pub status: AnchorStatus
+    pub part: Option<str>
+    pub displacement: f64
+    pub normal_angle_deg: Option<f64>
+    pub closest_point: Option<[f64; 3]>
+    pub surface: Option<ProbedSurfaceKind>
+    pub message: str
+}
+
+pub fn verify_anchors(scene: scalpta.scene.Scene, anchors: Vec<NamedAnchor>, pos_tol: f64, detach_tol: f64, normal_tol_deg: f64) -> Vec<AnchorCheckResult> {
+    let out: Vec<AnchorCheckResult> = []
+    for a in anchors {
+        let probe = probe_scene_surface(scene, a.point, a.part.clone()) catch {
+            _ => {
+                out.push(AnchorCheckResult {
+                    name: a.name.clone()
+                    status: AnchorStatus.Detached
+                    part: a.part.clone()
+                    displacement: std.f64.INFINITY
+                    normal_angle_deg: .None
+                    closest_point: .None
+                    surface: .None
+                    message: "anchor '${a.name}' detached: probe failed"
+                })
+                continue
+            }
+        }
+        let normal_angle: Option<f64> = .None
+        let normal_ok = true
+        if a.expected_normal is .Some(en) {
+            let an = scalpta.math.Vec3.new(en[0], en[1], en[2]).normalized()
+            let bn = probe.normal.normalized()
+            let dot = std.f64.clamp(an.dot(bn), -1.0, 1.0)
+            let deg = scalpta.math.rad_to_deg(std.f64.acos(dot))
+            normal_angle = .Some(deg)
+            normal_ok = deg <= normal_tol_deg
+        }
+        let status: AnchorStatus = if probe.distance > detach_tol {
+            AnchorStatus.Detached
+        } else if probe.distance > pos_tol || !normal_ok {
+            AnchorStatus.Drifted
+        } else {
+            AnchorStatus.OnSurface
+        }
+        let msg = match status {
+            AnchorStatus.OnSurface => "anchor '${a.name}' remains attached to '${probe.part}'".clone()
+            AnchorStatus.Drifted => "anchor '${a.name}' drifted ${scalpta.math.fmt_f64(probe.distance, 2)} units on '${probe.part}'".clone()
+            AnchorStatus.Detached => "anchor '${a.name}' is ${scalpta.math.fmt_f64(probe.distance, 2)} units away from nearest surface on '${probe.part}'".clone()
+        }
+        out.push(AnchorCheckResult {
+            name: a.name.clone()
+            status
+            part: .Some(probe.part.clone())
+            displacement: probe.distance
+            normal_angle_deg: normal_angle
+            closest_point: .Some([probe.closest_point.x, probe.closest_point.y, probe.closest_point.z])
+            surface: .Some(probe.surface)
+            message: msg
+        })
+    }
+    out
+}
+
+// --- JSON serialization ------------------------------------------------------
+
+pub fn vec3_json(v: scalpta.math.Vec3) -> str {
+    "[${jnum(v.x)}, ${jnum(v.y)}, ${jnum(v.z)}]"
+}
+
+pub fn probed_surface_json(s: ProbedSurfaceKind) -> str {
+    let b = std.bytes.Bytes.new()
+    match s {
+        .Plane { normal } => {
+            b.push_str("{\"kind\": \"plane\", \"normal\": ")
+            b.push_str(vec3_json(normal))
+            b.push_str("}")
+        }
+        .Cylinder { diameter, radius, axis, origin, concave_bore } => {
+            b.push_str("{\"kind\": \"cylinder\", \"diameter\": ")
+            b.push_str(jnum(diameter))
+            b.push_str(", \"radius\": ")
+            b.push_str(jnum(radius))
+            b.push_str(", \"axis\": ")
+            b.push_str(vec3_json(axis))
+            b.push_str(", \"origin\": ")
+            b.push_str(vec3_json(origin))
+            b.push_str(", \"concave_bore\": ")
+            b.push_str(if concave_bore { "true" } else { "false" })
+            b.push_str("}")
+        }
+        .Cone { apex, axis, half_angle_deg, concave } => {
+            b.push_str("{\"kind\": \"cone\", \"apex\": ")
+            b.push_str(vec3_json(apex))
+            b.push_str(", \"axis\": ")
+            b.push_str(vec3_json(axis))
+            b.push_str(", \"half_angle_deg\": ")
+            b.push_str(jnum(half_angle_deg))
+            b.push_str(", \"concave\": ")
+            b.push_str(if concave { "true" } else { "false" })
+            b.push_str("}")
+        }
+        .Sphere { center, diameter, radius, concave } => {
+            b.push_str("{\"kind\": \"sphere\", \"center\": ")
+            b.push_str(vec3_json(center))
+            b.push_str(", \"diameter\": ")
+            b.push_str(jnum(diameter))
+            b.push_str(", \"radius\": ")
+            b.push_str(jnum(radius))
+            b.push_str(", \"concave\": ")
+            b.push_str(if concave { "true" } else { "false" })
+            b.push_str("}")
+        }
+        .Torus { center, axis, major_diameter, minor_diameter, concave } => {
+            b.push_str("{\"kind\": \"torus\", \"center\": ")
+            b.push_str(vec3_json(center))
+            b.push_str(", \"axis\": ")
+            b.push_str(vec3_json(axis))
+            b.push_str(", \"major_diameter\": ")
+            b.push_str(jnum(major_diameter))
+            b.push_str(", \"minor_diameter\": ")
+            b.push_str(jnum(minor_diameter))
+            b.push_str(", \"concave\": ")
+            b.push_str(if concave { "true" } else { "false" })
+            b.push_str("}")
+        }
+        .Freeform { normal } => {
+            b.push_str("{\"kind\": \"freeform\", \"normal\": ")
+            b.push_str(vec3_json(normal))
+            b.push_str("}")
+        }
+    }
+    b.to_str() ?? "{}"
+}
+
+pub fn probe_result_json(hit: SurfaceProbeResult) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n  \"part\": ")
+    b.push_str(jstr(hit.part))
+    b.push_str(",\n  \"face_index\": ${hit.face_index}")
+    if hit.face_tag is .Some(t) {
+        b.push_str(",\n  \"face_tag\": ")
+        b.push_str(jstr(t))
+    }
+    b.push_str(",\n  \"query_point\": ")
+    b.push_str(vec3_json(hit.query_point))
+    b.push_str(",\n  \"closest_point\": ")
+    b.push_str(vec3_json(hit.closest_point))
+    b.push_str(",\n  \"distance\": ")
+    b.push_str(jnum(hit.distance))
+    b.push_str(",\n  \"normal\": ")
+    b.push_str(vec3_json(hit.normal))
+    b.push_str(",\n  \"surface\": ")
+    b.push_str(probed_surface_json(hit.surface))
+    b.push_str("\n}")
+    b.to_str() ?? "{}"
+}
+
+test "probe box cylinder bore and plane inference" {
+    let sc = scalpta.scene.Scene.new()
+    let _ = scalpta.lang.eval_script(mut sc, .Pipe, "units(\"mm\")\nplate = box(40, 40, 10) | cut(cyl(8.0, 20, segs=32))\n", .None)?
+    let hit = probe_scene_surface(sc, [7.9, 0.0, 0.0], .None)?
+    match hit.surface {
+        .Cylinder { diameter, concave_bore, .. } => {
+            assert std.f64.abs(diameter - 16.0) < 1e-2
+            assert concave_bore
+        }
+        _ => assert false
+    }
+    let top = probe_scene_surface(sc, [15.0, 0.0, 5.0], .Some("plate"))?
+    match top.surface {
+        .Plane { normal } => assert normal.z > 0.99
+        _ => assert false
+    }
+}

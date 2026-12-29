@@ -1,0 +1,924 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scalpta contributors, 2026-12-28: raw readers for VOX, AMF, X3D, WRL.
+
+namespace scalpta.convert_fmt
+
+@derive(Copy)
+pub struct Voxel {
+    pub x: u8
+    pub y: u8
+    pub z: u8
+    pub ci: u8
+}
+
+priv fn vox_parse_chunks(
+    bytes: [u8],
+    start: u64,
+    end: u64,
+    mut models: Vec<Vec<Voxel>>,
+    mut palette: Vec<Rgba8>,
+    depth: u64
+) fails { CodecError } {
+    if depth > 16 { fail codec_error("VOX chunk nesting too deep") }
+    let cur: u64 = start
+    while cur + 12 <= end {
+        let id0 = bytes[cur]
+        let id1 = bytes[cur + 1]
+        let id2 = bytes[cur + 2]
+        let id3 = bytes[cur + 3]
+        let content_sz = read_u32_le(bytes, cur + 4).to_u64()
+        let children_sz = read_u32_le(bytes, cur + 8).to_u64()
+        let content_start = cur + 12
+        let content_end = content_start + content_sz
+        if content_end > end { fail codec_error("truncated VOX chunk content") }
+        let child_end = content_end + children_sz
+        if child_end > end { fail codec_error("truncated VOX children chunk") }
+        if id0 == 'X' && id1 == 'Y' && id2 == 'Z' && id3 == 'I' {
+            if content_sz < 4 { fail codec_error("truncated VOX XYZI chunk") }
+            let n = read_u32_le(bytes, content_start).to_u64()
+            if n > 100000 || content_start + 4 + n * 4 > content_end {
+                fail codec_error("VOX XYZI voxel count out of bounds")
+            }
+            let vox: Vec<Voxel> = Vec.with_capacity(n)
+            for i in 0..n {
+                let o = content_start + 4 + i * 4
+                vox.push(Voxel { x: bytes[o], y: bytes[o + 1], z: bytes[o + 2], ci: bytes[o + 3] })
+            }
+            models.push(vox)
+        } else if id0 == 'R' && id1 == 'G' && id2 == 'B' && id3 == 'A' && content_sz >= 1024 {
+            for i in 0..255u64 {
+                let o = content_start + i * 4
+                palette[i + 1] = Rgba8 { r: bytes[o], g: bytes[o + 1], b: bytes[o + 2], a: bytes[o + 3] }
+            }
+        }
+        if children_sz > 0 {
+            vox_parse_chunks(bytes, content_end, child_end, mut models, mut palette, depth + 1)?
+        }
+        cur = child_end
+    }
+}
+
+pub fn read_vox_raw(raw: [u8]) -> RawImport fails { CodecError } {
+    if raw.len() < 20 || raw[0] != 'V' || raw[1] != 'O' || raw[2] != 'X' || raw[3] != ' ' {
+        fail codec_error("invalid VOX header (expected 'VOX ')")
+    }
+    let models: Vec<Vec<Voxel>> = []
+    let palette = vox_default_palette()
+    vox_parse_chunks(raw, 8, raw.len(), mut models, mut palette, 0)?
+
+    let parts: Vec<NamedMesh> = []
+    let total_faces: u64 = 0
+    for mi in 0..models.len() {
+        let vox_list = models[mi]
+        if vox_list.is_empty() { continue }
+        let occupied: Set<(i64, i64, i64)> = Set.new()
+        for v in vox_list {
+            occupied.insert((v.x.to_i64(), v.y.to_i64(), v.z.to_i64()))
+        }
+        let mesh = scalpta.mesh.PolyMesh.new()
+        let vid_map: Map<(u64, u64, u64), u64> = Map.new()
+        let mat_map: Map<u8, u64> = Map.new()
+        // 6 face directions with CCW outward corners
+        let dirs: [[i64; 3]; 6] = [
+            [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]
+        ]
+        let corners: [[[f64; 3]; 4]; 6] = [
+            [[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0], [1.0, 0.0, 1.0]],
+            [[0.0, 1.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 1.0]],
+            [[1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 1.0], [1.0, 1.0, 1.0]],
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+            [[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]],
+            [[0.0, 1.0, 0.0], [1.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+        ]
+        for v in vox_list {
+            let ci = v.ci
+            let mid = if mat_map.lookup(ci) is .Some(existing) {
+                existing
+            } else {
+                let col = palette[ci.to_u64()]
+                let mat = scalpta.mesh.Material {
+                    name: "vox_${ci}"
+                    r: col.r.to_f64() / 255.0
+                    g: col.g.to_f64() / 255.0
+                    b: col.b.to_f64() / 255.0
+                    alpha: col.a.to_f64() / 255.0
+                }
+                let idx = if mat_map.is_empty() {
+                    mesh.materials[0] = mat
+                    0u64
+                } else {
+                    mesh.add_material(mat)
+                }
+                mat_map.insert(ci, idx)
+                idx
+            }
+            for di in 0..6u64 {
+                let d = dirs[di]
+                let nx = v.x.to_i64() + d[0]
+                let ny = v.y.to_i64() + d[1]
+                let nz = v.z.to_i64() + d[2]
+                if occupied.contains((nx, ny, nz)) { continue }
+                if total_faces >= 200000 { fail codec_error("VOX exceeds max face budget") }
+                let ring: Vec<u64> = Vec.with_capacity(4)
+                for c in 0..4u64 {
+                    let cp = corners[di][c]
+                    let px = v.x.to_f64() + cp[0]
+                    let py = v.y.to_f64() + cp[1]
+                    let pz = v.z.to_f64() + cp[2]
+                    let key = (px.to_u64(), py.to_u64(), pz.to_u64())
+                    if vid_map.lookup(key) is .Some(vi) {
+                        ring.push(vi)
+                    } else {
+                        let vi = mesh.add_vert(scalpta.math.Vec3.new(px, py, pz))
+                        vid_map.insert(key, vi)
+                        ring.push(vi)
+                    }
+                }
+                let f = scalpta.mesh.Face.new(ring, ["imported"])
+                f.material_id = mid
+                mesh.add_face(move f)
+            }
+        }
+        if !mesh.faces.is_empty() {
+            ensure_outward(mut mesh)
+            parts.push(NamedMesh { name: "vox_${mi + 1}", mesh })
+        }
+    }
+    if parts.is_empty() { fail codec_error("VOX file contained no voxels") }
+    RawImport { parts, unit: .None, file_yup: false }
+}
+
+// ---------------------------------------------------------------------------
+// AMF
+// ---------------------------------------------------------------------------
+
+pub fn read_amf_raw(raw: [u8]) -> RawImport fails { CodecError } {
+    let xml_bytes: Vec<u8> = if raw.len() >= 4 && raw[0] == 'P' && raw[1] == 'K' && raw[2] == 3 && raw[3] == 4 {
+        let entries = read_zip_entries(raw, 64 * 1024 * 1024)?
+        let found: Option<Vec<u8>> = .None
+        for e in entries {
+            let low = scalpta.units.to_ascii_lower(e.0)
+            if (low.ends_with(".amf") || low.ends_with(".xml")) && found.is_none() {
+                found = .Some(e.1)
+            }
+        }
+        if found is .Some(data) { data } else { fail codec_error("compressed AMF archive contains no XML payload") }
+    } else {
+        std.slice.to_vec(raw)
+    }
+    let xml = std.text.from_utf8_slice(xml_bytes) catch { _ => fail codec_error("AMF invalid UTF-8") }
+    let toks = scan_xml(xml)?
+
+    let unit = scalpta.units.Unit.Millimeter
+    let parts: Vec<NamedMesh> = []
+    let used: Set<str> = Set.new()
+    let amf_materials: Map<str, [f64; 4]> = Map.new()
+
+    let in_object = false
+    let obj_name = ""
+    let raw_verts: Vec<scalpta.math.Vec3> = []
+    let raw_tris: Vec<(u64, u64, u64)> = []
+    let vol_color: Option<[f64; 4]> = .None
+    let vol_mat_id = ""
+    let cur_amf_mat_id = ""
+    let in_color = false
+    let in_meta_name = false
+    let text_tag = ""
+    let text_buf = ""
+    let cur_xyz: [f64; 3] = [0.0, 0.0, 0.0]
+    let cur_tri: [u64; 3] = [0, 0, 0]
+    let cur_rgba: [f64; 4] = [1.0, 1.0, 1.0, 1.0]
+    let cur_r: f64 = 1.0
+    let cur_g: f64 = 1.0
+    let cur_b: f64 = 1.0
+    let cur_a: f64 = 1.0
+    let total_faces: u64 = 0
+
+    for ti in 0..toks.len() {
+        let kind = toks[ti].kind
+        let local = xml_local_name(toks[ti].name)
+        if kind == 3 {
+            if !text_tag.is_empty() { text_buf.push(toks[ti].text) }
+            continue
+        }
+        if kind == 1 {
+            let captured: Option<str> = if text_tag == local {
+                text_tag = ""
+                let t = text_buf.clone()
+                text_buf = ""
+                Option.Some(t)
+            } else { Option.None }
+            if local == "metadata" && in_meta_name {
+                in_meta_name = false
+                if captured is .Some(s) {
+                    let trimmed = s.trim()
+                    if !trimmed.is_empty() { obj_name = trimmed.clone() }
+                }
+            } else if local == "x" {
+                if captured is .Some(s) {
+                    cur_xyz[0] = std.num.parse_f64(s.trim()) catch { _ => fail codec_error("AMF x: bad number") }
+                }
+            } else if local == "y" {
+                if captured is .Some(s) {
+                    cur_xyz[1] = std.num.parse_f64(s.trim()) catch { _ => fail codec_error("AMF y: bad number") }
+                }
+            } else if local == "z" {
+                if captured is .Some(s) {
+                    cur_xyz[2] = std.num.parse_f64(s.trim()) catch { _ => fail codec_error("AMF z: bad number") }
+                }
+            } else if local == "vertex" {
+                if raw_verts.len() >= 600000 { fail codec_error("AMF exceeds max vertex budget") }
+                for v in cur_xyz {
+                    if !std.f64.is_finite(v) { fail codec_error("AMF contains non-finite vertex coordinate") }
+                }
+                raw_verts.push(scalpta.math.Vec3.new(cur_xyz[0], cur_xyz[1], cur_xyz[2]))
+                cur_xyz = [0.0, 0.0, 0.0]
+            } else if local == "v1" {
+                if captured is .Some(s) { cur_tri[0] = std.num.parse_u64(s.trim()) catch { _ => fail codec_error("AMF v1: bad index") } }
+            } else if local == "v2" {
+                if captured is .Some(s) { cur_tri[1] = std.num.parse_u64(s.trim()) catch { _ => fail codec_error("AMF v2: bad index") } }
+            } else if local == "v3" {
+                if captured is .Some(s) { cur_tri[2] = std.num.parse_u64(s.trim()) catch { _ => fail codec_error("AMF v3: bad index") } }
+            } else if local == "triangle" {
+                if total_faces >= 200000 { fail codec_error("AMF exceeds max face budget") }
+                raw_tris.push((cur_tri[0], cur_tri[1], cur_tri[2]))
+                total_faces += 1
+                cur_tri = [0, 0, 0]
+            } else if local == "r" && in_color {
+                if captured is .Some(s) {
+                    cur_r = std.num.clamp(std.num.parse_f64(s.trim()) catch { _ => cur_r }, 0.0, 1.0)
+                }
+            } else if local == "g" && in_color {
+                if captured is .Some(s) {
+                    cur_g = std.num.clamp(std.num.parse_f64(s.trim()) catch { _ => cur_g }, 0.0, 1.0)
+                }
+            } else if local == "b" && in_color {
+                if captured is .Some(s) {
+                    cur_b = std.num.clamp(std.num.parse_f64(s.trim()) catch { _ => cur_b }, 0.0, 1.0)
+                }
+            } else if local == "a" && in_color {
+                if captured is .Some(s) {
+                    cur_a = std.num.clamp(std.num.parse_f64(s.trim()) catch { _ => cur_a }, 0.0, 1.0)
+                }
+            } else if local == "color" {
+                in_color = false
+                cur_rgba = [cur_r, cur_g, cur_b, cur_a]
+                if !cur_amf_mat_id.is_empty() {
+                    amf_materials.insert(cur_amf_mat_id.clone(), cur_rgba)
+                } else if in_object {
+                    vol_color = .Some(cur_rgba)
+                }
+                cur_r = 1.0
+                cur_g = 1.0
+                cur_b = 1.0
+                cur_a = 1.0
+            } else if local == "material" {
+                cur_amf_mat_id = ""
+            } else if local == "object" && in_object {
+                in_object = false
+                let mesh = scalpta.mesh.PolyMesh.new()
+                let resolved: Option<[f64; 4]> = if vol_color is .Some(c) {
+                    vol_color
+                } else if !vol_mat_id.is_empty() {
+                    amf_materials.lookup(vol_mat_id.clone())
+                } else { .None }
+                if resolved is .Some(c) {
+                    mesh.materials[0] = scalpta.mesh.Material {
+                        name: if obj_name.is_empty() { "amf_mat" } else { obj_name.clone() }
+                        r: c[0], g: c[1], b: c[2], alpha: c[3]
+                    }
+                }
+                for tri in raw_tris {
+                    if tri.0 >= raw_verts.len() || tri.1 >= raw_verts.len() || tri.2 >= raw_verts.len() {
+                        fail codec_error("AMF triangle vertex index out of bounds")
+                    }
+                    let a = mesh.add_vert(raw_verts[tri.0])
+                    let b = mesh.add_vert(raw_verts[tri.1])
+                    let c = mesh.add_vert(raw_verts[tri.2])
+                    if a != b && b != c && c != a {
+                        mesh.add_face(scalpta.mesh.Face.tri(a, b, c, "imported"))
+                    }
+                }
+                raw_verts.clear()
+                raw_tris.clear()
+                vol_color = .None
+                vol_mat_id = ""
+                if !mesh.faces.is_empty() {
+                    mesh.weld(1e-7)
+                    ensure_outward(mut mesh)
+                    let unique = unique_name(obj_name.clone(), mut used)
+                    parts.push(NamedMesh { name: unique, mesh })
+                }
+                obj_name = ""
+            }
+            continue
+        }
+        // start or self-closing
+        match local {
+            "amf" => {
+                if xml_attr(toks[ti], "unit") is .Some(u) { unit = parse_unit_name(u) }
+            }
+            "material" if !in_object => {
+                cur_amf_mat_id = xml_attr(toks[ti], "id") ?? ""
+            }
+            "object" => {
+                in_object = true
+                let id = xml_attr(toks[ti], "id") ?? ""
+                obj_name = if id.is_empty() { "object" } else { "object_${id}" }
+                raw_verts.clear()
+                raw_tris.clear()
+                vol_color = .None
+                vol_mat_id = ""
+            }
+            "volume" if in_object => {
+                if vol_mat_id.is_empty() { vol_mat_id = xml_attr(toks[ti], "materialid") ?? "" }
+            }
+            "metadata" if in_object && kind == 0 => {
+                let ty = scalpta.units.to_ascii_lower(xml_attr(toks[ti], "type") ?? "")
+                if ty == "name" {
+                    in_meta_name = true
+                    text_tag = "metadata"
+                    text_buf = ""
+                }
+            }
+            "color" if in_object || !cur_amf_mat_id.is_empty() => {
+                in_color = true
+                cur_rgba = [1.0, 1.0, 1.0, 1.0]
+                cur_r = 1.0
+                cur_g = 1.0
+                cur_b = 1.0
+                cur_a = 1.0
+            }
+            "x" if kind == 0 => { text_tag = "x"; text_buf = "" }
+            "y" if kind == 0 => { text_tag = "y"; text_buf = "" }
+            "z" if kind == 0 => { text_tag = "z"; text_buf = "" }
+            "v1" if kind == 0 => { text_tag = "v1"; text_buf = "" }
+            "v2" if kind == 0 => { text_tag = "v2"; text_buf = "" }
+            "v3" if kind == 0 => { text_tag = "v3"; text_buf = "" }
+            "r" if in_color && kind == 0 => { text_tag = "r"; text_buf = "" }
+            "g" if in_color && kind == 0 => { text_tag = "g"; text_buf = "" }
+            "b" if in_color && kind == 0 => { text_tag = "b"; text_buf = "" }
+            "a" if in_color && kind == 0 => { text_tag = "a"; text_buf = "" }
+            _ => {}
+        }
+        let _ = kind
+    }
+    if parts.is_empty() { fail codec_error("AMF contained no valid triangle meshes") }
+    RawImport { parts, unit: .Some(unit), file_yup: false }
+}
+
+// ---------------------------------------------------------------------------
+// X3D
+// ---------------------------------------------------------------------------
+
+struct X3dCtx {
+    pub parts: Vec<NamedMesh>
+    pub used: Set<str>
+    pub total_faces: u64
+}
+
+priv fn x3d_flush_shape(
+    points: Vec<scalpta.math.Vec3>,
+    coord_idx: Vec<i64>,
+    tri_idx: Vec<u64>,
+    xf: Mat4,
+    col: Option<[f64; 4]>,
+    name: str,
+    mut ctx: X3dCtx
+) fails { CodecError } {
+    if points.is_empty() { return }
+    let faces: Vec<Vec<u64>> = []
+    if !coord_idx.is_empty() {
+        let ring: Vec<u64> = []
+        for idx in coord_idx {
+            if idx < 0 {
+                if ring.len() >= 3 { faces.push(ring.clone()) }
+                ring.clear()
+            } else {
+                ring.push(idx.to_u64())
+            }
+        }
+        if ring.len() >= 3 { faces.push(ring.clone()) }
+    } else if !tri_idx.is_empty() {
+        let k: u64 = 0
+        while k + 2 < tri_idx.len() {
+            let fv: Vec<u64> = [tri_idx[k], tri_idx[k + 1], tri_idx[k + 2]]
+            faces.push(fv)
+            k += 3
+        }
+    }
+    if faces.is_empty() { return }
+    let flip = mat4_det3(xf) < 0.0
+    let mesh = scalpta.mesh.PolyMesh.new()
+    if col is .Some(c) {
+        mesh.materials[0] = scalpta.mesh.Material {
+            name: if name.is_empty() { "x3d_mat" } else { name.clone() }
+            r: c[0], g: c[1], b: c[2], alpha: c[3]
+        }
+    }
+    for p in points {
+        mesh.add_vert(mat4_apply(xf, p))
+    }
+    let nv = mesh.verts.len()
+    for f in faces {
+        if ctx.total_faces >= 200000 { fail codec_error("X3D exceeds max face budget") }
+        let ring: Vec<u64> = []
+        for raw_vi in f {
+            if raw_vi >= nv { fail codec_error("X3D coordinate index out of bounds") }
+            if ring.len() == 0 || ring[ring.len() - 1] != raw_vi { ring.push(raw_vi) }
+        }
+        if ring.len() >= 3 && ring[0] == ring[ring.len() - 1] { ring.truncate(ring.len() - 1) }
+        if flip { ring.reverse() }
+        if ring.len() >= 3 {
+            mesh.add_face(scalpta.mesh.Face.new(ring, ["imported"]))
+            ctx.total_faces += 1
+        }
+    }
+    if !mesh.faces.is_empty() {
+        mesh.weld(1e-7)
+        ensure_outward(mut mesh)
+        let unique = unique_name(if name.is_empty() { "shape" } else { name.clone() }, mut ctx.used)
+        ctx.parts.push(NamedMesh { name: unique, mesh })
+    }
+}
+
+pub fn read_x3d_raw(raw: [u8]) -> RawImport fails { CodecError } {
+    let xml = std.text.from_utf8_slice(raw) catch { _ => fail codec_error("X3D invalid UTF-8") }
+    let toks = scan_xml(xml)?
+    let xf_stack: Vec<Mat4> = [mat4_identity()]
+    let name_stack: Vec<str> = []
+    let cur_color: Option<[f64; 4]> = .None
+    let cur_coord_index: Vec<i64> = []
+    let cur_tri_index: Vec<u64> = []
+    let cur_points: Vec<scalpta.math.Vec3> = []
+    let ctx = X3dCtx { parts: [], used: Set.new(), total_faces: 0 }
+
+    for ti in 0..toks.len() {
+        let kind = toks[ti].kind
+        if kind == 3 { continue }
+        let local = xml_local_name(toks[ti].name)
+        if kind == 1 {
+            if local == "Transform" {
+                if xf_stack.len() > 1 { xf_stack.truncate(xf_stack.len() - 1) }
+                if !name_stack.is_empty() { name_stack.truncate(name_stack.len() - 1) }
+            } else if local == "Group" || local == "Shape" {
+                if local == "Shape" { cur_color = .None }
+                if !name_stack.is_empty() { name_stack.truncate(name_stack.len() - 1) }
+            } else if local == "IndexedFaceSet" || local == "IndexedTriangleSet" {
+                let xf = if xf_stack.len() > 0 { xf_stack[xf_stack.len() - 1] } else { mat4_identity() }
+                let name = ""
+                let si = name_stack.len()
+                while si > 0 {
+                    let idx = si - 1
+                    if !name_stack[idx].is_empty() { name = name_stack[idx].clone(); break }
+                    si -= 1
+                }
+                let nm = if name.is_empty() { "shape" } else { name }
+                x3d_flush_shape(cur_points, cur_coord_index, cur_tri_index, xf, cur_color, nm, mut ctx)?
+                cur_points.clear()
+                cur_coord_index.clear()
+                cur_tri_index.clear()
+            }
+            continue
+        }
+        match local {
+            "Transform" if kind == 0 => {
+                let m = if xf_stack.len() > 0 { xf_stack[xf_stack.len() - 1] } else { mat4_identity() }
+                if xml_attr(toks[ti], "translation") is .Some(t) {
+                    let v = parse_f64_list(t)
+                    if v.len() >= 3 { m = mat4_mul(m, mat4_translate(v[0], v[1], v[2])) }
+                }
+                if xml_attr(toks[ti], "rotation") is .Some(r) {
+                    let v = parse_f64_list(r)
+                    if v.len() >= 4 { m = mat4_mul(m, mat4_from_axis_angle(scalpta.math.Vec3.new(v[0], v[1], v[2]), scalpta.math.deg_to_rad(v[3]))) }
+                }
+                if xml_attr(toks[ti], "scale") is .Some(s) {
+                    let v = parse_f64_list(s)
+                    if v.len() >= 3 { m = mat4_mul(m, mat4_scale(v[0], v[1], v[2])) }
+                }
+                xf_stack.push(m)
+                name_stack.push(xml_attr(toks[ti], "DEF") ?? "")
+            }
+            "Group" if kind == 0 => {
+                name_stack.push(xml_attr(toks[ti], "DEF") ?? "")
+            }
+            "Shape" if kind == 0 => {
+                name_stack.push(xml_attr(toks[ti], "DEF") ?? "")
+            }
+            "Material" => {
+                if xml_attr(toks[ti], "diffuseColor") is .Some(dc) {
+                    let c = parse_f64_list(dc)
+                    if c.len() >= 3 {
+                        let trans = std.num.parse_f64(xml_attr(toks[ti], "transparency") ?? "0") catch { _ => 0.0 }
+                        cur_color = .Some([
+                            scalpta.math.clamp_f64(c[0], 0.0, 1.0),
+                            scalpta.math.clamp_f64(c[1], 0.0, 1.0),
+                            scalpta.math.clamp_f64(c[2], 0.0, 1.0),
+                            scalpta.math.clamp_f64(1.0 - trans, 0.0, 1.0)
+                        ])
+                    }
+                }
+            }
+            "IndexedFaceSet" => {
+                cur_points.clear()
+                cur_tri_index.clear()
+                cur_coord_index.clear()
+                if xml_attr(toks[ti], "coordIndex") is .Some(ci) { cur_coord_index = parse_i64_list(ci) }
+            }
+            "IndexedTriangleSet" => {
+                cur_points.clear()
+                cur_coord_index.clear()
+                cur_tri_index.clear()
+                if xml_attr(toks[ti], "index") is .Some(ix) { cur_tri_index = parse_u64_list(ix) }
+            }
+            "Coordinate" => {
+                if xml_attr(toks[ti], "point") is .Some(p) {
+                    let nums = parse_f64_list(p)
+                    if nums.len() / 3 > 600000 { fail codec_error("X3D exceeds max vertex budget") }
+                    cur_points.clear()
+                    let k: u64 = 0
+                    while k + 2 < nums.len() {
+                        cur_points.push(scalpta.math.Vec3.new(nums[k], nums[k + 1], nums[k + 2]))
+                        k += 3
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if ctx.parts.is_empty() { fail codec_error("X3D contained no valid IndexedFaceSet/IndexedTriangleSet meshes") }
+    RawImport { parts: ctx.parts, unit: .None, file_yup: true }
+}
+
+// ---------------------------------------------------------------------------
+// WRL / VRML 2.0
+// ---------------------------------------------------------------------------
+
+pub struct WrlTok {
+    /// 0 = {, 1 = }, 2 = [, 3 = ], 4 = word
+    pub kind: u8
+    pub word: str
+}
+
+priv fn wrl_tokenize(src: str) -> Vec<WrlTok> {
+    let out: Vec<WrlTok> = []
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let c = src.byte(i)
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',' { i += 1; continue }
+        if c == '#' {
+            while i < n && src.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if c == '"' {
+            i += 1
+            let start = i
+            while i < n && src.byte(i) != '"' {
+                if src.byte(i) == '\\' && i + 1 < n { i += 2 } else { i += 1 }
+            }
+            out.push(WrlTok { kind: 4, word: src[start..i].clone() })
+            if i < n { i += 1 }
+            continue
+        }
+        if c == '{' { out.push(WrlTok { kind: 0, word: "" }); i += 1; continue }
+        if c == '}' { out.push(WrlTok { kind: 1, word: "" }); i += 1; continue }
+        if c == '[' { out.push(WrlTok { kind: 2, word: "" }); i += 1; continue }
+        if c == ']' { out.push(WrlTok { kind: 3, word: "" }); i += 1; continue }
+        let start = i
+        while i < n {
+            let ch = src.byte(i)
+            if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == ',' || ch == '#' || ch == '"'
+                || ch == '{' || ch == '}' || ch == '[' || ch == ']' { break }
+            i += 1
+        }
+        out.push(WrlTok { kind: 4, word: src[start..i].clone() })
+    }
+    out
+}
+
+struct WrlParser {
+    pub toks: Vec<WrlTok>
+    pub pos: u64
+    pub parts: Vec<NamedMesh>
+    pub used: Set<str>
+    pub total_faces: u64
+}
+
+priv fn wrl_peek_kind(p: WrlParser) -> u8 {
+    if p.pos < p.toks.len() { p.toks[p.pos].kind } else { 255 }
+}
+
+priv fn wrl_peek_word(p: WrlParser) -> str {
+    if p.pos < p.toks.len() && p.toks[p.pos].kind == 4 { p.toks[p.pos].word.clone() } else { "" }
+}
+
+priv fn wrl_next_f64(mut p: WrlParser) -> Option<f64> {
+    if p.pos < p.toks.len() && p.toks[p.pos].kind == 4 {
+        let v = std.num.parse_f64(p.toks[p.pos].word) catch { _ => return .None }
+        if std.f64.is_finite(v) { p.pos += 1; return .Some(v) }
+    }
+    .None
+}
+
+priv fn wrl_skip_balanced(mut p: WrlParser, open_kind: u8, close_kind: u8) {
+    if wrl_peek_kind(p) != open_kind { return }
+    p.pos += 1
+    let depth: u64 = 1
+    while p.pos < p.toks.len() {
+        let k = p.toks[p.pos].kind
+        p.pos += 1
+        if k == open_kind { depth += 1 }
+        else if k == close_kind {
+            depth -= 1
+            if depth == 0 { break }
+        }
+    }
+}
+
+priv fn wrl_parse_f64_array(mut p: WrlParser) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if wrl_peek_kind(p) != 2 { return out }
+    p.pos += 1
+    while p.pos < p.toks.len() {
+        let k = p.toks[p.pos].kind
+        if k == 3 { p.pos += 1; break }
+        if k == 4 {
+            let v = std.num.parse_f64(p.toks[p.pos].word) catch { _ => 0.0 }
+            if std.f64.is_finite(v) { out.push(v) }
+        }
+        p.pos += 1
+    }
+    out
+}
+
+priv fn wrl_parse_i64_array(mut p: WrlParser) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if wrl_peek_kind(p) != 2 { return out }
+    p.pos += 1
+    while p.pos < p.toks.len() {
+        let k = p.toks[p.pos].kind
+        if k == 3 { p.pos += 1; break }
+        if k == 4 {
+            let v = std.num.parse_i64(p.toks[p.pos].word) catch { _ => 0i64 }
+            out.push(v)
+        }
+        p.pos += 1
+    }
+    out
+}
+
+priv fn wrl_parse_ifs(
+    mut p: WrlParser,
+    name: str,
+    xf: Mat4,
+    color: Option<[f64; 4]>
+) fails { CodecError } {
+    p.pos += 1
+    let pts: Vec<scalpta.math.Vec3> = []
+    let coord_idx: Vec<i64> = []
+    let depth: u64 = 1
+    while p.pos < p.toks.len() {
+        let k = p.toks[p.pos].kind
+        if k == 0 {
+            p.pos += 1
+            depth += 1
+        } else if k == 1 {
+            p.pos += 1
+            depth -= 1
+            if depth == 0 { break }
+        } else if k == 2 {
+            wrl_skip_balanced(mut p, 2, 3)
+        } else if k == 3 {
+            p.pos += 1
+        } else {
+            let w = p.toks[p.pos].word.clone()
+            p.pos += 1
+            if w == "point" {
+                let nums = wrl_parse_f64_array(mut p)
+                if nums.len() / 3 > 600000 { fail codec_error("VRML exceeds max vertex budget") }
+                pts.clear()
+                let j: u64 = 0
+                while j + 2 < nums.len() {
+                    pts.push(scalpta.math.Vec3.new(nums[j], nums[j + 1], nums[j + 2]))
+                    j += 3
+                }
+            } else if w == "coordIndex" {
+                let idxs = wrl_parse_i64_array(mut p)
+                coord_idx = idxs.clone()
+            }
+        }
+    }
+    if pts.is_empty() || coord_idx.is_empty() { return }
+    let flip = mat4_det3(xf) < 0.0
+    let mesh = scalpta.mesh.PolyMesh.new()
+    if color is .Some(c) {
+        mesh.materials[0] = scalpta.mesh.Material { name: name.clone(), r: c[0], g: c[1], b: c[2], alpha: c[3] }
+    }
+    for p0 in pts { mesh.add_vert(mat4_apply(xf, p0)) }
+    let nv = mesh.verts.len()
+    let ring: Vec<u64> = []
+    for idx in coord_idx {
+        if idx < 0 {
+            if ring.len() >= 3 {
+                if p.total_faces >= 200000 { fail codec_error("VRML exceeds max face budget") }
+                if ring[0] == ring[ring.len() - 1] { ring.truncate(ring.len() - 1) }
+                if flip { ring.reverse() }
+                if ring.len() >= 3 {
+                    mesh.add_face(scalpta.mesh.Face.new(ring.clone(), ["imported"]))
+                    p.total_faces += 1
+                }
+            }
+            ring.clear()
+        } else {
+            let vi = idx.to_u64()
+            if vi >= nv { fail codec_error("VRML coordIndex out of bounds") }
+            if ring.len() == 0 || ring[ring.len() - 1] != vi { ring.push(vi) }
+        }
+    }
+    // trailing ring without terminator
+    if ring.len() >= 3 {
+        if ring[0] == ring[ring.len() - 1] { ring.truncate(ring.len() - 1) }
+        if flip { ring.reverse() }
+        if ring.len() >= 3 { mesh.add_face(scalpta.mesh.Face.new(ring, ["imported"])) }
+    }
+    if !mesh.faces.is_empty() {
+        mesh.weld(1e-7)
+        ensure_outward(mut mesh)
+        let unique = unique_name(name, mut p.used)
+        p.parts.push(NamedMesh { name: unique, mesh })
+    }
+}
+
+priv fn wrl_parse_shape(mut p: WrlParser, name: str, xf: Mat4) fails { CodecError } {
+    p.pos += 1
+    let color: Option<[f64; 4]> = .None
+    let ifs_pos: Option<u64> = .None
+    let depth: u64 = 1
+    while p.pos < p.toks.len() {
+        let k = p.toks[p.pos].kind
+        if k == 1 {
+            p.pos += 1
+            depth -= 1
+            if depth == 0 { break }
+        } else if k == 0 {
+            p.pos += 1
+            depth += 1
+        } else if k == 2 {
+            wrl_skip_balanced(mut p, 2, 3)
+        } else if k == 3 {
+            p.pos += 1
+        } else {
+            let w = p.toks[p.pos].word.clone()
+            if w == "Material" && wrl_peek_kind_at(p, p.pos + 1) == 0 {
+                p.pos += 2
+                let c: [f64; 4] = [0.75, 0.78, 0.82, 1.0]
+                let got = false
+                while p.pos < p.toks.len() {
+                    let mk = p.toks[p.pos].kind
+                    if mk == 1 { p.pos += 1; break }
+                    if mk == 4 {
+                        let kw = p.toks[p.pos].word.clone()
+                        p.pos += 1
+                        if kw == "diffuseColor" {
+                            let r = wrl_next_f64(mut p)
+                            let g = wrl_next_f64(mut p)
+                            let b = wrl_next_f64(mut p)
+                            if r is .Some(rv) && g is .Some(gv) && b is .Some(bv) {
+                                c[0] = scalpta.math.clamp_f64(rv, 0.0, 1.0)
+                                c[1] = scalpta.math.clamp_f64(gv, 0.0, 1.0)
+                                c[2] = scalpta.math.clamp_f64(bv, 0.0, 1.0)
+                                got = true
+                            }
+                        } else if kw == "transparency" {
+                            if wrl_next_f64(mut p) is .Some(tv) {
+                                c[3] = scalpta.math.clamp_f64(1.0 - tv, 0.0, 1.0)
+                            }
+                        }
+                    } else {
+                        p.pos += 1
+                    }
+                }
+                if got { color = .Some(c) }
+            } else if w == "IndexedFaceSet" && wrl_peek_kind_at(p, p.pos + 1) == 0 {
+                ifs_pos = .Some(p.pos + 1)
+                p.pos += 1
+                wrl_skip_balanced(mut p, 0, 1)
+            } else {
+                p.pos += 1
+            }
+        }
+    }
+    let end_pos = p.pos
+    if ifs_pos is .Some(ip) {
+        p.pos = ip
+        wrl_parse_ifs(mut p, name, xf, color)?
+    }
+    p.pos = end_pos
+}
+
+priv fn wrl_peek_kind_at(p: WrlParser, idx: u64) -> u8 {
+    if idx < p.toks.len() { p.toks[idx].kind } else { 255 }
+}
+
+priv fn wrl_parse_transform(mut p: WrlParser, parent_xf: Mat4, depth: u64) fails { CodecError } {
+    p.pos += 1
+    let trans: [f64; 3] = [0.0, 0.0, 0.0]
+    let rot: [f64; 4] = [0.0, 0.0, 1.0, 0.0]
+    let scale: [f64; 3] = [1.0, 1.0, 1.0]
+    let child_starts: Vec<u64> = []
+    while p.pos < p.toks.len() {
+        let k = p.toks[p.pos].kind
+        if k == 1 { p.pos += 1; break }
+        if k == 2 {
+            wrl_skip_balanced(mut p, 2, 3)
+        } else if k == 3 {
+            p.pos += 1
+        } else if k == 0 {
+            wrl_skip_balanced(mut p, 0, 1)
+        } else {
+            let w = p.toks[p.pos].word.clone()
+            p.pos += 1
+            if w == "translation" {
+                let x = wrl_next_f64(mut p)
+                let y = wrl_next_f64(mut p)
+                let z = wrl_next_f64(mut p)
+                if x is .Some(xv) && y is .Some(yv) && z is .Some(zv) { trans = [xv, yv, zv] }
+            } else if w == "rotation" {
+                let x = wrl_next_f64(mut p)
+                let y = wrl_next_f64(mut p)
+                let z = wrl_next_f64(mut p)
+                let a = wrl_next_f64(mut p)
+                if x is .Some(xv) && y is .Some(yv) && z is .Some(zv) && a is .Some(av) { rot = [xv, yv, zv, av] }
+            } else if w == "scale" {
+                let x = wrl_next_f64(mut p)
+                let y = wrl_next_f64(mut p)
+                let z = wrl_next_f64(mut p)
+                if x is .Some(xv) && y is .Some(yv) && z is .Some(zv) { scale = [xv, yv, zv] }
+            } else if w == "children" {
+                let pk = wrl_peek_kind(p)
+                if pk == 2 {
+                    child_starts.push(p.pos + 1)
+                    wrl_skip_balanced(mut p, 2, 3)
+                } else if pk == 4 {
+                    child_starts.push(p.pos)
+                    if wrl_peek_word(p) == "DEF" { p.pos += 2 }
+                    if wrl_peek_kind(p) == 4 { p.pos += 1 }
+                    if wrl_peek_kind(p) == 0 { wrl_skip_balanced(mut p, 0, 1) }
+                }
+            }
+        }
+    }
+    let end_pos = p.pos
+    let tr = mat4_translate(trans[0], trans[1], trans[2])
+    let rmat = mat4_from_axis_angle(scalpta.math.Vec3.new(rot[0], rot[1], rot[2]), rot[3])
+    let sc = mat4_scale(scale[0], scale[1], scale[2])
+    let world_xf = mat4_mul(parent_xf, mat4_mul(tr, mat4_mul(rmat, sc)))
+    for start in child_starts {
+        p.pos = start
+        wrl_parse_nodes(mut p, world_xf, depth + 1)?
+    }
+    p.pos = end_pos
+}
+
+priv fn wrl_parse_nodes(mut p: WrlParser, xf: Mat4, depth: u64) fails { CodecError } {
+    if depth > 64 { fail codec_error("VRML scene exceeds max nesting depth") }
+    let pending_def = ""
+    while p.pos < p.toks.len() {
+        let k = p.toks[p.pos].kind
+        if k == 1 || k == 3 { p.pos += 1; break }
+        if k == 0 { wrl_skip_balanced(mut p, 0, 1); continue }
+        if k == 2 { wrl_skip_balanced(mut p, 2, 3); continue }
+        if k != 4 { p.pos += 1; continue }
+        let w = p.toks[p.pos].word.clone()
+        p.pos += 1
+        if w == "DEF" {
+            if p.pos < p.toks.len() && p.toks[p.pos].kind == 4 {
+                pending_def = p.toks[p.pos].word.clone()
+                p.pos += 1
+            }
+        } else if w == "Transform" || w == "Group" {
+            pending_def = ""
+            if wrl_peek_kind(p) == 0 { wrl_parse_transform(mut p, xf, depth + 1)? }
+        } else if w == "Shape" {
+            let name = if pending_def.is_empty() { "shape" } else { pending_def.clone() }
+            pending_def = ""
+            if wrl_peek_kind(p) == 0 { wrl_parse_shape(mut p, name, xf)? }
+        } else if w == "IndexedFaceSet" {
+            let name = if pending_def.is_empty() { "mesh" } else { pending_def.clone() }
+            pending_def = ""
+            if wrl_peek_kind(p) == 0 { wrl_parse_ifs(mut p, name, xf, .None)? }
+        } else {
+            pending_def = ""
+        }
+    }
+}
+
+pub fn read_wrl_raw(raw: [u8]) -> RawImport fails { CodecError } {
+    let text = std.text.from_utf8_slice(raw) catch { _ => fail codec_error("VRML invalid UTF-8") }
+    let toks = wrl_tokenize(text)
+    let p = WrlParser { toks, pos: 0, parts: [], used: Set.new(), total_faces: 0 }
+    wrl_parse_nodes(mut p, mat4_identity(), 0)?
+    if p.parts.is_empty() { fail codec_error("VRML contained no valid IndexedFaceSet geometry") }
+    RawImport { parts: p.parts, unit: .None, file_yup: true }
+}

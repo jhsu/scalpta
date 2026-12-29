@@ -1,0 +1,905 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scalpta contributors, 2026-12-28: pure-Blood port of sculta-cad fits, hardware,
+// and parametric schema extraction/evaluation.
+
+namespace scalpta.cad
+
+@derive(Copy, Eq, Show)
+pub enum FitClass {
+    Clearance
+    Transition
+    Interference
+}
+
+pub fn FitClass.as_str(c: FitClass) -> str {
+    match c {
+        .Clearance => "clearance"
+        .Transition => "transition"
+        .Interference => "interference"
+    }
+}
+
+pub struct ToleranceBand {
+    pub symbol: str
+    pub is_hole: bool
+    pub it_grade: u8
+    pub lower_um: f64
+    pub upper_um: f64
+    pub min_mm: f64
+    pub max_mm: f64
+}
+
+pub struct IsoFitResult {
+    pub nominal_mm: f64
+    pub fit_designation: str
+    pub hole: ToleranceBand
+    pub shaft: ToleranceBand
+    pub min_clearance_um: f64
+    pub max_clearance_um: f64
+    pub fit_class: FitClass
+}
+
+pub struct MetricFastenerSpec {
+    pub size: str
+    pub nominal_mm: f64
+    pub pitch_mm: f64
+    pub tap_drill_mm: f64
+    pub clearance_close_mm: f64
+    pub clearance_normal_mm: f64
+    pub clearance_loose_mm: f64
+    pub shcs_head_dia_mm: f64
+    pub shcs_counterbore_dia_mm: f64
+    pub shcs_counterbore_depth_mm: f64
+    pub hex_nut_across_flats_mm: f64
+    pub hex_nut_thickness_mm: f64
+}
+
+priv fn iso_main_step_index(d: f64) -> u64 {
+    if d <= 3.0 { return 0 }
+    if d <= 6.0 { return 1 }
+    if d <= 10.0 { return 2 }
+    if d <= 18.0 { return 3 }
+    if d <= 30.0 { return 4 }
+    if d <= 50.0 { return 5 }
+    if d <= 80.0 { return 6 }
+    if d <= 120.0 { return 7 }
+    if d <= 180.0 { return 8 }
+    if d <= 250.0 { return 9 }
+    if d <= 315.0 { return 10 }
+    if d <= 400.0 { return 11 }
+    12
+}
+
+priv fn iso_it_width_um(step_idx: u64, grade: u8) -> i32 {
+    let table: [[i32; 8]; 13] = [
+        [3, 4, 6, 10, 14, 25, 40, 60],
+        [4, 5, 8, 12, 18, 30, 48, 75],
+        [4, 6, 9, 15, 22, 36, 58, 90],
+        [5, 8, 11, 18, 27, 43, 70, 110],
+        [6, 9, 13, 21, 33, 52, 84, 130],
+        [7, 11, 16, 25, 39, 62, 100, 160],
+        [8, 13, 19, 30, 46, 74, 120, 190],
+        [10, 15, 22, 35, 54, 87, 140, 220],
+        [12, 18, 25, 40, 63, 100, 160, 250],
+        [14, 20, 29, 46, 72, 115, 185, 290],
+        [16, 23, 32, 52, 81, 130, 210, 320],
+        [18, 25, 36, 57, 89, 140, 230, 360],
+        [20, 27, 40, 63, 97, 155, 250, 400]
+    ]
+    table[step_idx][(grade - 4).to_u64()]
+}
+
+priv fn iso_delta_um(step_idx: u64, grade: u8) -> i32 {
+    if step_idx == 0 { 0 } else { iso_it_width_um(step_idx, grade) - iso_it_width_um(step_idx, grade - 1) }
+}
+
+priv fn table13(which: u8, idx: u64) -> i32 {
+    let d_es: [i32; 13] = [-20, -30, -40, -50, -65, -80, -100, -120, -145, -170, -190, -210, -230]
+    let e_es: [i32; 13] = [-14, -20, -25, -32, -40, -50, -60, -72, -85, -100, -110, -125, -135]
+    let f_es: [i32; 13] = [-6, -10, -13, -16, -20, -25, -30, -36, -43, -50, -56, -62, -68]
+    let g_es: [i32; 13] = [-2, -4, -5, -6, -7, -9, -10, -12, -14, -15, -17, -18, -20]
+    let k_ei: [i32; 13] = [0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 4, 4, 5]
+    let m_ei: [i32; 13] = [2, 4, 6, 7, 8, 9, 11, 13, 15, 17, 20, 21, 23]
+    let n_ei: [i32; 13] = [4, 8, 10, 12, 15, 17, 20, 23, 27, 31, 34, 37, 40]
+    let p_ei: [i32; 13] = [6, 12, 15, 18, 22, 26, 32, 37, 43, 50, 56, 62, 68]
+    match which {
+        0u8 => d_es[idx]
+        1u8 => e_es[idx]
+        2u8 => f_es[idx]
+        3u8 => g_es[idx]
+        4u8 => k_ei[idx]
+        5u8 => m_ei[idx]
+        6u8 => n_ei[idx]
+        7u8 => p_ei[idx]
+        _ => 0
+    }
+}
+
+priv fn iso_shaft_s_ei_um(d: f64) -> i32 {
+    let hi: [f64; 22] = [3.0, 6.0, 10.0, 18.0, 30.0, 50.0, 65.0, 80.0, 100.0, 120.0, 140.0, 160.0, 180.0, 200.0, 225.0, 250.0, 280.0, 315.0, 355.0, 400.0, 450.0, 500.0]
+    let ei: [i32; 22] = [14, 19, 23, 28, 35, 43, 53, 59, 71, 79, 92, 100, 108, 122, 130, 140, 158, 170, 190, 208, 232, 252]
+    for i in 0..22 {
+        if d <= hi[i] { return ei[i] }
+    }
+    252
+}
+
+priv fn round1(x: f64) -> f64 {
+    std.f64.round(x * 10.0) / 10.0
+}
+
+priv fn parse_and_eval_band(nominal_mm: f64, spec: str, expect_hole: bool) -> ToleranceBand fails { CadError } {
+    let s = spec.trim()
+    let n = s.len()
+    let split_idx: Option<u64> = .None
+    for i in 0..n {
+        if std.text.is_ascii_digit(s.byte(i)) {
+            split_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(si) = split_idx else {
+        fail CadError { message: "missing IT grade in '$spec'", usage: true }
+    }
+    if si == 0 || si >= n {
+        fail CadError { message: "missing IT grade in '$spec'", usage: true }
+    }
+    let letters = s[0..si].clone()
+    let grade_u64 = std.num.parse_u64(s[si..n]) catch {
+        _ => fail CadError { message: "invalid IT grade in '$spec'", usage: true }
+    }
+    if grade_u64 < 5 || grade_u64 > 11 {
+        fail CadError { message: "unsupported IT grade IT$grade_u64 (supported: IT5..=IT11)", usage: true }
+    }
+    let grade = grade_u64.to_u8()
+    let is_hole = true
+    let is_shaft = true
+    for i in 0..letters.len() {
+        let c = letters.byte(i)
+        if c < 'A' || c > 'Z' { is_hole = false }
+        if c < 'a' || c > 'z' { is_shaft = false }
+    }
+    if letters.len() == 0 { is_hole = false; is_shaft = false }
+    if expect_hole && !is_hole {
+        fail CadError { message: "hole class '$spec' must use uppercase fundamental deviation (e.g. H7)", usage: true }
+    }
+    if !expect_hole && !is_shaft {
+        fail CadError { message: "shaft class '$spec' must use lowercase fundamental deviation (e.g. g6)", usage: true }
+    }
+
+    let step_idx = iso_main_step_index(nominal_mm)
+    let it_um = iso_it_width_um(step_idx, grade).to_f64()
+    let lower_um: f64 = 0.0
+    let upper_um: f64 = 0.0
+    if is_hole {
+        if letters == "H" {
+            lower_um = 0.0
+            upper_um = it_um
+        } else if letters == "JS" {
+            lower_um = -0.5 * it_um
+            upper_um = 0.5 * it_um
+        } else if letters == "G" {
+            let ei = -(table13(3u8, step_idx)).to_f64()
+            lower_um = ei
+            upper_um = ei + it_um
+        } else if letters == "F" {
+            let ei = -(table13(2u8, step_idx)).to_f64()
+            lower_um = ei
+            upper_um = ei + it_um
+        } else if letters == "K" {
+            let es = if grade <= 8u8 && step_idx > 0 {
+                -(table13(4u8, step_idx)).to_f64() + iso_delta_um(step_idx, grade).to_f64()
+            } else { 0.0 }
+            lower_um = es - it_um
+            upper_um = es
+        } else {
+            fail CadError { message: "unsupported hole deviation '$letters' (supported: H, JS, G, F, K)", usage: true }
+        }
+    } else {
+        if letters == "h" {
+            lower_um = -it_um
+            upper_um = 0.0
+        } else if letters == "js" {
+            lower_um = -0.5 * it_um
+            upper_um = 0.5 * it_um
+        } else if letters == "g" {
+            let es = table13(3u8, step_idx).to_f64()
+            lower_um = es - it_um
+            upper_um = es
+        } else if letters == "f" {
+            let es = table13(2u8, step_idx).to_f64()
+            lower_um = es - it_um
+            upper_um = es
+        } else if letters == "e" {
+            let es = table13(1u8, step_idx).to_f64()
+            lower_um = es - it_um
+            upper_um = es
+        } else if letters == "d" {
+            let es = table13(0u8, step_idx).to_f64()
+            lower_um = es - it_um
+            upper_um = es
+        } else if letters == "k" {
+            let ei = if grade <= 7u8 { table13(4u8, step_idx).to_f64() } else { 0.0 }
+            lower_um = ei
+            upper_um = ei + it_um
+        } else if letters == "m" {
+            let ei = table13(5u8, step_idx).to_f64()
+            lower_um = ei
+            upper_um = ei + it_um
+        } else if letters == "n" {
+            let ei = table13(6u8, step_idx).to_f64()
+            lower_um = ei
+            upper_um = ei + it_um
+        } else if letters == "p" {
+            let ei = table13(7u8, step_idx).to_f64()
+            lower_um = ei
+            upper_um = ei + it_um
+        } else if letters == "s" {
+            let ei = iso_shaft_s_ei_um(nominal_mm).to_f64()
+            lower_um = ei
+            upper_um = ei + it_um
+        } else {
+            fail CadError { message: "unsupported shaft deviation '$letters' (supported: d, e, f, g, h, js, k, m, n, p, s)", usage: true }
+        }
+    }
+    let band = ToleranceBand {
+        symbol: "${letters}${grade_u64}"
+        is_hole
+        it_grade: grade
+        lower_um: round1(lower_um)
+        upper_um: round1(upper_um)
+        min_mm: nominal_mm + lower_um * 1e-3
+        max_mm: nominal_mm + upper_um * 1e-3
+    }
+    band
+}
+
+/// Compute an ISO 286 hole/shaft fit for nominal_mm in 1..=500 mm.
+pub fn compute_iso_fit(nominal_mm: f64, hole_class: str, shaft_class: str) -> IsoFitResult fails { CadError } {
+    if !std.f64.is_finite(nominal_mm) || nominal_mm < 1.0 || nominal_mm > 500.0 {
+        fail CadError {
+            message: "nominal_mm must be in 1.0..=500.0 mm (got ${scalpta.math.fmt_f64_trim(nominal_mm, 6)})"
+            usage: true
+        }
+    }
+    let hole = parse_and_eval_band(nominal_mm, hole_class, true)?
+    let shaft = parse_and_eval_band(nominal_mm, shaft_class, false)?
+    let min_c = hole.lower_um - shaft.upper_um
+    let max_c = hole.upper_um - shaft.lower_um
+    let cls: FitClass = if min_c >= 0.0 {
+        FitClass.Clearance
+    } else if max_c <= 0.0 {
+        FitClass.Interference
+    } else {
+        FitClass.Transition
+    }
+    IsoFitResult {
+        nominal_mm
+        fit_designation: "${hole.symbol}/${shaft.symbol}"
+        hole
+        shaft
+        min_clearance_um: round1(min_c)
+        max_clearance_um: round1(max_c)
+        fit_class: cls
+    }
+}
+
+pub fn fit_json(fit: IsoFitResult) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n  \"nominal_mm\": ")
+    b.push_str(jnum(fit.nominal_mm))
+    b.push_str(",\n  \"fit_designation\": ")
+    b.push_str(jstr(fit.fit_designation))
+    b.push_str(",\n  \"hole\": ")
+    b.push_str(band_json(fit.hole))
+    b.push_str(",\n  \"shaft\": ")
+    b.push_str(band_json(fit.shaft))
+    b.push_str(",\n  \"min_clearance_um\": ")
+    b.push_str(jnum(fit.min_clearance_um))
+    b.push_str(",\n  \"max_clearance_um\": ")
+    b.push_str(jnum(fit.max_clearance_um))
+    b.push_str(",\n  \"fit_class\": ")
+    b.push_str(jstr(fit.fit_class.as_str()))
+    b.push_str("\n}")
+    b.to_str() ?? "{}"
+}
+
+priv fn band_json(band: ToleranceBand) -> str {
+    let b = std.bytes.Bytes.new()
+    let hole_str = if band.is_hole { "true" } else { "false" }
+    b.push_str("{\"symbol\": ")
+    b.push_str(jstr(band.symbol))
+    b.push_str(", \"is_hole\": $hole_str, \"it_grade\": ${band.it_grade}, \"lower_um\": ")
+    b.push_str(jnum(band.lower_um))
+    b.push_str(", \"upper_um\": ")
+    b.push_str(jnum(band.upper_um))
+    b.push_str(", \"min_mm\": ")
+    b.push_str(jnum(band.min_mm))
+    b.push_str(", \"max_mm\": ")
+    b.push_str(jnum(band.max_mm))
+    b.push_str("}")
+    b.to_str() ?? "{}"
+}
+
+priv fn fastener_2(size: str, nominal_mm: f64, pitch_mm: f64, tap: f64, cc: f64, cn: f64, cl: f64, head: f64, cbd: f64, cbdh: f64, af: f64, th: f64) -> MetricFastenerSpec {
+    MetricFastenerSpec {
+        size: size.clone()
+        nominal_mm
+        pitch_mm
+        tap_drill_mm: tap
+        clearance_close_mm: cc
+        clearance_normal_mm: cn
+        clearance_loose_mm: cl
+        shcs_head_dia_mm: head
+        shcs_counterbore_dia_mm: cbd
+        shcs_counterbore_depth_mm: cbdh
+        hex_nut_across_flats_mm: af
+        hex_nut_thickness_mm: th
+    }
+}
+
+pub fn list_metric_fasteners() -> Vec<MetricFastenerSpec> {
+    [
+        fastener_2("M2", 2.0, 0.4, 1.6, 2.2, 2.4, 2.6, 3.8, 4.3, 2.2, 4.0, 1.6),
+        fastener_2("M2.5", 2.5, 0.45, 2.05, 2.7, 2.9, 3.1, 4.5, 5.0, 2.7, 5.0, 2.0),
+        fastener_2("M3", 3.0, 0.5, 2.5, 3.2, 3.4, 3.6, 5.5, 6.0, 3.2, 5.5, 2.4),
+        fastener_2("M4", 4.0, 0.7, 3.3, 4.3, 4.5, 4.8, 7.0, 7.6, 4.3, 7.0, 3.2),
+        fastener_2("M5", 5.0, 0.8, 4.2, 5.3, 5.5, 5.8, 8.5, 9.2, 5.3, 8.0, 4.0),
+        fastener_2("M6", 6.0, 1.0, 5.0, 6.4, 6.6, 7.0, 10.0, 11.0, 6.4, 10.0, 5.0),
+        fastener_2("M8", 8.0, 1.25, 6.8, 8.4, 9.0, 10.0, 13.0, 14.5, 8.4, 13.0, 6.5),
+        fastener_2("M10", 10.0, 1.5, 8.5, 10.5, 11.0, 12.0, 16.0, 17.5, 10.5, 16.0, 8.0),
+        fastener_2("M12", 12.0, 1.75, 10.2, 13.0, 13.5, 14.5, 18.0, 20.0, 12.5, 18.0, 10.0)
+    ]
+}
+
+pub fn lookup_metric_fastener(size: str) -> MetricFastenerSpec fails { CadError } {
+    let norm = scalpta.units.to_ascii_lower(size.trim())
+    let up_b = std.bytes.Bytes.new()
+    for i in 0..norm.len() {
+        let c = norm.byte(i)
+        if c >= 'a' && c <= 'z' { up_b.push_byte(c - 32) } else { up_b.push_byte(c) }
+    }
+    let up = up_b.to_str() ?? ""
+    for spec in list_metric_fasteners() {
+        if spec.size == up { return spec.clone() }
+    }
+    fail CadError {
+        message: "unknown metric fastener '$size' (supported: M2, M2.5, M3, M4, M5, M6, M8, M10, M12)"
+        usage: true
+    }
+}
+
+pub fn hardware_json(spec: MetricFastenerSpec) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n  \"size\": ")
+    b.push_str(jstr(spec.size))
+    b.push_str(",\n  \"nominal_mm\": ")
+    b.push_str(jnum(spec.nominal_mm))
+    b.push_str(",\n  \"pitch_mm\": ")
+    b.push_str(jnum(spec.pitch_mm))
+    b.push_str(",\n  \"tap_drill_mm\": ")
+    b.push_str(jnum(spec.tap_drill_mm))
+    b.push_str(",\n  \"clearance_close_mm\": ")
+    b.push_str(jnum(spec.clearance_close_mm))
+    b.push_str(",\n  \"clearance_normal_mm\": ")
+    b.push_str(jnum(spec.clearance_normal_mm))
+    b.push_str(",\n  \"clearance_loose_mm\": ")
+    b.push_str(jnum(spec.clearance_loose_mm))
+    b.push_str(",\n  \"shcs_head_dia_mm\": ")
+    b.push_str(jnum(spec.shcs_head_dia_mm))
+    b.push_str(",\n  \"shcs_counterbore_dia_mm\": ")
+    b.push_str(jnum(spec.shcs_counterbore_dia_mm))
+    b.push_str(",\n  \"shcs_counterbore_depth_mm\": ")
+    b.push_str(jnum(spec.shcs_counterbore_depth_mm))
+    b.push_str(",\n  \"hex_nut_across_flats_mm\": ")
+    b.push_str(jnum(spec.hex_nut_across_flats_mm))
+    b.push_str(",\n  \"hex_nut_thickness_mm\": ")
+    b.push_str(jnum(spec.hex_nut_thickness_mm))
+    b.push_str("\n}")
+    b.to_str() ?? "{}"
+}
+
+pub fn hardware_list_json() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("[")
+    let all = list_metric_fasteners()
+    for i in 0..all.len() {
+        if i > 0 { b.push_str(",") }
+        b.push_str(hardware_json(all[i]))
+    }
+    b.push_str("]")
+    b.to_str() ?? "[]"
+}
+
+// ---------------------------------------------------------------------------
+// Parametric schema extraction / override evaluation / drift diffs
+// ---------------------------------------------------------------------------
+
+pub struct ParamSpec {
+    pub name: str
+    pub label: str
+    pub default: f64
+    pub value: f64
+    pub min: Option<f64>
+    pub max: Option<f64>
+    pub step: Option<f64>
+    pub unit: Option<str>
+    pub description: Option<str>
+    pub line: u64
+    pub drifted: bool
+}
+
+pub struct ParamSchema {
+    pub params: Vec<ParamSpec>
+}
+
+pub struct ParamDelta {
+    pub name: str
+    pub baseline: f64
+    pub current: f64
+    pub delta: f64
+}
+
+pub struct ParamEvalResult {
+    pub schema: ParamSchema
+    pub rewritten_script: str
+    pub scene: scalpta.scene.Scene
+}
+
+priv fn split_comment(line: str) -> (str, Option<str>) {
+    let n = line.len()
+    for i in 0..n {
+        if line.byte(i) == '#' {
+            return (line[0..i].clone(), .Some(line[(i + 1)..n].trim().clone()))
+        }
+        if i + 1 < n && line.byte(i) == '/' && line.byte(i + 1) == '/' {
+            return (line[0..i].clone(), .Some(line[(i + 2)..n].trim().clone()))
+        }
+    }
+    (line.clone(), .None)
+}
+
+priv fn find_eq(s: str) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.byte(i) == '=' { return .Some(i) }
+    }
+    .None
+}
+
+priv fn is_public_param_ident(s: str) -> bool {
+    if s.len() == 0 { return false }
+    if !std.text.is_ascii_alpha(s.byte(0)) { return false }
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' { return false }
+    }
+    true
+}
+
+priv fn humanize_ident(ident: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let first_word = true
+    for part in ident.split("_") {
+        if part.is_empty() { continue }
+        if !first_word { b.push_byte(' ') }
+        first_word = false
+        let c0 = part.byte(0)
+        if c0 >= 'a' && c0 <= 'z' { b.push_byte(c0 - 32) } else { b.push_byte(c0) }
+        if part.len() > 1 { b.push_str(part[1..part.len()]) }
+    }
+    b.to_str() ?? ident
+}
+
+priv fn parse_opt_f64(s: str) -> Option<f64> {
+    let r = try std.num.parse_f64(s)
+    if r.is_ok() {
+        .Some(r.ok() ?? 0.0)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_bracket_part(part: str, has_min: bool, has_max: bool, has_step: bool) -> (Option<f64>, Option<f64>, Option<f64>, bool, bool, bool) {
+    let p = part.trim()
+    let lo: Option<f64> = .None
+    let hi: Option<f64> = .None
+    let st: Option<f64> = .None
+    let hm = has_min
+    let hx = has_max
+    let hs = has_step
+    if p.starts_with("step=") {
+        st = parse_opt_f64(p[5..p.len()])
+        if st.is_some() { hs = true }
+        return (lo, hi, st, hm, hx, hs)
+    }
+    let dotdot: Option<u64> = .None
+    for i in 0..p.len() {
+        if i + 1 < p.len() && p.byte(i) == '.' && p.byte(i + 1) == '.' {
+            dotdot = .Some(i)
+            break
+        }
+    }
+    if dotdot is .Some(d) {
+        lo = parse_opt_f64(p[0..d].trim())
+        hi = parse_opt_f64(p[(d + 2)..p.len()].trim())
+        if lo.is_some() { hm = true }
+        if hi.is_some() { hx = true }
+    }
+    (lo, hi, st, hm, hx, hs)
+}
+
+priv fn parse_annotation(comment: str, has_min: bool, has_max: bool, has_step: bool) -> (Option<f64>, Option<f64>, Option<f64>, Option<str>, Option<str>, bool, bool, bool) {
+    let lo: Option<f64> = .None
+    let hi: Option<f64> = .None
+    let st: Option<f64> = .None
+    let unit: Option<str> = .None
+    let desc: Option<str> = .None
+    let hm = has_min
+    let hx = has_max
+    let hs = has_step
+    let trimmed = comment.trim()
+    let rest = trimmed.clone()
+    if trimmed.starts_with("[") {
+        for i in 1..trimmed.len() {
+            if trimmed.byte(i) == ']' {
+                let bracket = trimmed[1..i].clone()
+                for part in bracket.split(",") {
+                    let (a, b, c, hm2, hx2, hs2) = parse_bracket_part(part, hm, hx, hs)
+                    if a.is_some() { lo = a; hm = hm2 }
+                    if b.is_some() { hi = b; hx = hx2 }
+                    if c.is_some() { st = c; hs = hs2 }
+                }
+                rest = trimmed[(i + 1)..trimmed.len()].trim().clone()
+                break
+            }
+        }
+    }
+    if !rest.is_empty() {
+        let colon: Option<u64> = .None
+        for i in 0..rest.len() {
+            if rest.byte(i) == ':' { colon = .Some(i); break }
+        }
+        let consumed = false
+        if colon is .Some(ci) {
+            let u = rest[0..ci].trim()
+            if u == "mm" || u == "cm" || u == "m" || u == "in" || u == "deg" || u == "rad" || u == "%" || u == "count" || u == "kg" || u == "N" {
+                unit = .Some(u.clone())
+                let d = rest[(ci + 1)..rest.len()].trim()
+                if !d.is_empty() { desc = .Some(d.clone()) }
+                consumed = true
+            }
+        }
+        if !consumed { desc = .Some(rest.clone()) }
+    }
+    (lo, hi, st, unit, desc, hm, hx, hs)
+}
+
+priv fn infer_bounds(v: f64) -> (f64, f64, f64) {
+    let is_int = std.f64.abs(v - std.f64.round(v)) < 1e-9
+    if v > 0.0 {
+        let lo = if is_int { std.f64.max(std.f64.floor(v * 0.25), 1.0) } else { std.f64.round((v * 0.25) * 10.0) / 10.0 }
+        let hi = if is_int { std.f64.max(std.f64.ceil(v * 3.0), v + 2.0) } else { std.f64.round((v * 3.0) * 10.0) / 10.0 }
+        let step: f64 = if is_int { 1.0 } else if v >= 10.0 { 0.5 } else { 0.1 }
+        (lo, hi, step)
+    } else if v < 0.0 {
+        let span = std.f64.max(std.f64.abs(v), 1.0)
+        (-span * 3.0, span * 3.0, if is_int { 1.0 } else { 0.5 })
+    } else {
+        (-10.0, 10.0, 0.5)
+    }
+}
+
+/// Extract top-level literal numeric parameters from a .sculta/.scalpta script.
+pub fn extract_params(script: str) -> ParamSchema {
+    let params: Vec<ParamSpec> = []
+    let lines = script.lines()
+    for idx in 0..lines.len() {
+        let raw = lines[idx]
+        let line_no = idx + 1
+        if raw.len() > 0 && (raw.byte(0) == ' ' || raw.byte(0) == '\t') { continue }
+        let trimmed = raw.trim()
+        if trimmed.is_empty()
+            || trimmed.starts_with("//")
+            || trimmed.starts_with("#")
+            || trimmed.starts_with("def ")
+            || trimmed.starts_with("units(")
+        { continue }
+        let (code_part, comment_opt) = split_comment(trimmed)
+        let eq = find_eq(code_part)
+        if eq is .None { continue }
+        let .Some(ei) = eq else { continue }
+        let lhs = code_part[0..ei].trim()
+        let rhs = code_part[(ei + 1)..code_part.len()].trim()
+        if rhs.starts_with("=") { continue }
+        if lhs.len() > 0 {
+            let last = lhs.byte(lhs.len() - 1)
+            if last == '!' || last == '<' || last == '>' { continue }
+        }
+        let name = lhs.trim()
+        if !is_public_param_ident(name) { continue }
+        let rhs_clean = rhs.trim().clone()
+        if rhs_clean.ends_with(";") { rhs_clean = rhs_clean[0..(rhs_clean.len() - 1)].trim().clone() }
+        let default = std.num.parse_f64(rhs_clean) catch { _ => continue }
+        if !std.f64.is_finite(default) { continue }
+
+        let ann_min: Option<f64> = .None
+        let ann_max: Option<f64> = .None
+        let ann_step: Option<f64> = .None
+        let ann_unit: Option<str> = .None
+        let ann_desc: Option<str> = .None
+        if comment_opt is .Some(c) {
+            let (lo, hi, st, u, d, _hm, _hx, _hs) = parse_annotation(c, false, false, false)
+            ann_min = lo
+            ann_max = hi
+            ann_step = st
+            ann_unit = u
+            ann_desc = d
+        }
+        let min_v: Option<f64> = .None
+        let max_v: Option<f64> = .None
+        let step_v: Option<f64> = .None
+        if ann_min.is_some() && ann_max.is_some() {
+            min_v = ann_min
+            max_v = ann_max
+            step_v = ann_step
+        } else {
+            let (alo, ahi, ast) = infer_bounds(default)
+            if ann_min is .None { min_v = .Some(alo) } else { min_v = ann_min }
+            if ann_max is .None { max_v = .Some(ahi) } else { max_v = ann_max }
+            if ann_step is .None { step_v = .Some(ast) } else { step_v = ann_step }
+        }
+        let label = if ann_desc is .Some(d) && d.len() > 0 && d.len() <= 40 {
+            d.clone()
+        } else {
+            humanize_ident(name)
+        }
+        params.push(ParamSpec {
+            name: name.clone()
+            label
+            default
+            value: default
+            min: min_v
+            max: max_v
+            step: step_v
+            unit: ann_unit
+            description: ann_desc
+            line: line_no
+            drifted: false
+        })
+    }
+    ParamSchema { params }
+}
+
+priv fn format_scalar(v: f64) -> str {
+    if std.f64.abs(v - std.f64.round(v)) < 1e-9 && std.f64.abs(v) < 1e12 {
+        return "${std.f64.round(v).to_i64()}"
+    }
+    let s = scalpta.math.fmt_f64(v, 6)
+    let n = s.len()
+    let end = n
+    while end > 0 && s.byte(end - 1) == '0' { end -= 1 }
+    if end > 0 && s.byte(end - 1) == '.' { end -= 1 }
+    if end == 0 { "0" } else { s[0..end].clone() }
+}
+
+pub fn apply_param_overrides(script: str, overrides: Map<str, f64>, enforce_bounds: bool) -> (ParamSchema, str) fails { CadError } {
+    let schema = extract_params(script)
+    let by_line: Map<u64, (str, f64)> = Map.new()
+    for name in overrides.keys_view() {
+        let val = overrides.get_cloned(name) ?? 0.0
+        if !std.f64.is_finite(val) {
+            fail CadError { message: "parameter '$name' must be finite", usage: true }
+        }
+        let found: Option<u64> = .None
+        for pi in 0..schema.params.len() {
+            if schema.params[pi].name == name { found = .Some(pi); break }
+        }
+        if found is .None {
+            let known = std.bytes.Bytes.new()
+            for pi in 0..schema.params.len() {
+                if pi > 0 { known.push_str(", ") }
+                known.push_str(schema.params[pi].name)
+            }
+            let known_s = if schema.params.is_empty() { "none" } else { known.to_str() ?? "" }
+            fail CadError { message: "unknown parameter '$name' (available: $known_s)", usage: true }
+        }
+        let .Some(pi) = found else { continue }
+        let spec = schema.params[pi].clone()
+        if enforce_bounds {
+            if spec.min is .Some(lo) && val < lo - 1e-9 {
+                fail CadError {
+                    message: "parameter '$name' value ${scalpta.math.fmt_f64_trim(val, 6)} is below min ${scalpta.math.fmt_f64_trim(lo, 6)}"
+                    usage: true
+                }
+            }
+            if spec.max is .Some(hi) && val > hi + 1e-9 {
+                fail CadError {
+                    message: "parameter '$name' value ${scalpta.math.fmt_f64_trim(val, 6)} exceeds max ${scalpta.math.fmt_f64_trim(hi, 6)}"
+                    usage: true
+                }
+            }
+        }
+        schema.params[pi].value = val
+        schema.params[pi].drifted = std.f64.abs(val - schema.params[pi].default) > 1e-9
+        by_line.insert(spec.line, (spec.name.clone(), val))
+    }
+
+    let lines = script.lines()
+    let out = std.bytes.Bytes.new()
+    for idx in 0..lines.len() {
+        let raw = lines[idx]
+        let line_no = idx + 1
+        if by_line.lookup(line_no) is .Some(pair) {
+            let (name, val) = pair
+            let (_, comment) = split_comment(raw)
+            out.push_str("${name} = ${format_scalar(val)}")
+            if comment is .Some(c) {
+                out.push_str("  # ${c}")
+            }
+        } else {
+            out.push_str(raw)
+        }
+        if idx + 1 < lines.len() { out.push_byte('\n') }
+    }
+    if script.ends_with("\n") { out.push_byte('\n') }
+    (schema, out.to_str() ?? "")
+}
+
+pub fn diff_params(baseline: ParamSchema, overrides: Map<str, f64>) -> Vec<ParamDelta> {
+    let out: Vec<ParamDelta> = []
+    for pi in 0..baseline.params.len() {
+        let p = baseline.params[pi]
+        if overrides.lookup(p.name) is .Some(cur) {
+            if std.f64.abs(cur - p.default) > 1e-9 {
+                out.push(ParamDelta {
+                    name: p.name.clone()
+                    baseline: p.default
+                    current: cur
+                    delta: cur - p.default
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Rewrite a script with parameter overrides and evaluate it into a validated Scene (in-memory FS).
+pub fn eval_with_params(script: str, overrides: Map<str, f64>, enforce_bounds: bool, strict_manifold: bool) -> ParamEvalResult fails { CadError } {
+    let (schema, rewritten) = apply_param_overrides(script, overrides.clone(), enforce_bounds)?
+    let sc = scalpta.scene.Scene.new()
+    sc.strict = strict_manifold
+    let _ = scalpta.lang.eval_script(mut sc, .Pipe, rewritten.clone(), .None) catch {
+        e => fail CadError { message: "sculta-lang evaluation error: ${e.message}", usage: false }
+    }
+    if sc.parts.len() == 0 {
+        fail CadError { message: "Sculta-Pipe script produced no parts", usage: false }
+    }
+    ParamEvalResult { schema, rewritten_script: rewritten, scene: sc }
+}
+
+/// Filesystem-backed variant used by the CLI (allows load()/include() inside scripts).
+pub fn eval_with_params_fs(script: str, overrides: Map<str, f64>, enforce_bounds: bool, strict_manifold: bool, script_dir: str) -> ParamEvalResult needs { std.sys.Fs } fails { CadError } {
+    eval_rooted_params(script,overrides,enforce_bounds,strict_manifold,script_dir,[])?
+}
+
+priv fn eval_rooted_params(script: str, overrides: Map<str, f64>, enforce_bounds: bool, strict_manifold: bool, script_dir: str, roots: Vec<str>) -> ParamEvalResult needs { std.sys.Fs } fails { CadError } {
+    let (schema, rewritten) = apply_param_overrides(script, overrides.clone(), enforce_bounds)?
+    let sc = scalpta.scene.Scene.new()
+    sc.strict = strict_manifold
+    sc.import_roots = roots.clone()
+    sc.script_dir = script_dir.clone()
+    let _ = scalpta.lang.eval_script_fs(mut sc, .Pipe, rewritten.clone(), .None) catch {
+        e => fail CadError { message: "sculta-lang evaluation error: ${e.message}", usage: false }
+    }
+    if sc.parts.len() == 0 {
+        fail CadError { message: "Sculta-Pipe script produced no parts", usage: false }
+    }
+    ParamEvalResult { schema, rewritten_script: rewritten, scene: sc }
+}
+
+pub fn param_schema_json(schema: ParamSchema) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"params\": [")
+    for pi in 0..schema.params.len() {
+        if pi > 0 { b.push_str(", ") }
+        b.push_str(param_spec_json(schema.params[pi]))
+    }
+    b.push_str("]}")
+    b.to_str() ?? "{}"
+}
+
+priv fn param_spec_json(p: ParamSpec) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"name\": ")
+    b.push_str(jstr(p.name))
+    b.push_str(", \"label\": ")
+    b.push_str(jstr(p.label))
+    b.push_str(", \"default\": ")
+    b.push_str(jnum(p.default))
+    b.push_str(", \"value\": ")
+    b.push_str(jnum(p.value))
+    b.push_str(", \"min\": ")
+    push_opt_f64(mut b, p.min)
+    b.push_str(", \"max\": ")
+    push_opt_f64(mut b, p.max)
+    b.push_str(", \"step\": ")
+    push_opt_f64(mut b, p.step)
+    if p.unit is .Some(u) {
+        b.push_str(", \"unit\": ")
+        b.push_str(jstr(u))
+    }
+    if p.description is .Some(d) {
+        b.push_str(", \"description\": ")
+        b.push_str(jstr(d))
+    }
+    b.push_str(", \"line\": ${p.line}, \"drifted\": ${if p.drifted { "true" } else { "false" }}")
+    b.push_str("}")
+    b.to_str() ?? "{}"
+}
+
+pub fn param_deltas_json(deltas: Vec<ParamDelta>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("[")
+    for i in 0..deltas.len() {
+        if i > 0 { b.push_str(", ") }
+        let d = deltas[i]
+        b.push_str("{\"name\": ")
+        b.push_str(jstr(d.name))
+        b.push_str(", \"baseline\": ")
+        b.push_str(jnum(d.baseline))
+        b.push_str(", \"current\": ")
+        b.push_str(jnum(d.current))
+        b.push_str(", \"delta\": ")
+        b.push_str(jnum(d.delta))
+        b.push_str("}")
+    }
+    b.push_str("]")
+    b.to_str() ?? "[]"
+}
+
+test "iso286 reference fits and fastener lookup" {
+    let k7 = compute_iso_fit(20.0, "K7", "h6")?
+    assert k7.hole.lower_um == -15.0
+    assert k7.hole.upper_um == 6.0
+    assert k7.shaft.lower_um == -13.0
+    assert k7.shaft.upper_um == 0.0
+    assert k7.min_clearance_um == -15.0
+    assert k7.max_clearance_um == 19.0
+    assert k7.fit_class == .Transition
+    let g6 = compute_iso_fit(10.0, "H7", "g6")?
+    assert g6.hole.upper_um == 15.0
+    assert g6.shaft.lower_um == -14.0
+    assert g6.shaft.upper_um == -5.0
+    assert g6.fit_class == .Clearance
+    let m4 = lookup_metric_fastener("m4")?
+    assert m4.size == "M4" && m4.tap_drill_mm == 3.3
+    assert list_metric_fasteners().len() == 9
+    let bad = try compute_iso_fit(0.5, "H7", "g6")
+    assert bad.is_err()
+}
+
+test "parametric schema extraction and override rewrite" {
+    let script = "units(\"mm\")\nwidth = 50.0    # [20..120, step=1] mm: Outer flange width\nbore_r = 6.0    # [2..20, step=0.5] mm: Center bore radius\nthick = 8.0     # [4..25] mm: Plate thickness\nflange = box(width, 30, thick) | cut(cyl(bore_r, thick * 2, segs=32))\n"
+    let schema = extract_params(script)
+    assert schema.params.len() == 3
+    assert schema.params[0].name == "width"
+    assert schema.params[0].min == .Some(20.0)
+    assert schema.params[0].max == .Some(120.0)
+    assert schema.params[0].step == .Some(1.0)
+    assert schema.params[0].unit == .Some("mm")
+    let overrides: Map<str, f64> = Map.new()
+    overrides.insert("width", 80.0)
+    overrides.insert("bore_r", 10.0)
+    let res = eval_with_params(script, overrides.clone(), true, true)?
+    assert res.schema.params[0].drifted
+    let mesh = res.scene.get_part("flange")?
+    let inv = scalpta.invariants.compute(mesh)
+    let dx = inv.bbox_max.x - inv.bbox_min.x
+    assert std.f64.abs(dx - 80.0) < 1e-3
+    let bad: Map<str, f64> = Map.new()
+    bad.insert("width", 250.0)
+    let refused = try apply_param_overrides(script, bad, true)
+    assert refused.is_err()
+    let deltas = diff_params(extract_params(script), overrides)
+    assert deltas.len() == 2
+}

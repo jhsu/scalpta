@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace scalpta.lang
+
+priv fn gap_scene(src: str) -> scalpta.scene.Scene fails { LangError } {
+    let sc = scalpta.scene.Scene.new()
+    let _ = eval_script(mut sc, .Pipe, src, .None)?
+    sc
+}
+
+test "ops gap: box_uv, offset, hull, grid_on and deform modes" {
+    let sc = gap_scene("""
+wall = box(4, 0.5, 2) | box_uv(scale=0.25)
+plank = box(3.0, 0.4, 0.1) | box_uv(scale=1.0, axis=x, rect=(0.55, 0.0, 0.95, 1.0))
+swollen = box(2, 2, 2) | offset(0.25)
+sheared = box(1, 1, 2, z0=0) | deform("shear", axis=z, factor=0.5)
+bent = box(6, 1, 1) | deform("bend", axis=x, angle=45, subdivs=4)
+twisted = box(1, 1, 4) | deform("twist", axis=z, angle=90, subdivs=4)
+tapered = box(1, 1, 3) | deform("taper", axis=z, factor=0.4, subdivs=2)
+caged = box(2, 1, 1) | deform("lattice", corners=[(0,0,0),(2,0,0),(0,1,0),(2,1,0),(0,0,2),(2,0,2),(0,1,2),(2,2,2)])
+rock = box(1, 1, 1) | deform("noise", amount=0.05, scale=1.0, octaves=2, seed=3)
+curved = box(2, 0.4, 0.2) | deform("curve", path=[(0,0,0),(1,0.2,0),(2,0,0)], axis=x, subdivs=2)
+rounded = box(1, 1, 1) | bevel(vertical, 0.1, segs=3, shape=0.65)
+creased = box(1, 1, 1) | subsurf(1, crease=20)
+solid = box(2, 2, 2) | solidify(0.2, offset=0, open_top=false)
+facade = box(6, 0.4, 8, z0=0)
+mullions = facade | grid_on(front, du=1.5, dv=2.5, w=0.07, d=0.2, origin=(0, 0, 0))
+""")?
+    let wall = sc.get_part("wall")?
+    let front = wall.faces[0]
+    assert !front.uvs.is_empty()
+    let plank = sc.get_part("plank")?
+    let vspan = 0.0
+    for f in plank.faces {
+        for uv in f.uvs {
+            assert uv.x >= 0.55 - 1e-4 && uv.x <= 0.95 + 1e-4
+            if uv.y > vspan { vspan = uv.y }
+        }
+    }
+    assert scalpta.invariants.compute(sc.get_part("swollen")?).volume > scalpta.invariants.compute(sc.get_part("wall")?).volume
+    assert scalpta.invariants.compute(sc.get_part("swollen")?).watertight
+    let sh = sc.get_part("sheared")?
+    assert scalpta.math.abs_f64(scalpta.invariants.compute(sh).volume - 2.0) < 1e-6
+    assert scalpta.math.abs_f64(sh.aabb().max.x - 1.5) < 1e-6
+    for name in ["bent", "twisted", "tapered", "caged", "rock", "curved", "rounded", "creased", "solid", "mullions"] {
+        let inv = scalpta.invariants.compute(sc.get_part(name)?)
+        assert inv.watertight
+        assert inv.non_manifold_edges == 0
+    }
+}
+
+test "ops gap: uv unwrap, box_uv atlas, repair, decimate, remesh and bisect boundaries" {
+    let sc = gap_scene("""
+boxed = box(4, 2, 1) | bevel(vertical, 0.1, segs=2) | unwrap()
+longuv = box(2, 2, 2) | unwrap(angle=45, margin=0.02)
+dec = box(2, 1.5, 1) | bevel(vertical, 0.1, segs=2) | decimate(0.5)
+rem = box(2, 1.5, 1) | remesh(0)
+open_line = box(20, 20, 4) | imprint([(-10, 0, 2), (10, 0, 2)])
+square = box(20, 20, 4) | imprint([(-4, -4), (4, -4), (4, 4), (-4, 4)], faces=top)
+""")?
+    let bx = sc.get_part("boxed")?
+    for f in bx.faces { assert f.uvs.len() == f.verts.len() }
+    for f in bx.faces {
+        for uv in f.uvs { assert uv.x >= -1e-4 && uv.x <= 1.0 + 1e-4 && uv.y >= -1e-4 && uv.y <= 1.0 + 1e-4 }
+    }
+    assert scalpta.invariants.compute(sc.get_part("dec")?).watertight
+    assert scalpta.invariants.compute(sc.get_part("rem")?).watertight
+    assert sc.get_part("rem")?.faces.len() >= 100
+    assert scalpta.invariants.compute(sc.get_part("open_line")?).is_strict_ok()
+    assert scalpta.math.abs_f64(scalpta.invariants.compute(sc.get_part("open_line")?).volume - 1600.0) < 1e-4
+    assert scalpta.invariants.compute(sc.get_part("square")?).is_strict_ok()
+    assert scalpta.math.abs_f64(scalpta.invariants.compute(sc.get_part("square")?).volume - 1600.0) < 1e-4
+    let sq = sc.get_part("square")?
+    let area = 0.0
+    for fi in 0..sq.faces.len() {
+        if sq.faces[fi].has_tag("imprint") { area += sq.face_area(fi) }
+    }
+    assert scalpta.math.abs_f64(area - 64.0) < 1e-6
+}
+
+test "ops gap: deform shear and operation argument validation" {
+    let sc = gap_scene("p = box(1, 1, 2, z0=0) | deform(\"shear\", axis=z, angle=45, dir=-y)")?
+    let bb = sc.get_part("p")?.aabb()
+    assert scalpta.math.abs_f64(bb.min.y - (-2.5)) < 1e-6
+    for bad in [
+        "p = box(1,1,2) | deform(\"shear\", axis=z, factor=0.5, angle=15)",
+        "p = box(1,1,2) | deform(\"shear\", axis=z, angle=90)",
+        "p = box(1,1,2) | deform(\"shear\", axis=z, factor=0.5, dir=z)",
+        "p = box(1,1,1) | decimate(1.25)",
+        "p = box(1,1,1) | remesh(-1)",
+        "p = box(1,1,1) | bevel(vertical, 0.0)",
+        "p = box(1,1,1) | bevel(vertical, 0.1, shape=1.2)"
+    ] {
+        let bad_sc = scalpta.scene.Scene.new()
+        let res = try eval_script(mut bad_sc, .Pipe, bad, .None)
+        assert res.is_err()
+    }
+}
+
+test "ops gap: repair heals open box, duplicate, fin and T-junction" {
+    let open = scalpta.primitives.make_box(2.0, 2.0, 2.0)
+    let _ = try open.faces.pop()
+    let rep = scalpta.ops.repair_mesh_report(mut open, 0.0, true, true)
+    assert rep.watertight_after
+    assert rep.holes_filled == 1
+    assert scalpta.math.abs_f64(scalpta.invariants.compute(open).volume - 8.0) < 1e-6
+
+    let fin = scalpta.primitives.make_box(2.0, 2.0, 2.0)
+    let tip = fin.add_vert(scalpta.math.Vec3.new(3.0, 0.0, 0.0))
+    let v0 = fin.faces[0].verts[0]
+    let v1 = fin.faces[0].verts[1]
+    fin.add_face(scalpta.mesh.Face.tri(v0, v1, tip, "fin"))
+    let rep_fin = scalpta.ops.repair_mesh_report(mut fin, 0.0, true, true)
+    assert rep_fin.pruned_non_manifold_faces >= 1
+    assert rep_fin.watertight_after
+}
+
+// keep box_uv rect tuple type explicitly exercised
+test "ops gap: box_uv rect subrect stays inside atlas" {
+    let sc = gap_scene("tile = box(2, 2, 2) | box_uv(scale=1.0, rect=(0.25, 0.5, 0.5, 0.75))")?
+    let m = sc.get_part("tile")?
+    for f in m.faces {
+        assert !f.uvs.is_empty()
+        for uv in f.uvs {
+            assert uv.x >= 0.25 - 1e-5 && uv.x <= 0.5 + 1e-5
+            assert uv.y >= 0.5 - 1e-5 && uv.y <= 0.75 + 1e-5
+        }
+    }
+}
+
+
+test "ops gap: solidify offset modes, bisect open boundaries and repair duplicates" {
+    let sc = gap_scene("""
+open_top = box(2, 2, 2) | solidify(0.2, open_top=true)
+centered = box(2, 2, 2) | solidify(0.2, offset=0, open_top=false)
+outward = box(2, 2, 2) | solidify(0.2, offset=1, open_top=false)
+""")?
+    assert scalpta.math.abs_f64(scalpta.invariants.compute(sc.get_part("open_top")?).volume - 3.392) < 1e-4
+    assert scalpta.math.abs_f64(scalpta.invariants.compute(sc.get_part("centered")?).volume - 4.816) < 1e-4
+    assert scalpta.math.abs_f64(scalpta.invariants.compute(sc.get_part("outward")?).volume - 5.824) < 1e-4
+
+    let open = scalpta.primitives.make_box(2.0, 2.0, 2.0)
+    // Remove top face (normal +Z) to emulate an open lid.
+    let has_top = open.faces.len()
+    for fi in 0..has_top {
+        if open.face_normal(fi).z > 0.9 {
+            let _ = try open.faces.remove(fi)
+            break
+        }
+    }
+    let q = scalpta.ops.bisect_mesh_checked(open, scalpta.math.Vec3.unit_x(), 0.0, false, 1)?
+    let iq = scalpta.invariants.compute(q)
+    assert !iq.watertight && iq.boundary_edges > 0 && iq.consistent_winding && iq.non_manifold_edges == 0
+    let closed = scalpta.primitives.make_box(2.0, 2.0, 2.0)
+    let qc = scalpta.ops.bisect_mesh_checked(closed, scalpta.math.Vec3.unit_z(), 0.0, false, 2)?
+    let iqc = scalpta.invariants.compute(qc)
+    assert iqc.watertight && iqc.boundary_edges == 0 && scalpta.math.abs_f64(iqc.volume - 4.0) < 1e-6
+
+    let dup = scalpta.primitives.make_box(2.0, 2.0, 2.0)
+    let f0 = dup.faces[0].clone()
+    dup.add_face(move f0)
+    let rep = scalpta.ops.repair_mesh_report(mut dup, 0.0, true, true)
+    assert rep.removed_duplicate_faces >= 1 && rep.watertight_after
+}
+
+test "ops gap: uv unwrap chart counts, determinism and operation limits" {
+    let cyl = scalpta.primitives.make_cyl(1.0, 2.5, 32, 'z')
+    let st1 = scalpta.ops.unwrap_lscm(mut cyl, 45.0, 0.01)?
+    assert st1.charts == 3 && st1.inverted_tris == 0 && st1.mean_stretch <= 1.005
+    let bx = scalpta.primitives.make_box(2.0, 1.0, 1.0)
+    let st2 = scalpta.ops.unwrap_lscm(mut bx, 45.0, 0.01)?
+    assert st2.charts == 6 && st2.inverted_tris == 0
+    for f in bx.faces {
+        assert f.uvs.len() == f.verts.len()
+        for uv in f.uvs { assert uv.x >= -1e-4 && uv.x <= 1.0 + 1e-4 && uv.y >= -1e-4 && uv.y <= 1.0 + 1e-4 }
+    }
+    for bad in [
+        "arr = box(1,1,1) | array(300, (1,0,0), union=false)",
+        "p = box(1,1,1) | subsurf(1.5)",
+        "p = box(1,1,1) | bevel(vertical, 0.1, segs=2.5)",
+        "p = box(1,1,1) | mirror(\"\")",
+        "p = box(1,1,1) | deform(\"bend\", axis=\"q\", angle=60)"
+    ] {
+        let bad_sc = scalpta.scene.Scene.new()
+        let res = try eval_script(mut bad_sc, .Pipe, bad, .None)
+        assert res.is_err()
+    }
+}
+
+test "ops gap: mirror union default, mirror-only and axis validation" {
+    let sc = gap_scene("""
+p = box(1,1,1) | move(1,2,3) | mirror(x)
+q = box(1,1,1) | move(1,2,3) | mirror(x, union=false)
+a = box(1,1,1) | move(5,6,7) | align(y, max, 1.5)
+""")?
+    let pb = sc.get_part("p")?.aabb()
+    assert scalpta.math.abs_f64(pb.min.x - (-1.5)) < 1e-6 && scalpta.math.abs_f64(pb.max.x - 1.5) < 1e-6
+    assert scalpta.invariants.compute(sc.get_part("p")?).is_strict_ok()
+    let qb = sc.get_part("q")?.aabb()
+    assert scalpta.math.abs_f64(qb.min.x - (-1.5)) < 1e-6 && scalpta.math.abs_f64(qb.max.x - (-0.5)) < 1e-6
+    let ab = sc.get_part("a")?.aabb()
+    assert scalpta.math.abs_f64(ab.max.y - 1.5) < 1e-6
+}

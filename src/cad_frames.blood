@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace scalpta.cad
+
+priv struct PlaneCandidate {
+    patch: scalpta.features.Plane
+    score: f64
+}
+
+priv fn as_xyz(v: scalpta.math.Vec3) -> str { "[${v.x},${v.y},${v.z}]" }
+
+priv fn frame_json(id: str, part: str, p: scalpta.features.Plane, axis: Option<[f64;3]>) -> str {
+    let n = p.normal
+    let dir = if axis is .Some(a) { scalpta.math.Vec3.new(a[0],a[1],a[2]) } else { scalpta.math.Vec3.unit_x() }
+    let x = dir.sub(n.scale(n.dot(dir)))
+    if x.len_sq() < 1e-14 {
+        let alt = if std.f64.abs(n.z) < 0.9 { scalpta.math.Vec3.unit_z() } else { scalpta.math.Vec3.unit_y() }
+        x = alt.cross(n)
+    }
+    x = x.normalized()
+    let y = n.cross(x).normalized()
+    let names = "\"name\":${std.json.encode(id)},\"source_part\":${std.json.encode(part)}"
+    "{$names,\"origin\":${as_xyz(p.center)},\"normal\":${as_xyz(n)},\"x_axis\":${as_xyz(x)},\"y_axis\":${as_xyz(y)},\"area\":${p.area},\"face_indices\":${std.json.encode(p.indices)}}"
+}
+
+priv fn resolve_patch(sc: scalpta.scene.Scene, ref_node: std.json.DocNode, id: str, part: str) -> str {
+    let opts = Option.Some(ref_node)
+    let tag = mcp_arg_str(opts,"face_tag")
+    let normal = mcp_arg_vec3(opts,"expected_normal")
+    let anchor = mcp_arg_vec3(opts,"anchor_hint")
+    let tol = mcp_arg_f64(opts,"normal_tol_deg") ?? 30.0
+    let axis = mcp_arg_vec3(opts,"edge_axis_hint")
+    let deps = if ref_node.get("dependent_features") is .Some(d) && d.is_array() { d.encode() } else { "[]" }
+    let matches: Vec<PlaneCandidate> = []
+    if (try sc.get_part(part)) is .Ok(m) {
+        for p in scalpta.features.all_patches(m) {
+            if tag is .Some(t) {
+                let found = false
+                for i in p.indices { if m.faces[i].has_tag(t) { found = true; break } }
+                if !found { continue }
+            }
+            let score: f64 = 0.0
+            if normal is .Some(v) {
+                let n = scalpta.math.Vec3.new(v[0],v[1],v[2]).normalized()
+                let angle = std.f64.acos(scalpta.math.clamp_f64(n.dot(p.normal),-1.0,1.0))*180.0/scalpta.math.PI
+                if angle > tol { continue }
+                score += 2.0*angle
+            }
+            if anchor is .Some(v) { score += p.center.dist(scalpta.math.Vec3.new(v[0],v[1],v[2])) }
+            matches.push(PlaneCandidate { patch: p.clone(), score })
+        }
+    }
+    if matches.is_empty() { return "{\"status\":\"missing\",\"affected_features\":$deps,\"message\":\"No matching planar face\"}" }
+    matches.sort_by { a,b => if a.score < b.score { .Less } else if a.score > b.score { .Greater } else { .Equal } }
+    let best = matches[0].patch
+    let group: Vec<str> = []
+    for m in matches {
+        let p = m.patch
+        if p.normal.dot(best.normal) > 0.995 && std.f64.abs(p.normal.dot(p.center)-best.normal.dot(best.center)) < 0.05 {
+            group.push(frame_json("${id}_patch_${group.len()}",part,p,axis))
+        }
+    }
+    if group.len() > 1 { return "{\"status\":\"split\",\"patches\":[${std.text.join(group,",")}],\"affected_features\":$deps,\"message\":\"Disconnected coplanar patches\"}" }
+    if matches.len() > 1 && matches[1].score-matches[0].score < 0.01 {
+        let a = frame_json("${id}_candidate_0",part,best,axis)
+        let b = frame_json("${id}_candidate_1",part,matches[1].patch,axis)
+        return "{\"status\":\"ambiguous\",\"candidates\":[$a,$b],\"affected_features\":$deps,\"message\":\"Equally close face candidates\"}"
+    }
+    "{\"status\":\"resolved\",\"workplane\":${frame_json(id,part,best,axis)}}"
+}
+
+priv fn resolve_frames(args: Option<std.json.DocNode>, roots: Vec<str>) -> str needs { std.sys.Fs } fails { CadError } {
+    let input = mcp_arg_str(args,"input") ?? fail CadError { message: "missing input", usage: true }
+    let .Some(a) = args else { fail CadError { message: "missing arguments", usage: true } }
+    let .Some(refs) = a.get("references") else { fail CadError { message: "missing references", usage: true } }
+    if !refs.is_array() { fail CadError { message: "expected references array", usage: true } }
+    let loaded = mcp_load_cad_arg(input,roots)?
+    let out: Vec<str> = []
+    for i in 0..refs.len() {
+        let .Some(r) = refs.at(i) else { continue }
+        let id = mcp_arg_str(.Some(r),"id") ?? fail CadError { message: "missing reference id", usage: true }
+        let part = mcp_arg_str(.Some(r),"part") ?? fail CadError { message: "missing reference part", usage: true }
+        out.push("{\"reference_id\":${std.json.encode(id)},\"result\":${resolve_patch(loaded.scene,r,id,part)}}")
+    }
+    "{\"resolutions\":[${std.text.join(out,",")}]}"
+}

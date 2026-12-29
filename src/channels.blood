@@ -1,0 +1,940 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scalpta contributors, 2026-12-25: Blood rewrite of Sculta by wrong-nebula
+// and the Sculta contributors (https://github.com/wrong-nebula/sculta).
+
+namespace scalpta.channels
+
+// Pure-Blood vertex attribute channels: glTF tangent frames, per-corner vertex colors
+// (vcolor / bake_color), and OBB decal-anchor projection frames.
+
+pub struct ChannelError {
+    pub message: str
+}
+
+pub fn ChannelError.msg(message: str) -> ChannelError {
+    ChannelError { message: message.clone() }
+}
+
+@derive(Copy)
+pub struct Rgba {
+    pub r: f64
+    pub g: f64
+    pub b: f64
+    pub a: f64
+}
+
+pub fn Rgba.new(r: f64, g: f64, b: f64) -> Rgba {
+    Rgba { r, g, b, a: 1.0 }
+}
+
+pub fn Rgba.rgba(r: f64, g: f64, b: f64, a: f64) -> Rgba {
+    Rgba { r, g, b, a }
+}
+
+pub fn Rgba.white() -> Rgba {
+    Rgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+}
+
+pub fn Rgba.is_finite(c: Rgba) -> bool {
+    std.f64.is_finite(c.r) && std.f64.is_finite(c.g) && std.f64.is_finite(c.b) && std.f64.is_finite(c.a)
+}
+
+pub fn Rgba.clamped(c: Rgba) -> Rgba {
+    Rgba {
+        r: scalpta.math.clamp_f64(c.r, 0.0, 1.0)
+        g: scalpta.math.clamp_f64(c.g, 0.0, 1.0)
+        b: scalpta.math.clamp_f64(c.b, 0.0, 1.0)
+        a: scalpta.math.clamp_f64(c.a, 0.0, 1.0)
+    }
+}
+
+pub fn Rgba.lerp(a: Rgba, b: Rgba, t: f64) -> Rgba {
+    Rgba {
+        r: a.r + (b.r - a.r) * t
+        g: a.g + (b.g - a.g) * t
+        b: a.b + (b.b - a.b) * t
+        a: a.a + (b.a - a.a) * t
+    }
+}
+
+@derive(Copy)
+pub enum TangentMode {
+    Mikk
+    Radial { origin: scalpta.math.Vec3, axis: scalpta.math.Vec3 }
+}
+
+@derive(Copy)
+pub struct Tangent4 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub w: f64
+}
+
+pub struct DecalAnchor {
+    pub name: str
+    pub origin: scalpta.math.Vec3
+    pub normal: scalpta.math.Vec3
+    pub up: scalpta.math.Vec3
+    pub size: [f64; 3]
+    pub mode: Option<str> = .None
+}
+
+/// Construct a validated, orthonormalized decal anchor.
+pub fn DecalAnchor.make(
+    name: str
+    origin: scalpta.math.Vec3
+    normal: scalpta.math.Vec3
+    up: Option<scalpta.math.Vec3>
+    size: [f64; 3]
+    mode: Option<str>
+) -> DecalAnchor fails { ChannelError } {
+    if name.trim().is_empty() {
+        fail ChannelError.msg("decal_anchor: name must not be empty")
+    }
+    if !origin.is_finite() || !normal.is_finite()
+        || !std.f64.is_finite(size[0]) || !std.f64.is_finite(size[1]) || !std.f64.is_finite(size[2])
+        || size[0] <= 1e-9 || size[1] <= 1e-9 || size[2] <= 1e-9 {
+        fail ChannelError.msg("decal_anchor '$name': origin, normal, and positive size=[w,h,d] must be finite")
+    }
+    let n_len = normal.len()
+    if n_len <= 1e-12 {
+        fail ChannelError.msg("decal_anchor '$name': normal vector must be non-zero")
+    }
+    let n = normal.div(n_len)
+    let u = if up is .Some(u_raw) {
+        if !u_raw.is_finite() || u_raw.len_sq() <= 1e-18 {
+            fail ChannelError.msg("decal_anchor '$name': up vector must be finite and non-zero")
+        }
+        let proj = u_raw.sub(n.scale(n.dot(u_raw)))
+        let pl = proj.len()
+        if pl <= 1e-9 {
+            let ux = scalpta.math.fmt_f64(u_raw.x, 3)
+            let uy = scalpta.math.fmt_f64(u_raw.y, 3)
+            let uz = scalpta.math.fmt_f64(u_raw.z, 3)
+            let nx = scalpta.math.fmt_f64(n.x, 3)
+            let ny = scalpta.math.fmt_f64(n.y, 3)
+            let nz = scalpta.math.fmt_f64(n.z, 3)
+            fail ChannelError.msg("decal_anchor '$name': up vector ($ux,$uy,$uz) cannot be parallel to normal ($nx,$ny,$nz)")
+        }
+        proj.div(pl)
+    } else {
+        let seed = if scalpta.math.abs_f64(n.z) > 0.9 { scalpta.math.Vec3.unit_y() } else { scalpta.math.Vec3.unit_z() }
+        seed.sub(n.scale(n.dot(seed))).normalized()
+    }
+    let kept_mode: Option<str> = if mode is .Some(m) {
+        if m.trim().is_empty() { .None } else { .Some(m.clone()) }
+    } else {
+        .None
+    }
+    DecalAnchor { name: name.clone(), origin, normal: n, up: u, size, mode: kept_mode }
+}
+
+/// Right-handed artwork +X basis vector (right x up == normal).
+pub fn DecalAnchor.right(a: DecalAnchor) -> scalpta.math.Vec3 {
+    a.up.cross(a.normal).normalized()
+}
+
+pub fn DecalAnchor.translated(a: DecalAnchor, delta: scalpta.math.Vec3) -> DecalAnchor {
+    DecalAnchor {
+        name: a.name.clone()
+        origin: a.origin.add(delta)
+        normal: a.normal
+        up: a.up
+        size: a.size
+        mode: a.mode.clone()
+    }
+}
+
+pub fn DecalAnchor.rotated_mat3(a: DecalAnchor, mat: scalpta.math.Mat3) -> DecalAnchor {
+    let n = mat.mul_vec(a.normal).normalized()
+    let u_raw = mat.mul_vec(a.up)
+    let u_proj = u_raw.sub(n.scale(n.dot(u_raw)))
+    let u = if u_proj.len_sq() > 1e-18 {
+        u_proj.normalized()
+    } else {
+        let seed = if scalpta.math.abs_f64(n.z) > 0.9 { scalpta.math.Vec3.unit_y() } else { scalpta.math.Vec3.unit_z() }
+        seed.sub(n.scale(n.dot(seed))).normalized()
+    }
+    DecalAnchor {
+        name: a.name.clone()
+        origin: mat.mul_vec(a.origin)
+        normal: n
+        up: u
+        size: a.size
+        mode: a.mode.clone()
+    }
+}
+
+priv fn scale_vec_comp(v: scalpta.math.Vec3, s: scalpta.math.Vec3) -> scalpta.math.Vec3 {
+    scalpta.math.Vec3.new(v.x * s.x, v.y * s.y, v.z * s.z)
+}
+
+priv fn scaled_normal(v: scalpta.math.Vec3, s: scalpta.math.Vec3) -> scalpta.math.Vec3 {
+    let cx = if scalpta.math.abs_f64(s.x) > 1e-12 { v.x / s.x } else { v.x }
+    let cy = if scalpta.math.abs_f64(s.y) > 1e-12 { v.y / s.y } else { v.y }
+    let cz = if scalpta.math.abs_f64(s.z) > 1e-12 { v.z / s.z } else { v.z }
+    let cof = scalpta.math.Vec3.new(cx, cy, cz)
+    if cof.len_sq() > 1e-18 { cof.normalized() } else { v }
+}
+
+pub fn DecalAnchor.scaled(a: DecalAnchor, s: scalpta.math.Vec3) -> DecalAnchor {
+    let r0 = a.right()
+    let sx = scalpta.math.max_f64(scale_vec_comp(r0, s).len(), 1e-12)
+    let sy = scalpta.math.max_f64(scale_vec_comp(a.up, s).len(), 1e-12)
+    let sz = scalpta.math.max_f64(scale_vec_comp(a.normal, s).len(), 1e-12)
+    let n = scaled_normal(a.normal, s)
+    let u_sc = scale_vec_comp(a.up, s)
+    let u_proj = u_sc.sub(n.scale(n.dot(u_sc)))
+    let u = if u_proj.len_sq() > 1e-18 {
+        u_proj.normalized()
+    } else {
+        let seed = if scalpta.math.abs_f64(n.z) > 0.9 { scalpta.math.Vec3.unit_y() } else { scalpta.math.Vec3.unit_z() }
+        seed.sub(n.scale(n.dot(seed))).normalized()
+    }
+    DecalAnchor {
+        name: a.name.clone()
+        origin: scale_vec_comp(a.origin, s)
+        normal: n
+        up: u
+        size: [a.size[0] * sx, a.size[1] * sy, a.size[2] * sz]
+        mode: a.mode.clone()
+    }
+}
+
+pub fn TangentMode.translated(mode: TangentMode, delta: scalpta.math.Vec3) -> TangentMode {
+    match mode {
+        .Radial { origin, axis } => .Radial { origin: origin.add(delta), axis }
+        .Mikk => .Mikk
+    }
+}
+
+pub fn TangentMode.rotated_mat3(mode: TangentMode, mat: scalpta.math.Mat3) -> TangentMode {
+    match mode {
+        .Radial { origin, axis } => {
+            let rot_ax = mat.mul_vec(axis)
+            let next_axis = if rot_ax.len_sq() > 1e-18 { rot_ax.normalized() } else { axis }
+            .Radial { origin: mat.mul_vec(origin), axis: next_axis }
+        }
+        .Mikk => .Mikk
+    }
+}
+
+pub fn TangentMode.scaled(mode: TangentMode, s: scalpta.math.Vec3) -> TangentMode {
+    match mode {
+        .Radial { origin, axis } => {
+            let scaled_orig = scalpta.math.Vec3.new(origin.x * s.x, origin.y * s.y, origin.z * s.z)
+            let scaled_axis = scalpta.math.Vec3.new(axis.x * s.x, axis.y * s.y, axis.z * s.z)
+            if scaled_axis.len_sq() > 1e-18 {
+                .Radial { origin: scaled_orig, axis: scaled_axis.normalized() }
+            } else {
+                .Radial { origin, axis }
+            }
+        }
+        .Mikk => .Mikk
+    }
+}
+
+/// Fallback revolution frame when no analytic surface metadata is available.
+pub fn infer_radial_axis(m: scalpta.mesh.PolyMesh) -> (scalpta.math.Vec3, scalpta.math.Vec3) {
+    let bb = m.aabb()
+    let c = if bb.is_valid() { bb.center() } else { scalpta.math.Vec3.zero() }
+    (c, scalpta.math.Vec3.unit_z())
+}
+
+/// Attach or replace a named decal anchor on a mesh.
+pub fn add_decal_anchor(mut m: scalpta.mesh.PolyMesh, anchor: DecalAnchor) {
+    let i: u64 = 0
+    while i < m.decal_anchors.len() {
+        if m.decal_anchors[i].name == anchor.name {
+            m.decal_anchors[i] = anchor.clone()
+            return
+        }
+        i += 1
+    }
+    m.decal_anchors.push(anchor.clone())
+}
+
+/// Per-face-corner smoothing normals, flat with offsets between faces.
+pub fn compute_corner_normals(
+    m: scalpta.mesh.PolyMesh
+    smooth_deg: f64
+) -> (Vec<scalpta.math.Vec3>, Vec<u64>) {
+    let nf = m.faces.len()
+    let fnorms: Vec<scalpta.math.Vec3> = Vec.with_capacity(nf)
+    for fi in 0..nf {
+        fnorms.push(m.face_normal(fi))
+    }
+    let cos_thresh = if smooth_deg <= 0.01 { 2.0 } else { std.f64.cos(scalpta.math.deg_to_rad(smooth_deg)) }
+    let v_faces: Vec<Vec<u64>> = Vec.with_capacity(m.verts.len())
+    for _ in 0..m.verts.len() { v_faces.push([]) }
+    for fi in 0..nf {
+        for vi in m.faces[fi].verts {
+            if vi < v_faces.len() { v_faces[vi].push(fi) }
+        }
+    }
+    let offsets: Vec<u64> = Vec.with_capacity(nf + 1)
+    offsets.push(0)
+    let normals: Vec<scalpta.math.Vec3> = Vec.with_capacity(m.verts.len() * 3)
+    for fi in 0..nf {
+        let f = m.faces[fi]
+        let fnc = fnorms[fi]
+        for vi in f.verts {
+            let acc = fnc
+            if cos_thresh <= 1.0 && vi < v_faces.len() {
+                for ofi in v_faces[vi] {
+                    if ofi != fi && fnorms[ofi].dot(fnc) >= cos_thresh {
+                        acc = acc.add(fnorms[ofi])
+                    }
+                }
+            }
+            normals.push(acc.normalized())
+        }
+        offsets.push(normals.len())
+    }
+    (normals, offsets)
+}
+
+priv fn triangulate_face_corners(m: scalpta.mesh.PolyMesh, fi: u64) -> Vec<(u64, u64, u64)> {
+    let f = m.faces[fi]
+    let n = f.verts.len()
+    let out: Vec<(u64, u64, u64)> = []
+    if n < 3 { return out }
+    if n == 3 {
+        out.push((0, 1, 2))
+        return out
+    }
+    if n == 4 {
+        let p0 = m.verts[f.verts[0]]
+        let p1 = m.verts[f.verts[1]]
+        let p2 = m.verts[f.verts[2]]
+        let p3 = m.verts[f.verts[3]]
+        let n02a = p1.sub(p0).cross(p2.sub(p0))
+        let n02b = p2.sub(p0).cross(p3.sub(p0))
+        if n02a.dot(n02b) >= 0.0 {
+            out.push((0, 1, 2))
+            out.push((0, 2, 3))
+        } else {
+            out.push((1, 2, 3))
+            out.push((1, 3, 0))
+        }
+        return out
+    }
+    for i in 1..(n - 1) {
+        out.push((0, i, i + 1))
+    }
+    out
+}
+
+priv fn ortho_unit(n: scalpta.math.Vec3) -> scalpta.math.Vec3 {
+    let axis = if scalpta.math.abs_f64(n.x) < 0.9 {
+        scalpta.math.Vec3.unit_x()
+    } else {
+        scalpta.math.Vec3.unit_y()
+    }
+    let t = axis.cross(n)
+    if t.len_sq() > 1e-24 { t.normalized() } else { scalpta.math.Vec3.unit_x() }
+}
+
+priv fn corner_angle(
+    a: scalpta.math.Vec3
+    b: scalpta.math.Vec3
+    c: scalpta.math.Vec3
+) -> f64 {
+    let e1 = b.sub(a)
+    let e2 = c.sub(a)
+    let l1 = e1.len()
+    let l2 = e2.len()
+    if l1 <= 1e-15 || l2 <= 1e-15 { return 0.0 }
+    let cos_a = scalpta.math.clamp_f64(e1.dot(e2) / (l1 * l2), -1.0, 1.0)
+    std.f64.acos(cos_a)
+}
+
+priv fn f32_uv_bits(x: f64) -> u32 {
+    let v = if std.f64.is_finite(x) { x } else { 0.0 }
+    let f = v.to_f32()
+    if f.to_f64() == 0.0 { 0u32 } else { std.f32.to_bits(f) }
+}
+
+priv fn quant_normal(x: f64) -> i64 {
+    std.f64.round(x * 10000.0).to_i64()
+}
+
+/// Per-face-corner tangent frames in face order, with handedness in `w`.
+/// Mikk mode weighs UV-derivative tangents by corner opening angle; Radial mode emits
+/// circumferential spun-metal tangents around the configured revolution axis.
+pub fn corner_tangents(
+    m: scalpta.mesh.PolyMesh
+    smooth_deg: f64
+) -> Vec<Tangent4> {
+    let (normals, offsets) = compute_corner_normals(m, smooth_deg)
+    let total = normals.len()
+    let out: Vec<Tangent4> = Vec.with_capacity(total)
+    if total == 0 { return out }
+    match m.tangent_mode ?? .Mikk {
+        .Radial { origin, axis } => {
+            let g_ax = if axis.len_sq() > 1e-12 { axis.normalized() } else { scalpta.math.Vec3.unit_z() }
+            for fi in 0..m.faces.len() {
+                let f = m.faces[fi]
+                let off = offsets[fi]
+                for ci in 0..f.verts.len() {
+                    let p = m.verts[f.verts[ci]]
+                    let n = normals[off + ci]
+                    let rel = p.sub(origin)
+                    let circ = g_ax.cross(rel)
+                    let tp = circ.sub(n.scale(n.dot(circ)))
+                    if tp.len_sq() > 1e-14 {
+                        let t = tp.normalized()
+                        out.push(Tangent4 { x: t.x, y: t.y, z: t.z, w: 1.0 })
+                    } else {
+                        let fb = ortho_unit(n)
+                        out.push(Tangent4 { x: fb.x, y: fb.y, z: fb.z, w: 1.0 })
+                    }
+                }
+            }
+            return out
+        }
+        .Mikk => {}
+    }
+
+    let group_map: Map<((u64, u64, i64, i64), (i64, u32, u32)), u64> = Map.new()
+    let corner_group: Vec<u64> = Vec.with_capacity(total)
+    let tan1: Vec<scalpta.math.Vec3> = []
+    let tan2: Vec<scalpta.math.Vec3> = []
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let off = offsets[fi]
+        let has_uv = !f.uvs.is_empty() && f.uvs.len() == f.verts.len()
+        for ci in 0..f.verts.len() {
+            let n = normals[off + ci]
+            let vi = f.verts[ci]
+            let u_bits = if has_uv { f32_uv_bits(f.uvs[ci].x) } else { 0u32 }
+            let v_bits = if has_uv { f32_uv_bits(f.uvs[ci].y) } else { 0u32 }
+            let key = ((vi, f.material_id, quant_normal(n.x), quant_normal(n.y)), (quant_normal(n.z), u_bits, v_bits))
+            if group_map.lookup(key) is .Some(gid) {
+                corner_group.push(gid)
+            } else {
+                let gid = tan1.len()
+                group_map.insert(key, gid)
+                corner_group.push(gid)
+                tan1.push(scalpta.math.Vec3.zero())
+                tan2.push(scalpta.math.Vec3.zero())
+            }
+        }
+    }
+
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        if f.uvs.is_empty() || f.uvs.len() != f.verts.len() { continue }
+        let off = offsets[fi]
+        let tris = triangulate_face_corners(m, fi)
+        for tri in tris {
+            let (i0, i1, i2) = tri
+            let p0 = m.verts[f.verts[i0]]
+            let p1 = m.verts[f.verts[i1]]
+            let p2 = m.verts[f.verts[i2]]
+            let uv0 = f.uvs[i0]
+            let uv1 = f.uvs[i1]
+            let uv2 = f.uvs[i2]
+            let dp1 = p1.sub(p0)
+            let dp2 = p2.sub(p0)
+            let du1 = uv1.x - uv0.x
+            let dv1 = uv1.y - uv0.y
+            let du2 = uv2.x - uv0.x
+            let dv2 = uv2.y - uv0.y
+            let det = du1 * dv2 - du2 * dv1
+            if scalpta.math.abs_f64(det) <= 1e-14 { continue }
+            let inv_det = 1.0 / det
+            let sdir = scalpta.math.Vec3.new(
+                (dp1.x * dv2 - dp2.x * dv1) * inv_det
+                (dp1.y * dv2 - dp2.y * dv1) * inv_det
+                (dp1.z * dv2 - dp2.z * dv1) * inv_det
+            )
+            let tdir = scalpta.math.Vec3.new(
+                (dp2.x * du1 - dp1.x * du2) * inv_det
+                (dp2.y * du1 - dp1.y * du2) * inv_det
+                (dp2.z * du1 - dp1.z * du2) * inv_det
+            )
+            if sdir.len() > 1e-15 { sdir = sdir.normalized() }
+            if tdir.len() > 1e-15 { tdir = tdir.normalized() }
+            let w0 = corner_angle(p0, p1, p2)
+            let w1 = corner_angle(p1, p2, p0)
+            let w2 = corner_angle(p2, p0, p1)
+            let g0 = corner_group[off + i0]
+            let g1 = corner_group[off + i1]
+            let g2 = corner_group[off + i2]
+            tan1[g0] = tan1[g0].add(sdir.scale(w0))
+            tan2[g0] = tan2[g0].add(tdir.scale(w0))
+            tan1[g1] = tan1[g1].add(sdir.scale(w1))
+            tan2[g1] = tan2[g1].add(tdir.scale(w1))
+            tan1[g2] = tan1[g2].add(sdir.scale(w2))
+            tan2[g2] = tan2[g2].add(tdir.scale(w2))
+        }
+    }
+
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let off = offsets[fi]
+        for ci in 0..f.verts.len() {
+            let idx = off + ci
+            let n = normals[idx]
+            let gid = corner_group[idx]
+            let t = tan1[gid]
+            let tp = t.sub(n.scale(n.dot(t)))
+            if tp.len_sq() > 1e-16 {
+                let tu = tp.normalized()
+                let handed = n.cross(tu).dot(tan2[gid])
+                let w = if handed < 0.0 { -1.0 } else { 1.0 }
+                out.push(Tangent4 { x: tu.x, y: tu.y, z: tu.z, w })
+            } else {
+                let fb = ortho_unit(n)
+                out.push(Tangent4 { x: fb.x, y: fb.y, z: fb.z, w: 1.0 })
+            }
+        }
+    }
+    out
+}
+
+/// Parameters for painting or baking per-face-corner vertex colors.
+pub struct VColorParams {
+    pub selector: Option<scalpta.selector.FaceSelector> = .None
+    pub color: Option<Rgba> = .None
+    pub low: Option<Rgba> = .None
+    pub high: Option<Rgba> = .None
+    pub ramp: Option<Vec<(f64, Rgba)>> = .None
+    /// Gradient axis: 0 = X, 1 = Y, 2 = Z (default Z).
+    pub axis: u8 = 2
+    pub sun: Option<scalpta.math.Vec3> = .None
+    pub shadow: Option<Rgba> = .None
+    pub ambient: f64 = 0.35
+    pub steps: u64 = 0
+    pub ao: f64 = 0.0
+    pub multiply: bool = false
+}
+
+pub fn VColorParams.default() -> VColorParams {
+    VColorParams {
+        selector: .None
+        color: .None
+        low: .None
+        high: .None
+        ramp: .None
+        axis: 2
+        sun: .None
+        shadow: .None
+        ambient: 0.35
+        steps: 0
+        ao: 0.0
+        multiply: false
+    }
+}
+
+pub fn parse_color_axis(s_in: str) -> u8 fails { ChannelError } {
+    let s = scalpta.units.to_ascii_lower(s_in.trim())
+    match s {
+        "x" => 0
+        "y" => 1
+        "z" => 2
+        _ => fail ChannelError.msg("vcolor: axis must be x, y, or z (got '$s_in')")
+    }
+}
+
+priv fn ramp_color(stops: Vec<(f64, Rgba)>, coord: f64) -> Rgba {
+    let n = stops.len()
+    let first = stops[0].0
+    if coord <= first {
+        if coord < first { return stops[0].1 }
+        let c = stops[0].1
+        let i: u64 = 1
+        while i < n && stops[i].0 == first {
+            c = stops[i].1
+            i += 1
+        }
+        return c
+    }
+    let last = stops[n - 1].0
+    if coord >= last { return stops[n - 1].1 }
+    let chosen = stops[n - 1].1
+    let i: u64 = 0
+    while i + 1 < n {
+        let p0 = stops[i].0
+        let c0 = stops[i].1
+        let p1 = stops[i + 1].0
+        let c1 = stops[i + 1].1
+        if coord >= p0 && coord <= p1 {
+            if scalpta.math.abs_f64(p1 - p0) <= 1e-15 {
+                chosen = c1
+            } else {
+                let t = scalpta.math.clamp_f64((coord - p0) / (p1 - p0), 0.0, 1.0)
+                chosen = Rgba.lerp(c0, c1, t)
+            }
+            if coord < p1 { break }
+        }
+        i += 1
+    }
+    chosen
+}
+
+priv fn axis_coord(p: scalpta.math.Vec3, axis: u8) -> f64 {
+    if axis == 0 { p.x } else if axis == 1 { p.y } else { p.z }
+}
+
+/// Paint or bake per-face-corner vertex colors (display-sRGB RGBA) with solid fills,
+/// gradients/ramps, directional/toon shading, base ambient occlusion, and multiply layering.
+pub fn op_vcolor(
+    mesh: scalpta.mesh.PolyMesh
+    params: VColorParams
+) -> scalpta.mesh.PolyMesh fails { ChannelError } {
+    if params.axis > 2 {
+        fail ChannelError.msg("vcolor: axis must be 0 (x), 1 (y), or 2 (z) (got ${params.axis})")
+    }
+    if !std.f64.is_finite(params.ambient) || params.ambient < 0.0 || params.ambient > 1.0 {
+        fail ChannelError.msg("vcolor: ambient must be in [0, 1] (got ${params.ambient})")
+    }
+    if !std.f64.is_finite(params.ao) || params.ao < 0.0 || params.ao > 1.0 {
+        fail ChannelError.msg("vcolor: ao must be in [0, 1] (got ${params.ao})")
+    }
+    if params.steps == 1 {
+        fail ChannelError.msg("vcolor: steps must be 0 (smooth) or >= 2 (toon bands)")
+    }
+    if params.ramp is .Some(stops) {
+        if params.low.is_some() || params.high.is_some() {
+            fail ChannelError.msg("vcolor: use ramp= or low=/high=, not both")
+        }
+        if stops.len() < 2 {
+            fail ChannelError.msg("vcolor: ramp needs at least 2 stops (got ${stops.len()})")
+        }
+        let prev_col = stops[0].1
+        if !std.f64.is_finite(stops[0].0) {
+            fail ChannelError.msg("vcolor: ramp stop 1 position is not finite")
+        }
+        if !prev_col.is_finite() {
+            fail ChannelError.msg("vcolor: ramp stop 1 color is not finite")
+        }
+        let idx: u64 = 1
+        while idx < stops.len() {
+            let pos = stops[idx].0
+            let col = stops[idx].1
+            if !std.f64.is_finite(pos) {
+                fail ChannelError.msg("vcolor: ramp stop ${idx + 1} position is not finite")
+            }
+            if !col.is_finite() {
+                fail ChannelError.msg("vcolor: ramp stop ${idx + 1} color is not finite")
+            }
+            if pos < stops[idx - 1].0 {
+                fail ChannelError.msg("vcolor: ramp positions must not decrease (stop ${idx + 1} at $pos is below stop $idx at ${stops[idx - 1].0})")
+            }
+            idx += 1
+        }
+    }
+
+    let do_shade = params.sun.is_some() || params.steps >= 2 || params.shadow.is_some()
+    let sun_dir = if do_shade {
+        let raw = params.sun ?? scalpta.math.Vec3.new(0.4, -0.4, 0.8)
+        if raw.len_sq() <= 1e-12 || !raw.is_finite() {
+            fail ChannelError.msg("vcolor: sun direction must be a finite non-zero vector")
+        }
+        raw.normalized()
+    } else {
+        scalpta.math.Vec3.unit_z()
+    }
+
+    let out = mesh.clone()
+    let bb = out.aabb()
+    let (ax_min, ax_span) = if bb.is_valid() {
+        let lo = if params.axis == 0 { bb.min.x } else if params.axis == 1 { bb.min.y } else { bb.min.z }
+        let hi = if params.axis == 0 { bb.max.x } else if params.axis == 1 { bb.max.y } else { bb.max.z }
+        (lo, scalpta.math.max_f64(hi - lo, 1e-9))
+    } else {
+        let zlo: f64 = 0.0
+        let zhi: f64 = 1.0
+        (zlo, zhi)
+    }
+    let (z_min, z_span) = if bb.is_valid() {
+        (bb.min.z, scalpta.math.max_f64(bb.max.z - bb.min.z, 1e-9))
+    } else {
+        let zlo: f64 = 0.0
+        let zhi: f64 = 1.0
+        (zlo, zhi)
+    }
+
+    let selected: Vec<bool> = Vec.with_capacity(out.faces.len())
+    for _ in 0..out.faces.len() { selected.push(true) }
+    if params.selector is .Some(sel) {
+        for i in 0..selected.len() { selected[i] = false }
+        for fi in scalpta.selector.select_faces(sel, out) {
+            if fi < selected.len() { selected[fi] = true }
+        }
+    }
+
+    let (corner_normals, offsets) = compute_corner_normals(out, out.smooth_angle_deg)
+    let stops = params.ramp.clone() ?? []
+    let has_stops = params.ramp.is_some()
+
+    for fi in 0..out.faces.len() {
+        if !selected[fi] { continue }
+        let f = out.faces[fi]
+        let face_n = out.face_normal(fi)
+        let n_verts = f.verts.len()
+        let has_prev = f.colors.len() == n_verts
+        let prev_colors = f.colors.clone()
+        let new_colors: Vec<Rgba> = Vec.with_capacity(n_verts)
+        let off = offsets[fi]
+        for ci in 0..n_verts {
+            let vi = f.verts[ci]
+            let p = out.verts[vi]
+            let cn = corner_normals[off + ci]
+            let shading_n = if cn.len_sq() > 1e-24 { cn } else { face_n }
+
+            let rgba = if has_stops && stops.len() >= 2 {
+                ramp_color(stops.clone(), axis_coord(p, params.axis))
+            } else if params.low is .Some(_) && params.high is .Some(_) {
+                let lo_c = params.low ?? Rgba.white()
+                let hi_c = params.high ?? Rgba.white()
+                let coord = axis_coord(p, params.axis)
+                let t = scalpta.math.clamp_f64((coord - ax_min) / ax_span, 0.0, 1.0)
+                Rgba.lerp(lo_c, hi_c, t)
+            } else if params.color is .Some(c) {
+                params.color ?? Rgba.white()
+            } else if has_prev && !params.multiply {
+                prev_colors[ci]
+            } else {
+                Rgba.white()
+            }
+
+            if do_shade {
+                let ndl = scalpta.math.clamp_f64(shading_n.dot(sun_dir), -1.0, 1.0)
+                let half_lambert = scalpta.math.clamp_f64(0.5 * ndl + 0.5, 0.0, 1.0)
+                let factor = if params.steps >= 2 {
+                    let s = params.steps.to_f64()
+                    let stepped = std.f64.floor(half_lambert * s)
+                    scalpta.math.min_f64(stepped, s - 1.0) / (s - 1.0)
+                } else {
+                    half_lambert
+                }
+                if params.shadow is .Some(sh) {
+                    rgba.r = sh.r + (rgba.r - sh.r) * factor
+                    rgba.g = sh.g + (rgba.g - sh.g) * factor
+                    rgba.b = sh.b + (rgba.b - sh.b) * factor
+                } else {
+                    let shade = params.ambient + (1.0 - params.ambient) * factor
+                    rgba.r *= shade
+                    rgba.g *= shade
+                    rgba.b *= shade
+                }
+            }
+
+            if params.ao > 1e-6 {
+                let underside = scalpta.math.clamp_f64(0.5 * (1.0 - shading_n.z), 0.0, 1.0)
+                let z_norm = scalpta.math.clamp_f64((p.z - z_min) / z_span, 0.0, 1.0)
+                let base_occ = 1.0 - std.f64.pow(z_norm, 0.6)
+                let occ = scalpta.math.clamp_f64(0.55 * underside + 0.45 * base_occ, 0.0, 1.0)
+                let ao_mul = scalpta.math.clamp_f64(1.0 - params.ao * occ, 0.0, 1.0)
+                rgba.r *= ao_mul
+                rgba.g *= ao_mul
+                rgba.b *= ao_mul
+            }
+
+            if params.multiply && has_prev {
+                let pc = prev_colors[ci]
+                rgba.r *= pc.r
+                rgba.g *= pc.g
+                rgba.b *= pc.b
+                rgba.a *= pc.a
+            }
+
+            rgba = rgba.clamped()
+            new_colors.push(rgba)
+        }
+        out.faces[fi].colors = new_colors
+    }
+    out
+}
+
+test "decal anchors validate and transform with meshes" {
+    let origin = scalpta.math.Vec3.zero()
+    let n = scalpta.math.Vec3.unit_z()
+    let a = DecalAnchor.make("caution", origin, n, .None, [10.0, 4.0, 1.0], .Some("foil_sticker"))?
+    assert a.mode is .Some(m) && m == "foil_sticker"
+    assert scalpta.math.abs_f64(a.up.dot(a.normal)) < 1e-12
+    let r = a.right()
+    assert r.sub(a.up.cross(a.normal)).len() < 1e-12
+    let rot = scalpta.math.Mat3.euler_xyz_deg(10.0, 20.0, 30.0)
+    let ar = a.rotated_mat3(rot)
+    assert ar.right().sub(ar.up.cross(ar.normal)).len() < 1e-12
+    assert scalpta.math.abs_f64(ar.normal.len() - 1.0) < 1e-12
+    let asc = a.scaled(scalpta.math.Vec3.new(2.0, 3.0, 0.5))
+    assert scalpta.math.abs_f64(asc.size[0] - 20.0) < 1e-12
+    assert scalpta.math.abs_f64(asc.size[1] - 12.0) < 1e-12
+    assert scalpta.math.abs_f64(asc.size[2] - 0.5) < 1e-12
+    let at = a.translated(scalpta.math.Vec3.new(1.0, 2.0, 3.0))
+    assert at.origin.sub(scalpta.math.Vec3.new(1.0, 2.0, 3.0)).len() < 1e-12
+    assert (try DecalAnchor.make("", origin, n, .None, [1.0, 1.0, 1.0], .None)).is_err()
+    assert (try DecalAnchor.make("x", origin, n, .Some(n), [1.0, 1.0, 1.0], .None)).is_err()
+}
+
+test "vertex color gradient ramp shading and layering" {
+    let cube = scalpta.primitives.make_box(2.0, 2.0, 4.0)
+    let params = VColorParams {
+        low: .Some(Rgba.new(0.2, 0.3, 0.4))
+        high: .Some(Rgba.new(0.8, 0.9, 1.0))
+        axis: 2
+    }
+    let painted = op_vcolor(cube, params)?
+    let saw_low = false
+    let saw_high = false
+    for fi in 0..painted.faces.len() {
+        let f = painted.faces[fi]
+        assert f.colors.len() == f.verts.len()
+        for ci in 0..f.verts.len() {
+            let z = painted.verts[f.verts[ci]].z
+            let c = f.colors[ci]
+            if z < -1.9 {
+                saw_low = true
+                assert scalpta.math.abs_f64(c.r - 0.2) < 1e-9
+            } else if z > 1.9 {
+                saw_high = true
+                assert scalpta.math.abs_f64(c.b - 1.0) < 1e-9
+            }
+        }
+    }
+    assert saw_low && saw_high
+
+    let ramp = VColorParams {
+        ramp: .Some([(0.0, Rgba.new(0.2, 0.6, 0.2)), (8.0, Rgba.new(0.8, 0.7, 0.4)), (18.0, Rgba.new(0.95, 0.95, 0.95))])
+        axis: 2
+    }
+    let slab_mesh = scalpta.primitives.make_box(4.0, 4.0, 20.0)
+    slab_mesh.translate(0.0, 0.0, 10.0)
+    let slab = op_vcolor(slab_mesh, ramp)?
+    for fi in 0..slab.faces.len() {
+        let f = slab.faces[fi]
+        for ci in 0..f.verts.len() {
+            let z = slab.verts[f.verts[ci]].z
+            let c = f.colors[ci]
+            if z < 0.1 {
+                assert scalpta.math.abs_f64(c.r - 0.2) < 1e-9 && scalpta.math.abs_f64(c.g - 0.6) < 1e-9
+            } else if z > 19.9 {
+                assert scalpta.math.abs_f64(c.r - 0.95) < 1e-9
+            }
+        }
+    }
+
+    let red = op_vcolor(scalpta.primitives.make_box(1.0, 1.0, 1.0), VColorParams {
+        selector: .Some(scalpta.selector.parse_face_selector("top")?)
+        color: .Some(Rgba.new(1.0, 0.0, 0.0))
+    })?
+    let layered = op_vcolor(red, VColorParams {
+        color: .Some(Rgba.new(0.5, 0.5, 0.5))
+        multiply: true
+    })?
+    for fi in 0..layered.faces.len() {
+        let c = layered.faces[fi].colors[0]
+        if layered.face_normal(fi).z > 0.9 {
+            assert scalpta.math.abs_f64(c.r - 0.5) < 1e-9 && scalpta.math.abs_f64(c.g) < 1e-9
+        } else {
+            assert scalpta.math.abs_f64(c.r - 0.5) < 1e-9 && scalpta.math.abs_f64(c.g - 0.5) < 1e-9
+        }
+    }
+
+    let toon = op_vcolor(scalpta.primitives.make_sphere(1.0, 12, 8), VColorParams {
+        color: .Some(Rgba.new(0.9, 0.6, 0.3))
+        sun: .Some(scalpta.math.Vec3.unit_z())
+        ambient: 0.3
+        steps: 3
+        ao: 0.25
+    })?
+    let top_r = 0.0
+    let bot_r = 1.0
+    for fi in 0..toon.faces.len() {
+        let c = toon.faces[fi].colors[0]
+        let n = toon.face_normal(fi)
+        if n.z > 0.8 { top_r = scalpta.math.max_f64(top_r, c.r) }
+        if n.z < -0.8 { bot_r = scalpta.math.min_f64(bot_r, c.r) }
+    }
+    assert top_r > 0.85 && bot_r < 0.25
+
+    assert (try op_vcolor(scalpta.primitives.make_box(1.0, 1.0, 1.0), VColorParams { axis: 3 })).is_err()
+    assert (try op_vcolor(scalpta.primitives.make_box(1.0, 1.0, 1.0), VColorParams { steps: 1 })).is_err()
+    assert (try op_vcolor(scalpta.primitives.make_box(1.0, 1.0, 1.0), VColorParams { ambient: 1.5 })).is_err()
+    assert (try op_vcolor(scalpta.primitives.make_box(1.0, 1.0, 1.0), VColorParams { ao: -0.1 })).is_err()
+    assert (try op_vcolor(scalpta.primitives.make_box(1.0, 1.0, 1.0), VColorParams { sun: .Some(scalpta.math.Vec3.zero()) })).is_err()
+}
+
+test "mesh transforms preserve color anchor and tangent metadata" {
+    let m = scalpta.primitives.make_box(2.0, 2.0, 2.0)
+    m.tangent_mode = .Some(.Radial { origin: scalpta.math.Vec3.zero(), axis: scalpta.math.Vec3.unit_z() })
+    let anchor = DecalAnchor.make("label", scalpta.math.Vec3.unit_z(), scalpta.math.Vec3.unit_z(), .None, [2.0, 1.0, 0.5], .Some("foil"))?
+    scalpta.channels.add_decal_anchor(mut m, anchor)
+    let red = op_vcolor(m.clone(), VColorParams { color: .Some(Rgba.new(1.0, 0.0, 0.0)) })?
+    red.translate(1.0, 2.0, 3.0)
+    match red.tangent_mode {
+        .Some(.Radial { origin, .. }) => assert origin.sub(scalpta.math.Vec3.new(1.0, 2.0, 3.0)).len() < 1e-12
+        _ => assert false
+    }
+    assert red.decal_anchors.len() == 1
+    assert red.decal_anchors[0].origin.sub(scalpta.math.Vec3.new(1.0, 2.0, 4.0)).len() < 1e-12
+    red.rotate_euler_deg(0.0, 0.0, 90.0)
+    assert red.decal_anchors[0].origin.sub(scalpta.math.Vec3.new(-2.0, 1.0, 4.0)).len() < 1e-9
+    red.scale_xyz(2.0, 2.0, 2.0)
+    assert red.decal_anchors[0].origin.sub(scalpta.math.Vec3.new(-4.0, 2.0, 8.0)).len() < 1e-9
+    assert scalpta.math.abs_f64(red.decal_anchors[0].size[0] - 4.0) < 1e-9
+
+    let other = scalpta.primitives.make_box(1.0, 1.0, 1.0)
+    other.tangent_mode = .Some(.Mikk)
+    let anchor2 = DecalAnchor.make("other", scalpta.math.Vec3.zero(), scalpta.math.Vec3.unit_z(), .None, [1.0, 1.0, 1.0], .None)?
+    scalpta.channels.add_decal_anchor(mut other, anchor2)
+    let merged = red.clone()
+    merged.merge_from(other)
+    assert merged.tangent_mode is .Some(.Radial { .. })
+    assert merged.decal_anchors.len() == 2
+    assert merged.faces[0].colors.len() == merged.faces[0].verts.len()
+    for fi in 0..red.faces.len() {
+        assert merged.faces[fi].colors.len() == merged.faces[fi].verts.len()
+    }
+}
+
+test "tangent frames are unit orthogonal and handed" {
+    let cube = scalpta.primitives.make_box(2.0, 2.0, 2.0)
+    scalpta.ops.unwrap_uvs(mut cube)
+    cube.tangent_mode = .Some(.Mikk)
+    let tans = corner_tangents(cube, 35.0)
+    assert tans.len() == 24
+    let (nrms, offsets) = compute_corner_normals(cube, 35.0)
+    for i in 0..tans.len() {
+        let t = tans[i]
+        let n = nrms[i]
+        let len = std.f64.sqrt(t.x * t.x + t.y * t.y + t.z * t.z)
+        assert scalpta.math.abs_f64(len - 1.0) < 1e-9
+        assert scalpta.math.abs_f64(t.x * n.x + t.y * n.y + t.z * n.z) < 1e-9
+        assert scalpta.math.abs_f64(scalpta.math.abs_f64(t.w) - 1.0) < 1e-9
+    }
+
+    let cyl = scalpta.primitives.make_cyl(2.0, 4.0, 32, 'z')
+    cyl.tangent_mode = .Some(.Radial { origin: scalpta.math.Vec3.zero(), axis: scalpta.math.Vec3.unit_z() })
+    let radial = corner_tangents(cyl, 35.0)
+    let (rnormals, roffs) = compute_corner_normals(cyl, 35.0)
+    assert radial.len() == rnormals.len()
+    let ring_checked: u64 = 0
+    for fi in 0..cyl.faces.len() {
+        let f = cyl.faces[fi]
+        for ci in 0..f.verts.len() {
+            let idx = roffs[fi] + ci
+            let t = radial[idx]
+            let n = rnormals[idx]
+            let len = std.f64.sqrt(t.x * t.x + t.y * t.y + t.z * t.z)
+            assert scalpta.math.abs_f64(len - 1.0) < 1e-9
+            assert scalpta.math.abs_f64(t.x * n.x + t.y * n.y + t.z * n.z) < 1e-9
+            if n.z > 0.98 {
+                let p = cyl.verts[f.verts[ci]]
+                let r = std.f64.sqrt(p.x * p.x + p.y * p.y)
+                if r > 0.1 {
+                    let radial_dot = (p.x * t.x + p.y * t.y) / r
+                    assert scalpta.math.abs_f64(radial_dot) < 1e-9
+                    ring_checked += 1
+                }
+            }
+        }
+    }
+    assert ring_checked > 0
+}

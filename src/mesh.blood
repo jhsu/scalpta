@@ -71,6 +71,8 @@ pub struct Face {
     pub material_id: u64 = 0
     pub op_id: u64 = 0
     pub uvs: Vec<scalpta.math.Vec2> = []
+    /// Optional per-face-corner display-sRGB RGBA colors (parallel to `verts`).
+    pub colors: Vec<scalpta.channels.Rgba> = []
 }
 
 pub fn Face.new(move verts: Vec<u64>, move tags: Vec<str>) -> Face {
@@ -110,6 +112,14 @@ pub struct PolyMesh {
     pub smooth_explicit: bool = false
     pub pivot: Option<Pivot> = .None
     pub group: Option<str> = .None
+    pub group_pivot: Option<Pivot> = .None
+    pub imported_frames: Map<str,scalpta.assemblies.Trs> = Map.new()
+    pub rigid_groups: bool = true
+    pub retain_frames: bool = false
+    /// Explicit glTF tangent-frame policy, if configured.
+    pub tangent_mode: Option<scalpta.channels.TangentMode> = .None
+    /// Named OBB decal projection frames attached to this mesh.
+    pub decal_anchors: Vec<scalpta.channels.DecalAnchor> = []
     pub expected_shells: u64 = 1
     pub is_text3d: bool = false
 }
@@ -320,20 +330,42 @@ pub fn PolyMesh.triangulated(m: PolyMesh) -> PolyMesh {
         smooth_explicit: m.smooth_explicit
         pivot: m.pivot
         group: m.group.clone()
+        group_pivot: m.group_pivot
+        imported_frames: m.imported_frames.clone()
+        rigid_groups: m.rigid_groups
+        retain_frames: m.retain_frames
+        tangent_mode: m.tangent_mode
+        decal_anchors: m.decal_anchors.clone()
         expected_shells: m.expected_shells
         is_text3d: m.is_text3d
     }
     for fi in 0..m.faces.len() {
         let src = m.faces[fi]
+        let src_colors = src.colors.clone()
+        let has_colors = src_colors.len() == src.verts.len()
         let tris = triangulate_face_indices(m, fi)
         for t in tris {
             let (a, b, c) = t
+            let ncolors: Vec<scalpta.channels.Rgba> = []
+            if has_colors {
+                for vi in [a, b, c] {
+                    let k: u64 = 0
+                    while k < src.verts.len() {
+                        if src.verts[k] == vi {
+                            ncolors.push(src_colors[k])
+                            break
+                        }
+                        k += 1
+                    }
+                }
+            }
             let nf = Face {
                 verts: [a, b, c]
                 tags: src.tags.clone()
                 material_id: src.material_id
                 op_id: src.op_id
                 uvs: []
+                colors: ncolors
             }
             out.faces.push(move nf)
         }
@@ -346,12 +378,26 @@ pub fn PolyMesh.translate(mut m: PolyMesh, dx: f64, dy: f64, dz: f64) {
     for i in 0..m.verts.len() {
         m.verts[i] = m.verts[i].add(d)
     }
+    if m.tangent_mode is .Some(tm) {
+        m.tangent_mode = .Some(scalpta.channels.TangentMode.translated(tm, d))
+    }
+    for i in 0..m.decal_anchors.len() {
+        let next = scalpta.channels.DecalAnchor.translated(m.decal_anchors[i], d)
+        m.decal_anchors[i] = next
+    }
 }
 
 pub fn PolyMesh.rotate_euler_deg(mut m: PolyMesh, rx: f64, ry: f64, rz: f64) {
     let mat = scalpta.math.Mat3.euler_xyz_deg(rx, ry, rz)
     for i in 0..m.verts.len() {
         m.verts[i] = mat.mul_vec(m.verts[i])
+    }
+    if m.tangent_mode is .Some(tm) {
+        m.tangent_mode = .Some(scalpta.channels.TangentMode.rotated_mat3(tm, mat))
+    }
+    for i in 0..m.decal_anchors.len() {
+        let next = scalpta.channels.DecalAnchor.rotated_mat3(m.decal_anchors[i], mat)
+        m.decal_anchors[i] = next
     }
 }
 
@@ -360,6 +406,13 @@ pub fn PolyMesh.scale_xyz(mut m: PolyMesh, sx: f64, sy: f64, sz: f64) {
     for i in 0..m.verts.len() {
         let v = m.verts[i]
         m.verts[i] = scalpta.math.Vec3.new(v.x * sx, v.y * sy, v.z * sz)
+    }
+    if m.tangent_mode is .Some(tm) {
+        m.tangent_mode = .Some(scalpta.channels.TangentMode.scaled(tm, scalpta.math.Vec3.new(sx, sy, sz)))
+    }
+    for i in 0..m.decal_anchors.len() {
+        let next = scalpta.channels.DecalAnchor.scaled(m.decal_anchors[i], scalpta.math.Vec3.new(sx, sy, sz))
+        m.decal_anchors[i] = next
     }
     if flip {
         m.flip_winding()
@@ -372,11 +425,16 @@ pub fn PolyMesh.flip_winding(mut m: PolyMesh) {
         if !m.faces[fi].uvs.is_empty() {
             m.faces[fi].uvs.reverse()
         }
+        if !m.faces[fi].colors.is_empty() {
+            m.faces[fi].colors.reverse()
+        }
     }
 }
 
 /// Merge another mesh into `m` (remapping vertex and material indices).
 pub fn PolyMesh.merge_from(mut m: PolyMesh, other: PolyMesh) {
+    let other_tangent = other.tangent_mode
+    let other_anchors = other.decal_anchors.clone()
     let v_off = m.verts.len()
     for v in other.verts {
         m.verts.push(v)
@@ -413,8 +471,15 @@ pub fn PolyMesh.merge_from(mut m: PolyMesh, other: PolyMesh) {
             material_id: mid
             op_id: f.op_id
             uvs: f.uvs.clone()
+            colors: f.colors.clone()
         }
         m.faces.push(move nf)
+    }
+    if m.tangent_mode.is_none() && other_tangent is .Some(tm) {
+        m.tangent_mode = .Some(tm)
+    }
+    for anchor in other_anchors {
+        scalpta.channels.add_decal_anchor(mut m, anchor)
     }
 }
 

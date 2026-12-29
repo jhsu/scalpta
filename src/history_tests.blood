@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace scalpta.lang
+
+test "query-only evaluations and failed edits preserve undo history" {
+    let sc = scalpta.scene.Scene.new()
+    let _ = eval_script(mut sc, .Pipe, "a = box(2,2,2)", .None)?
+    let _ = eval_script(mut sc, .Pipe, "section(a,0)\ncheckpoint(\"before\")", .None)?
+    assert sc.undo_stack.len() == 1
+    let bad = try eval_script(mut sc, .Pipe, "undo()\ncheckpoint(\"bad\")\nassert false", .None)
+    assert bad.is_err() && sc.parts.len() == 1 && sc.undo_stack.len() == 1
+    assert !sc.checkpoints.contains("bad")
+    let _ = eval_script(mut sc, .Pipe, "undo()\nw = 3", .None)?
+    assert sc.parts.len() == 0 && sc.scalars.contains("w")
+    sc.undo()?
+    assert sc.parts.len() == 1 && !sc.scalars.contains("w")
+    sc.undo()?
+    assert sc.parts.len() == 0
+    sc.rollback("before")?
+    assert sc.parts.len() == 1
+}
+
+test "bare mesh evaluation assigns result and prevents silent discards" {
+    let sc = scalpta.scene.Scene.new()
+    let obs = eval_script(mut sc, .Pipe, "box(2,3,4)", .None)?
+    assert obs.parts[0].name == "result"
+    assert (try eval_script(mut sc, .Pipe, "result | move(1,0,0)", .None)).is_err()
+    assert (try eval_script(mut sc, .Pipe, "[result]", .None)).is_err()
+    let report = eval_script(mut sc, .Pipe, "features(result)", .None)?
+    assert report.notes.len() == 1
+}

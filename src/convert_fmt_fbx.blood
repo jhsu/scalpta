@@ -1,0 +1,716 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scalpta contributors, 2026-12-28: pure-Blood FBX (binary 7.1-7.7 + ASCII) reader.
+
+namespace scalpta.convert_fmt
+
+pub enum FbxVal {
+    I(i64)
+    F(f64)
+    S(str)
+    DArr(Vec<f64>)
+    IArr(Vec<i64>)
+    Other
+}
+
+pub struct FbxNode {
+    pub name: str
+    pub props: Vec<FbxVal>
+    pub children: Vec<FbxNode>
+}
+
+priv fn fbx_as_i64(n: FbxNode, idx: u64) -> Option<i64> {
+    if idx >= n.props.len() { return .None }
+    match n.props[idx] {
+        .I(v) => .Some(v),
+        .F(v) => .Some(v.to_i64()),
+        _ => .None
+    }
+}
+
+priv fn fbx_as_f64(n: FbxNode, idx: u64) -> Option<f64> {
+    if idx >= n.props.len() { return .None }
+    match n.props[idx] {
+        .F(v) => if std.f64.is_finite(v) { .Some(v) } else { .None },
+        .I(v) => .Some(v.to_f64()),
+        _ => .None
+    }
+}
+
+priv fn fbx_as_str(n: FbxNode, idx: u64) -> Option<str> {
+    if idx >= n.props.len() { return .None }
+    match n.props[idx] {
+        .S(s) => .Some(s.clone()),
+        _ => .None
+    }
+}
+
+priv fn fbx_as_f64_arr(n: FbxNode, idx: u64) -> Option<Vec<f64>> {
+    if idx >= n.props.len() { return .None }
+    match n.props[idx] {
+        .DArr(a) => .Some(a.clone()),
+        _ => .None
+    }
+}
+
+priv fn fbx_as_i64_arr(n: FbxNode, idx: u64) -> Option<Vec<i64>> {
+    if idx >= n.props.len() { return .None }
+    match n.props[idx] {
+        .IArr(a) => .Some(a.clone()),
+        _ => .None
+    }
+}
+
+priv fn fbx_child_index(n: FbxNode, name: str) -> Option<u64> {
+    for i in 0..n.children.len() {
+        if n.children[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn fbx_root_index(roots: Vec<FbxNode>, name: str) -> Option<u64> {
+    for i in 0..roots.len() {
+        if roots[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn fbx_clean_name(raw: str) -> str {
+    let base = raw.clone()
+    let nul = base.find("\0") catch { _ => base.len() }
+    let before = base[0..nul]
+    let idx = before.find("::") catch { _ => before.len() }
+    let ns_part = if idx < before.len() { before[(idx + 2)..before.len()] } else { before }
+    let out = ns_part.trim().clone()
+    if out.is_empty() { "mesh" } else { out }
+}
+
+// ---------------------------------------------------------------------------
+// Binary FBX
+// ---------------------------------------------------------------------------
+
+struct BinCur {
+    pub data: Vec<u8>,
+    pub pos: u64,
+}
+
+priv fn bin_u8(mut c: BinCur) -> u8 {
+    if c.pos >= c.data.len() { return 0 }
+    let v = c.data[c.pos]
+    c.pos += 1
+    v
+}
+
+priv fn bin_u16(mut c: BinCur) -> u16 {
+    if c.pos + 2 > c.data.len() { c.pos = c.data.len(); return 0 }
+    let v = read_u16_le(c.data.view_of(), c.pos)
+    c.pos += 2
+    v
+}
+
+priv fn bin_u32(mut c: BinCur) -> u32 {
+    if c.pos + 4 > c.data.len() { c.pos = c.data.len(); return 0 }
+    let v = read_u32_le(c.data.view_of(), c.pos)
+    c.pos += 4
+    v
+}
+
+priv fn bin_u64(mut c: BinCur) -> u64 {
+    if c.pos + 8 > c.data.len() { c.pos = c.data.len(); return 0 }
+    let d = c.data.view_of()
+    let lo = read_u32_le(d, c.pos).to_u64()
+    let hi = read_u32_le(d, c.pos + 4).to_u64()
+    c.pos += 8
+    (hi << 32) | lo
+}
+
+priv fn bin_i64(mut c: BinCur) -> i64 {
+    let raw = bin_u64(mut c)
+    raw.to_i64()
+}
+
+priv fn bin_f32(mut c: BinCur) -> f64 {
+    let bits = bin_u32(mut c)
+    std.f32.from_bits(bits).to_f64()
+}
+
+priv fn bin_f64(mut c: BinCur) -> f64 {
+    let bits = bin_u64(mut c)
+    std.f64.from_bits(bits)
+}
+
+priv fn bin_take(mut c: BinCur, n: u64) -> Vec<u8> {
+    if c.pos + n > c.data.len() { c.pos = c.data.len(); return [] }
+    let start = c.pos
+    c.pos += n
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let d = c.data.view_of()
+    for i in start..(start + n) { out.push(d[i]) }
+    out
+}
+
+priv fn bin_array_data(mut c: BinCur, elem_size: u64, max_bytes: u64) -> Vec<u8> fails { CodecError } {
+    let arr_len = bin_u32(mut c).to_u64()
+    let encoding = bin_u32(mut c).to_u64()
+    let comp_len = bin_u32(mut c).to_u64()
+    if arr_len > 100000000 || arr_len * elem_size > max_bytes { fail codec_error("binary FBX array exceeds size budget") }
+    if comp_len > max_bytes { fail codec_error("binary FBX array exceeds size budget") }
+    let raw = bin_take(mut c, comp_len)
+    if encoding == 0 { return raw }
+    if encoding == 1 {
+        let opts = std.compress.deflate.Options.default()
+        let out = std.compress.deflate.inflate_zlib(raw, opts) catch {
+            _ => fail codec_error("failed to inflate binary FBX array")
+        }
+        return out
+    }
+    fail codec_error("unsupported binary FBX array encoding")
+}
+
+priv fn fbx_read_bin_prop(mut c: BinCur, keep_arrays: bool, max_bytes: u64) -> FbxVal fails { CodecError } {
+    let ty = bin_u8(mut c)
+    if ty == 'Y' { let v = bin_u16(mut c).to_i16(); return .I(v.to_i64()) }
+    if ty == 'C' { return .I(bin_u8(mut c).to_i64()) }
+    if ty == 'I' { return .I(bin_u32(mut c).to_i32().to_i64()) }
+    if ty == 'F' { return .F(bin_f32(mut c)) }
+    if ty == 'D' { return .F(bin_f64(mut c)) }
+    if ty == 'L' { return .I(bin_i64(mut c)) }
+    if ty == 'S' {
+        let len = bin_u32(mut c).to_u64()
+        if len > max_bytes { fail codec_error("binary FBX string exceeds size budget") }
+        let raw = bin_take(mut c, len)
+        let s = std.text.from_utf8_lossy(raw)
+        return .S(s)
+    }
+    if ty == 'R' {
+        let len = bin_u32(mut c).to_u64()
+        if len > max_bytes { fail codec_error("binary FBX raw data exceeds size budget") }
+        let _ = bin_take(mut c, len)
+        return .Other
+    }
+    if ty == 'd' || ty == 'f' || ty == 'i' {
+        let elem: u64 = if ty == 'd' { 8 } else { 4 }
+        if !keep_arrays {
+            let _ = bin_u32(mut c)
+            let _ = bin_u32(mut c)
+            let clen = bin_u32(mut c).to_u64()
+            if clen > max_bytes { fail codec_error("binary FBX array exceeds size budget") }
+            let _ = bin_take(mut c, clen)
+            return .Other
+        }
+        let data = bin_array_data(mut c, elem, max_bytes)?
+        let n = data.len() / elem
+        if ty == 'd' {
+            let out: Vec<f64> = Vec.with_capacity(n)
+            for k in 0..n {
+                let o = k * 8
+                if o + 8 > data.len() { break }
+                let d = data.view_of()
+                let lo = read_u32_le(d, o).to_u64()
+                let hi = read_u32_le(d, o + 4).to_u64()
+                let v = std.f64.from_bits((hi << 32) | lo)
+                if !std.f64.is_finite(v) { fail codec_error("FBX contains non-finite number") }
+                out.push(v)
+            }
+            return .DArr(out)
+        } else if ty == 'f' {
+            let out: Vec<f64> = Vec.with_capacity(n)
+            for k in 0..n {
+                let o = k * 4
+                if o + 4 > data.len() { break }
+                let v = std.f32.from_bits(read_u32_le(data.view_of(), o)).to_f64()
+                if !std.f64.is_finite(v) { fail codec_error("FBX contains non-finite number") }
+                out.push(v)
+            }
+            return .DArr(out)
+        } else {
+            let out: Vec<i64> = Vec.with_capacity(n)
+            for k in 0..n {
+                let o = k * 4
+                if o + 4 > data.len() { break }
+                out.push(read_u32_le(data.view_of(), o).to_i32().to_i64())
+            }
+            return .IArr(out)
+        }
+    }
+    if ty == 'l' || ty == 'b' {
+        let _ = bin_u32(mut c)
+        let _ = bin_u32(mut c)
+        let clen = bin_u32(mut c).to_u64()
+        if clen > max_bytes { fail codec_error("binary FBX array exceeds size budget") }
+        let _ = bin_take(mut c, clen)
+        return .Other
+    }
+    fail codec_error("unsupported binary FBX property type")
+}
+
+priv fn fbx_read_bin_node(
+    mut c: BinCur,
+    wide: bool,
+    depth: u64,
+    max_bytes: u64
+) -> Option<FbxNode> fails { CodecError } {
+    if depth > 64 { fail codec_error("binary FBX node hierarchy exceeds max nesting depth") }
+    let sentinel_len: u64 = if wide { 25 } else { 13 }
+    if c.pos + sentinel_len > c.data.len() { return .None }
+    let end_offset: u64 = 0
+    let num_props: u64 = 0
+    let prop_list_len: u64 = 0
+    if wide {
+        end_offset = bin_u64(mut c)
+        num_props = bin_u64(mut c)
+        prop_list_len = bin_u64(mut c)
+    } else {
+        end_offset = bin_u32(mut c).to_u64()
+        num_props = bin_u32(mut c).to_u64()
+        prop_list_len = bin_u32(mut c).to_u64()
+    }
+    let _ = prop_list_len
+    let name_len = bin_u8(mut c).to_u64()
+    if end_offset == 0 && num_props == 0 && name_len == 0 { return .None }
+    if end_offset > c.data.len() || end_offset < c.pos + name_len {
+        fail codec_error("binary FBX node end offset out of bounds")
+    }
+    let name_raw = bin_take(mut c, name_len)
+    let name = std.text.from_utf8_lossy(name_raw)
+    let keep_arrays = name == "Vertices" || name == "PolygonVertexIndex"
+    if num_props > 4096 { fail codec_error("binary FBX node has too many properties") }
+    let props: Vec<FbxVal> = Vec.with_capacity(num_props)
+    for _ in 0..num_props {
+        props.push(fbx_read_bin_prop(mut c, keep_arrays, max_bytes)?)
+    }
+    let children: Vec<FbxNode> = []
+    while c.pos + sentinel_len <= end_offset {
+        let child_opt = fbx_read_bin_node(mut c, wide, depth + 1, max_bytes)?
+        if child_opt is .Some(child) {
+            children.push(child)
+        } else {
+            break
+        }
+    }
+    c.pos = end_offset
+    .Some(FbxNode { name, props, children })
+}
+
+priv fn fbx_parse_binary(raw: [u8]) -> Vec<FbxNode> fails { CodecError } {
+    if raw.len() < 27 { fail codec_error("binary FBX header too short") }
+    let version = read_u32_le(raw, 23)
+    let wide = version >= 7500u32
+    let c = BinCur { data: std.slice.to_vec(raw), pos: 27 }
+    let roots: Vec<FbxNode> = []
+    let max_bytes: u64 = 64 * 1024 * 1024
+    while true {
+        let nopt = fbx_read_bin_node(mut c, wide, 0, max_bytes)?
+        if nopt is .Some(node) { roots.push(node) } else { break }
+    }
+    roots
+}
+
+// ---------------------------------------------------------------------------
+// ASCII FBX
+// ---------------------------------------------------------------------------
+
+struct AsciiTok {
+    /// 0 = {, 1 = }, 2 = :, 3 = ,, 4 = string, 5 = word
+    pub kind: u8
+    pub word: str
+}
+
+priv fn fbx_tokenize_ascii(src: str) -> Vec<AsciiTok> {
+    let out: Vec<AsciiTok> = []
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let b = src.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { i += 1; continue }
+        if b == ';' {
+            while i < n && src.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if b == '{' { out.push(AsciiTok { kind: 0, word: "" }); i += 1; continue }
+        if b == '}' { out.push(AsciiTok { kind: 1, word: "" }); i += 1; continue }
+        if b == ':' { out.push(AsciiTok { kind: 2, word: "" }); i += 1; continue }
+        if b == ',' { out.push(AsciiTok { kind: 3, word: "" }); i += 1; continue }
+        if b == '"' {
+            i += 1
+            let start = i
+            while i < n && src.byte(i) != '"' { i += 1 }
+            out.push(AsciiTok { kind: 4, word: src[start..i].clone() })
+            if i < n { i += 1 }
+            continue
+        }
+        let start = i
+        while i < n {
+            let ch = src.byte(i)
+            if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '{' || ch == '}' || ch == ':' || ch == ',' || ch == ';' || ch == '"' { break }
+            i += 1
+        }
+        out.push(AsciiTok { kind: 5, word: src[start..i].clone() })
+    }
+    out
+}
+
+struct AsciiParser {
+    pub toks: Vec<AsciiTok>,
+    pub pos: u64,
+}
+
+priv fn fbx_parse_ascii_nodes(mut p: AsciiParser, depth: u64) -> Vec<FbxNode> fails { CodecError } {
+    if depth > 64 { fail codec_error("ASCII FBX hierarchy exceeds max nesting depth") }
+    let nodes: Vec<FbxNode> = []
+    while p.pos < p.toks.len() {
+        if p.toks[p.pos].kind == 1 { p.pos += 1; break }
+        if p.toks[p.pos].kind != 5 { p.pos += 1; continue }
+        let name = p.toks[p.pos].word.clone()
+        p.pos += 1
+        if p.pos >= p.toks.len() || p.toks[p.pos].kind != 2 { continue }
+        p.pos += 1
+        let props: Vec<FbxVal> = []
+        let children: Vec<FbxNode> = []
+        while p.pos < p.toks.len() {
+            let k = p.toks[p.pos].kind
+            if k == 0 {
+                p.pos += 1
+                if name == "Vertices" || name == "PolygonVertexIndex" {
+                    let inner = fbx_parse_ascii_nodes(mut p, depth + 1)?
+                    let found: Option<Vec<FbxVal>> = .None
+                    for ch in inner {
+                        if ch.name == "a" {
+                            if name == "Vertices" {
+                                let arr: Vec<f64> = []
+                                for v in ch.props {
+                                    match v {
+                                        .F(fv) => if std.f64.is_finite(fv) { arr.push(fv) },
+                                        .I(iv) => arr.push(iv.to_f64()),
+                                        _ => {}
+                                    }
+                                }
+                                found = .Some([FbxVal.DArr(arr)])
+                            } else {
+                                let arr: Vec<i64> = []
+                                for v in ch.props {
+                                    match v {
+                                        .I(iv) => arr.push(iv),
+                                        .F(fv) => if std.f64.is_finite(fv) { arr.push(fv.to_i64()) },
+                                        _ => {}
+                                    }
+                                }
+                                found = .Some([FbxVal.IArr(arr)])
+                            }
+                        }
+                    }
+                    if found is .Some(fv) {
+                        props.clear()
+                        for v in move fv { props.push(v) }
+                    } else {
+                        for ch in move inner { children.push(ch) }
+                    }
+                } else {
+                    let sub = fbx_parse_ascii_nodes(mut p, depth + 1)?
+                    for ch in move sub { children.push(ch) }
+                }
+                break
+            }
+            if k == 1 { break }
+            if k == 3 { p.pos += 1; continue }
+            if k == 4 { props.push(FbxVal.S(p.toks[p.pos].word.clone())); p.pos += 1; continue }
+            if k == 2 { p.pos += 1; continue }
+            // word: if followed by ':' it starts the next sibling node
+            if p.pos + 1 < p.toks.len() && p.toks[p.pos + 1].kind == 2 { break }
+            let w = p.toks[p.pos].word.clone()
+            let ir: Option<i64> = try std.num.parse_i64(w.clone())
+            if ir is .Some(iv) {
+                props.push(FbxVal.I(iv))
+            } else {
+                let fr: Option<f64> = try std.num.parse_f64(w.clone())
+                if fr is .Some(fv) {
+                    if !std.f64.is_finite(fv) { fail codec_error("ASCII FBX contains non-finite number") }
+                    props.push(FbxVal.F(fv))
+                } else {
+                    props.push(FbxVal.S(w))
+                }
+            }
+            p.pos += 1
+        }
+        nodes.push(FbxNode { name, props, children })
+    }
+    nodes
+}
+
+priv fn fbx_parse_ascii(raw: [u8]) -> Vec<FbxNode> fails { CodecError } {
+    let text = std.text.from_utf8_slice(raw) catch { _ => fail codec_error("ASCII FBX invalid UTF-8") }
+    let toks = fbx_tokenize_ascii(text)
+    let p = AsciiParser { toks, pos: 0 }
+    fbx_parse_ascii_nodes(mut p, 0)?
+}
+
+// ---------------------------------------------------------------------------
+// Scene extraction
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct FbxModel {
+    pub id: i64
+    pub xf: Mat4
+}
+
+pub struct FbxGeom {
+    pub name: str
+    pub verts: Vec<f64>
+    pub pvi: Vec<i64>
+}
+
+priv fn fbx_props_node(n: FbxNode) -> Option<u64> {
+    let i70 = fbx_child_index(n, "Properties70")
+    if i70 is .Some(idx) { return .Some(idx) }
+    fbx_child_index(n, "Properties60")
+}
+
+priv fn fbx_model_local_xf(node: FbxNode) -> Mat4 {
+    let trans: [f64; 3] = [0.0, 0.0, 0.0]
+    let pre_rot: [f64; 3] = [0.0, 0.0, 0.0]
+    let rot: [f64; 3] = [0.0, 0.0, 0.0]
+    let scale: [f64; 3] = [1.0, 1.0, 1.0]
+    if fbx_props_node(node) is .Some(p70_idx) {
+        let p70 = node.children[p70_idx]
+        for p in p70.children {
+            if p.name != "P" && p.name != "Property" { continue }
+            if fbx_as_str(p, 0) is .Some(pname) {
+                let x = fbx_as_f64(p, 4)
+                let y = fbx_as_f64(p, 5)
+                let z = fbx_as_f64(p, 6)
+                if x is .Some(xv) && y is .Some(yv) && z is .Some(zv) {
+                    if pname == "Lcl Translation" { trans = [xv, yv, zv] }
+                    else if pname == "PreRotation" { pre_rot = [xv, yv, zv] }
+                    else if pname == "Lcl Rotation" { rot = [xv, yv, zv] }
+                    else if pname == "Lcl Scaling" { scale = [xv, yv, zv] }
+                }
+            }
+        }
+    }
+    let tr = mat4_translate(trans[0], trans[1], trans[2])
+    let r_pre = mat4_rotate_euler_xyz_deg(pre_rot[0], pre_rot[1], pre_rot[2])
+    let r_lcl = mat4_rotate_euler_xyz_deg(rot[0], rot[1], rot[2])
+    let sc = mat4_scale(scale[0], scale[1], scale[2])
+    mat4_mul(tr, mat4_mul(r_pre, mat4_mul(r_lcl, sc)))
+}
+
+priv fn fbx_material_color(node: FbxNode) -> Option<[f64; 4]> {
+    let p70_idx = fbx_props_node(node)?
+    let p70 = node.children[p70_idx]
+    let rgb: Option<[f64; 3]> = .None
+    let alpha: f64 = 1.0
+    for p in p70.children {
+        if p.name != "P" && p.name != "Property" { continue }
+        if fbx_as_str(p, 0) is .Some(pname) {
+            if pname == "DiffuseColor" || pname == "Diffuse" {
+                let r = fbx_as_f64(p, 4)
+                let g = fbx_as_f64(p, 5)
+                let b = fbx_as_f64(p, 6)
+                if r is .Some(rv) && g is .Some(gv) && b is .Some(bv) {
+                    rgb = .Some([scalpta.math.clamp_f64(rv, 0.0, 1.0), scalpta.math.clamp_f64(gv, 0.0, 1.0), scalpta.math.clamp_f64(bv, 0.0, 1.0)])
+                }
+            } else if pname == "Opacity" {
+                if fbx_as_f64(p, 4) is .Some(v) { alpha = scalpta.math.clamp_f64(v, 0.0, 1.0) }
+            } else if pname == "TransparencyFactor" {
+                if fbx_as_f64(p, 4) is .Some(v) { alpha = scalpta.math.clamp_f64(1.0 - v, 0.0, 1.0) }
+            }
+        }
+    }
+    if rgb is .Some(c) { .Some([c[0], c[1], c[2], alpha]) } else { .None }
+}
+
+priv fn fbx_global_settings(roots: Vec<FbxNode>) -> (scalpta.units.Unit, i64) {
+    let unit_scale_cm: f64 = 1.0
+    let up_axis: i64 = 1
+    if fbx_root_index(roots, "GlobalSettings") is .Some(gs_idx) {
+        let gs = roots[gs_idx]
+        if fbx_props_node(gs) is .Some(p70_idx) {
+            let p70 = gs.children[p70_idx]
+            for p in p70.children {
+                if p.name != "P" && p.name != "Property" { continue }
+                if fbx_as_str(p, 0) is .Some(pname) {
+                    if pname == "UnitScaleFactor" {
+                        if fbx_as_f64(p, 4) is .Some(v) && v > 0.0 { unit_scale_cm = v }
+                    } else if pname == "UpAxis" {
+                        if fbx_as_i64(p, 4) is .Some(v) { up_axis = v }
+                    }
+                }
+            }
+        }
+    }
+    (unit_from_meters(unit_scale_cm * 0.01), up_axis)
+}
+
+pub fn read_fbx_raw(raw: [u8]) -> RawImport fails { CodecError } {
+    let magic = "Kaydara FBX Binary  "
+    let is_bin = raw.len() >= 23 && raw[0] == 'K' && raw[1] == 'a' && raw[2] == 'y'
+    let _ = magic
+    let roots = if is_bin { fbx_parse_binary(raw)? } else { fbx_parse_ascii(raw)? }
+    let (unit, up_axis) = fbx_global_settings(roots.clone())
+    let is_yup = up_axis == 1
+    let is_xup = up_axis == 0
+
+    let geom_map: Map<i64, FbxGeom> = Map.new()
+    let geom_order: Vec<i64> = []
+    let models: Map<i64, FbxModel> = Map.new()
+    let model_names: Map<i64, str> = Map.new()
+    let materials: Map<i64, [f64; 4]> = Map.new()
+    let mat_names: Map<i64, str> = Map.new()
+    let geom_to_models: Map<i64, Vec<i64>> = Map.new()
+    let model_to_mat: Map<i64, i64> = Map.new()
+    let model_parent: Map<i64, i64> = Map.new()
+
+    if fbx_root_index(roots, "Objects") is .Some(objs_idx) {
+        let objs = roots[objs_idx]
+        let synthetic: i64 = -1
+        for child in objs.children {
+            if child.name == "Geometry" {
+                let id_opt = fbx_as_i64(child, 0)
+                let id: i64 = 0
+                let name_idx: u64 = 0
+                if id_opt is .Some(v) { id = v; name_idx = 1 }
+                else { id = synthetic; synthetic -= 1; name_idx = 0 }
+                let raw_name = fbx_as_str(child, name_idx) ?? "mesh"
+                let name = fbx_clean_name(raw_name)
+                let verts_opt: Option<Vec<f64>> = if fbx_child_index(child, "Vertices") is .Some(vi) {
+                    fbx_as_f64_arr(child.children[vi], 0)
+                } else { .None }
+                let idx_opt: Option<Vec<i64>> = if fbx_child_index(child, "PolygonVertexIndex") is .Some(ii) {
+                    fbx_as_i64_arr(child.children[ii], 0)
+                } else { .None }
+                if verts_opt is .Some(vs) && idx_opt is .Some(pvi) {
+                    if vs.len() / 3 > 600000 { fail codec_error("FBX exceeds max vertex budget") }
+                    geom_map.insert(id, FbxGeom { name, verts: vs, pvi })
+                    geom_order.push(id)
+                }
+            } else if child.name == "Model" {
+                if fbx_as_i64(child, 0) is .Some(id) {
+                    let raw_name = fbx_as_str(child, 1) ?? "model_${id}"
+                    let name = fbx_clean_name(raw_name)
+                    let xf = fbx_model_local_xf(child)
+                    models.insert(id, FbxModel { id, xf })
+                    model_names.insert(id, name)
+                }
+            } else if child.name == "Material" {
+                if fbx_as_i64(child, 0) is .Some(id) {
+                    if fbx_material_color(child) is .Some(rgba) {
+                        let raw_name = fbx_as_str(child, 1) ?? "fbx_mat_${id}"
+                        mat_names.insert(id, fbx_clean_name(raw_name))
+                        materials.insert(id, rgba)
+                    }
+                }
+            }
+        }
+    }
+
+    if fbx_root_index(roots, "Connections") is .Some(conns_idx) {
+        let conns = roots[conns_idx]
+        for c in conns.children {
+            if c.name != "C" && c.name != "Connect" { continue }
+            if fbx_as_str(c, 0) is .Some(kind_s) && kind_s == "OO" {
+                let src_opt = fbx_as_i64(c, 1)
+                let dst_opt = fbx_as_i64(c, 2)
+                if src_opt is .Some(src) && dst_opt is .Some(dst) {
+                    if geom_map.contains(src) && models.contains(dst) {
+                        let mids: Vec<i64> = geom_to_models.lookup(src) ?? []
+                        mids.push(dst)
+                        geom_to_models.insert(src, mids)
+                    } else if materials.contains(src) && models.contains(dst) {
+                        if model_to_mat.lookup(dst) is .None { model_to_mat.insert(dst, src) }
+                    } else if models.contains(src) && models.contains(dst) {
+                        model_parent.insert(src, dst)
+                    }
+                }
+            }
+        }
+    }
+
+    let parts: Vec<NamedMesh> = []
+    let used: Set<str> = Set.new()
+    let total_faces: u64 = 0
+    for gid in geom_order {
+        if geom_map.lookup(gid) is .Some(geo) {
+            let mids: Vec<i64> = geom_to_models.lookup(gid) ?? []
+            // Build placements
+            let p_names: Vec<str> = []
+            let p_xfs: Vec<Mat4> = []
+            let p_mats: Vec<Option<i64>> = []
+            if mids.len() > 0 {
+                for mid in mids {
+                    let pname = model_names.lookup(mid) ?? geo.name.clone()
+                    // world transform chain
+                    let chain: Vec<Mat4> = []
+                    let cur = mid
+                    let seen: Set<i64> = Set.new()
+                    let guard: u64 = 0
+                    while seen.insert(cur) && guard < 64 {
+                        if models.lookup(cur) is .Some(m) { chain.push(m.xf) }
+                        if model_parent.lookup(cur) is .Some(pid) { cur = pid } else { break }
+                    }
+                    let xf = mat4_identity()
+                    let ci = chain.len()
+                    while ci > 0 {
+                        ci -= 1
+                        xf = mat4_mul(xf, chain[ci])
+                    }
+                    p_names.push(pname)
+                    p_xfs.push(xf)
+                    p_mats.push(model_to_mat.lookup(mid))
+                }
+            } else {
+                p_names.push(geo.name.clone())
+                p_xfs.push(mat4_identity())
+                p_mats.push(.None)
+            }
+            let raw_pts: Vec<scalpta.math.Vec3> = []
+            let k: u64 = 0
+            while k + 2 < geo.verts.len() {
+                raw_pts.push(scalpta.math.Vec3.new(geo.verts[k], geo.verts[k + 1], geo.verts[k + 2]))
+                k += 3
+            }
+            for pi in 0..p_names.len() {
+                let xf = p_xfs[pi]
+                let flip = mat4_det3(xf) < 0.0
+                let mesh = scalpta.mesh.PolyMesh.new()
+                if p_mats[pi] is .Some(mid) && materials.lookup(mid) is .Some(col) {
+                    let mname = mat_names.lookup(mid) ?? "fbx_mat"
+                    mesh.materials[0] = scalpta.mesh.Material { name: mname, r: col[0], g: col[1], b: col[2], alpha: col[3] }
+                }
+                let remap: Map<i64, u64> = Map.new()
+                let ring: Vec<u64> = []
+                for raw_idx in geo.pvi {
+                    let is_end = raw_idx < 0
+                    let vi_src = if is_end { -raw_idx - 1 } else { raw_idx }
+                    if vi_src < 0 || vi_src.to_u64() >= raw_pts.len() { fail codec_error("FBX PolygonVertexIndex out of bounds") }
+                    let vi = if remap.lookup(vi_src) is .Some(ex) {
+                        ex
+                    } else {
+                        let wp = mat4_apply(xf, raw_pts[vi_src.to_u64()])
+                        let p = if is_xup { scalpta.math.Vec3.new(-wp.z, wp.y, wp.x) } else { wp }
+                        let nv = mesh.add_vert(p)
+                        remap.insert(vi_src, nv)
+                        nv
+                    }
+                    if ring.len() == 0 || ring[ring.len() - 1] != vi { ring.push(vi) }
+                    if is_end {
+                        if total_faces >= 200000 { fail codec_error("FBX exceeds max face budget") }
+                        if ring.len() >= 3 && ring[0] == ring[ring.len() - 1] { ring.truncate(ring.len() - 1) }
+                        if flip { ring.reverse() }
+                        if ring.len() >= 3 {
+                            mesh.add_face(scalpta.mesh.Face.new(ring.clone(), ["imported"]))
+                        }
+                        ring.clear()
+                    }
+                }
+                if !mesh.faces.is_empty() {
+                    mesh.weld(1e-7)
+                    ensure_outward(mut mesh)
+                    let unique = unique_name(if p_names[pi].is_empty() { "mesh" } else { p_names[pi].clone() }, mut used)
+                    parts.push(NamedMesh { name: unique, mesh })
+                }
+            }
+        }
+    }
+    if parts.is_empty() { fail codec_error("FBX contained no valid polygon meshes") }
+    RawImport { parts, unit: .Some(unit), file_yup: if is_xup { false } else { is_yup } }
+}

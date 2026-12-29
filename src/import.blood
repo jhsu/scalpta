@@ -376,6 +376,10 @@ pub fn import_glb_parts(
     unit: scalpta.units.Unit
     yup_override: Option<bool>
 ) -> Vec<ImportedPart> fails { ImportError } {
+    import_glb_bounded(raw, unit, yup_override, 10000000)?
+}
+
+pub fn import_glb_bounded(raw: [u8], unit: scalpta.units.Unit, yup_override: Option<bool>, max_faces: u64) -> Vec<ImportedPart> fails { ImportError } {
     if raw.len() < 20 || read_u32_le(raw, 0) != 0x46546C67u32 {
         fail ImportError { message: "not a valid GLB file (missing glTF magic)" }
     }
@@ -426,21 +430,15 @@ pub fn import_glb_parts(
                                 let v_base = mesh.verts.len()
                                 let p_info = read_accessor_meta(av, bvv, pai)
                                 if p_info is .Some((p_off, p_cnt, _)) {
+                                    if p_off > bin.len() || p_cnt > (bin.len() - p_off) / 12 { fail ImportError { message: "invalid position accessor" } }
                                     for k in 0..p_cnt {
                                         let o = p_off + k * 12
                                         if o + 12 > bin.len() { break }
-                                        let x = read_f32_le(bin, o) * inv_scale
-                                        let y = read_f32_le(bin, o + 4) * inv_scale
-                                        let z = read_f32_le(bin, o + 8) * inv_scale
-                                        let pt = if is_yup {
-                                            scalpta.math.Vec3.new(x, -z, y)
-                                        } else {
-                                            scalpta.math.Vec3.new(x, y, z)
-                                        }
-                                        let _ = mesh.add_vert(pt)
+                                        let _ = mesh.add_vert(scalpta.math.Vec3.new(read_f32_le(bin, o), read_f32_le(bin, o + 4), read_f32_le(bin, o + 8)))
                                     }
                                     if idx_acc_i is .Some(iai) {
                                         if read_accessor_meta(av, bvv, iai) is .Some((i_off, i_cnt, i_ct)) {
+                                            if i_off > bin.len() || i_cnt > bin.len() - i_off || i_cnt / 3 > max_faces { fail ImportError { message: "invalid or oversized index accessor" } }
                                             let tri_n = i_cnt / 3
                                             for ti in 0..tri_n {
                                                 let a = read_gltf_index(bin, i_off, i_ct, ti * 3) + v_base
@@ -462,17 +460,15 @@ pub fn import_glb_parts(
                         }
                     }
                 }
-                if !mesh.faces.is_empty() {
-                    mesh.weld(1e-6)
-                    parts.push(ImportedPart { name: pname, mesh })
-                }
+                parts.push(ImportedPart { name: pname, mesh })
             }
         }
     }
-    if parts.is_empty() {
+    let placed = place_nodes(root, parts, inv_scale, is_yup, max_faces, bin)?
+    if placed.is_empty() {
         fail ImportError { message: "GLB contained no mesh primitives" }
     }
-    parts
+    placed
 }
 
 priv fn read_accessor_meta(
@@ -489,6 +485,7 @@ priv fn read_accessor_meta(
             if bv_i is .Some(bi) && cnt is .Some(c) && ct is .Some(comp) {
                 if bvs.at(bi) is .Some(bv) {
                     let b_off = if bv.get("byteOffset") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+                    if b_off > 4294967295 || a_off > 4294967295 { return .None }
                     return .Some((b_off + a_off, c, comp))
                 }
             }
@@ -512,62 +509,15 @@ priv fn read_gltf_index(bin: [u8], base: u64, comp_type: u64, k: u64) -> u64 {
     }
 }
 
-/// Import 3MF (pure-Blood ZIP reader + XML `<vertex>`/`<triangle>` parser).
+/// Import 3MF (ZIP + XML) merged into a single mesh, preserving build names/units in convert.
 pub fn import_3mf_bytes(raw: [u8]) -> scalpta.mesh.PolyMesh fails { ImportError } {
-    // Scan local file headers (0x04034B50) for `.model`
-    let pos: u64 = 0
-    let n = raw.len()
-    let model_xml: Option<str> = .None
-    while pos + 30 <= n {
-        if read_u32_le(raw, pos) != 0x04034B50u32 { break }
-        let method = read_u16_le(raw, pos + 8)
-        let comp_len = read_u32_le(raw, pos + 18).to_u64()
-        let name_len = read_u16_le(raw, pos + 26).to_u64()
-        let extra_len = read_u16_le(raw, pos + 28).to_u64()
-        let name_start = pos + 30
-        let data_start = name_start + name_len + extra_len
-        if data_start + comp_len > n { break }
-        let fname = std.text.from_utf8_slice(raw[name_start..(name_start + name_len)]) ?? ""
-        if scalpta.units.to_ascii_lower(fname).ends_with(".model") {
-            let payload = raw[data_start..(data_start + comp_len)]
-            if method == 0 {
-                model_xml = .Some(std.text.from_utf8_slice(payload) ?? "")
-            } else if method == 8 {
-                let inflated = std.compress.deflate.inflate_raw(payload, 64 * 1024 * 1024) catch {
-                    _ => fail ImportError { message: "failed to inflate 3MF model XML" }
-                }
-                model_xml = .Some(std.text.from_utf8(inflated) ?? "")
-            }
-            break
-        }
-        pos = data_start + comp_len
-    }
-    let .Some(xml) = model_xml else {
-        fail ImportError { message: "3MF archive missing .model entry" }
+    let loaded = scalpta.convert_fmt.read_3mf_raw(raw) catch {
+        e => fail ImportError { message: e.message }
     }
     let m = scalpta.mesh.PolyMesh.new()
-    let cur: u64 = 0
-    let xlen = xml.len()
-    while cur < xlen {
-        let lt = xml.find_from("<", cur) catch { _ => break }
-        let gt = xml.find_from(">", lt) catch { _ => break }
-        let tag = xml[(lt + 1)..gt].clone()
-        cur = gt + 1
-        if tag.starts_with("vertex ") {
-            let vx = parse_xml_attr_f64(tag, "x")
-            let vy = parse_xml_attr_f64(tag, "y")
-            let vz = parse_xml_attr_f64(tag, "z")
-            let _ = m.add_vert(scalpta.math.Vec3.new(vx, vy, vz))
-        } else if tag.starts_with("triangle ") {
-            let v1 = parse_xml_attr_u64(tag, "v1")
-            let v2 = parse_xml_attr_u64(tag, "v2")
-            let v3 = parse_xml_attr_u64(tag, "v3")
-            if v1 < m.verts.len() && v2 < m.verts.len() && v3 < m.verts.len() {
-                m.add_face(scalpta.mesh.Face.tri(v1, v2, v3, ""))
-            }
-        }
+    for p in loaded.parts {
+        m.merge_from(p.mesh)
     }
-    m.weld(1e-7)
     m
 }
 
@@ -597,51 +547,8 @@ priv fn parse_xml_attr_u64(tag: str, key: str) -> u64 {
 
 /// Import 2D DXF (`LWPOLYLINE`, `CIRCLE`) and extrude along Z to `depth`.
 pub fn import_dxf_extrude(raw: [u8], depth: f64) -> scalpta.mesh.PolyMesh fails { ImportError } {
-    let text = std.text.from_utf8_slice(raw) catch {
-        _ => fail ImportError { message: "invalid UTF-8 in DXF" }
-    }
-    let lines = text.lines()
-    let loops: Vec<Vec<scalpta.math.Vec2>> = []
-    let i: u64 = 0
-    while i + 1 < lines.len() {
-        let code = lines[i].trim()
-        let val = lines[i + 1].trim()
-        i += 2
-        if code == "0" && val == "LWPOLYLINE" {
-            let pts: Vec<scalpta.math.Vec2> = []
-            let cur_x: Option<f64> = .None
-            while i + 1 < lines.len() {
-                let c = lines[i].trim()
-                let v = lines[i + 1].trim()
-                if c == "0" { break }
-                i += 2
-                if c == "10" {
-                    cur_x = .Some(std.num.parse_f64(v) ?? 0.0)
-                } else if c == "20" && cur_x is .Some(x) {
-                    let y = std.num.parse_f64(v) ?? 0.0
-                    pts.push(scalpta.math.Vec2.new(x, y))
-                    cur_x = .None
-                }
-            }
-            if pts.len() >= 3 { loops.push(move pts) }
-        } else if code == "0" && val == "CIRCLE" {
-            let cx: f64 = 0.0
-            let cy: f64 = 0.0
-            let r: f64 = 0.0
-            while i + 1 < lines.len() {
-                let c = lines[i].trim()
-                let v = lines[i + 1].trim()
-                if c == "0" { break }
-                i += 2
-                if c == "10" { cx = std.num.parse_f64(v) ?? 0.0 }
-                else if c == "20" { cy = std.num.parse_f64(v) ?? 0.0 }
-                else if c == "40" { r = std.num.parse_f64(v) ?? 0.0 }
-            }
-            if r > 1e-9 {
-                let reg = scalpta.sketch2d.circle2d(r, cx, cy, 32)
-                loops.push(reg.loops[0].clone())
-            }
-        }
+    let loops = scalpta.convert_fmt.read_dxf_loops(raw) catch {
+        e => fail ImportError { message: e.message }
     }
     if loops.is_empty() {
         fail ImportError { message: "DXF contained no closed 2D loops" }
@@ -650,63 +557,10 @@ pub fn import_dxf_extrude(raw: [u8], depth: f64) -> scalpta.mesh.PolyMesh fails 
     scalpta.sketch2d.extrude_region_2d(reg, 0.0, depth)
 }
 
-/// Import 2D SVG shapes (`<rect>`, `<circle>`, `<ellipse>`, `<polygon>`) and extrude along Z.
+/// Import 2D SVG shapes and paths (including groups/transforms/arcs) and extrude along Z.
 pub fn import_svg_extrude(raw: [u8], depth: f64) -> scalpta.mesh.PolyMesh fails { ImportError } {
-    let xml = std.text.from_utf8_slice(raw) catch {
-        _ => fail ImportError { message: "invalid UTF-8 in SVG" }
-    }
-    let loops: Vec<Vec<scalpta.math.Vec2>> = []
-    let cur: u64 = 0
-    while cur < xml.len() {
-        let lt = xml.find_from("<", cur) catch { _ => break }
-        let gt = xml.find_from(">", lt) catch { _ => break }
-        let tag = xml[(lt + 1)..gt].clone()
-        cur = gt + 1
-        if tag.starts_with("rect ") {
-            let x = parse_xml_attr_f64(tag, "x")
-            let y = parse_xml_attr_f64(tag, "y")
-            let w = parse_xml_attr_f64(tag, "width")
-            let h = parse_xml_attr_f64(tag, "height")
-            if w > 1e-9 && h > 1e-9 {
-                loops.push([
-                    scalpta.math.Vec2.new(x, -y - h),
-                    scalpta.math.Vec2.new(x + w, -y - h),
-                    scalpta.math.Vec2.new(x + w, -y),
-                    scalpta.math.Vec2.new(x, -y)
-                ])
-            }
-        } else if tag.starts_with("circle ") {
-            let cx = parse_xml_attr_f64(tag, "cx")
-            let cy = parse_xml_attr_f64(tag, "cy")
-            let r = parse_xml_attr_f64(tag, "r")
-            if r > 1e-9 {
-                let reg = scalpta.sketch2d.circle2d(r, cx, -cy, 32)
-                loops.push(reg.loops[0].clone())
-            }
-        } else if tag.starts_with("ellipse ") {
-            let cx = parse_xml_attr_f64(tag, "cx")
-            let cy = parse_xml_attr_f64(tag, "cy")
-            let rx = parse_xml_attr_f64(tag, "rx")
-            let ry = parse_xml_attr_f64(tag, "ry")
-            if rx > 1e-9 && ry > 1e-9 {
-                let reg = scalpta.sketch2d.ellipse2d(rx, ry, cx, -cy, 32)
-                loops.push(reg.loops[0].clone())
-            }
-        } else if tag.starts_with("polygon ") {
-            if parse_xml_attr_str(tag, "points") is .Some(ps) {
-                let clean = ps.replace(",", " ")
-                let toks = split_ws(clean)
-                let pts: Vec<scalpta.math.Vec2> = []
-                let k: u64 = 0
-                while k + 1 < toks.len() {
-                    let x = std.num.parse_f64(toks[k]) ?? 0.0
-                    let y = std.num.parse_f64(toks[k + 1]) ?? 0.0
-                    pts.push(scalpta.math.Vec2.new(x, -y))
-                    k += 2
-                }
-                if pts.len() >= 3 { loops.push(move pts) }
-            }
-        }
+    let loops = scalpta.convert_fmt.read_svg_loops(raw) catch {
+        e => fail ImportError { message: e.message }
     }
     if loops.is_empty() {
         fail ImportError { message: "SVG contained no supported 2D profile shapes" }
@@ -715,7 +569,6 @@ pub fn import_svg_extrude(raw: [u8], depth: f64) -> scalpta.mesh.PolyMesh fails 
     scalpta.sketch2d.extrude_region_2d(reg, 0.0, depth)
 }
 
-/// Automatically orient nested 2D loops (even nesting depth = CCW outer, odd depth = CW hole).
 priv fn nest_2d_loops(raw_loops: Vec<Vec<scalpta.math.Vec2>>) -> scalpta.sketch2d.Region2d {
     let out: Vec<Vec<scalpta.math.Vec2>> = []
     for i in 0..raw_loops.len() {

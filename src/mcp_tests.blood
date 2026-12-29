@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scalpta contributors, 2026-12-25: Blood rewrite of Sculta by wrong-nebula
+// and the Sculta contributors (https://github.com/wrong-nebula/sculta).
+
+namespace scalpta.mcp_tests
+
+priv fn response_text(resp: str) -> str {
+    let doc = std.json.Doc.parse(resp.trim()) catch { _ => return resp.clone() }
+    let root = doc.root()
+    if root.get("result") is .Some(r) {
+        if r.get("content") is .Some(c) && c.at(0) is .Some(item) {
+            if item.get("text") is .Some(t) && t.as_str() is .Some(s) {
+                return s.clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn response_is_error(resp: str) -> bool {
+    let doc = std.json.Doc.parse(resp.trim()) catch { _ => return true }
+    let root = doc.root()
+    if root.get("result") is .Some(r) {
+        if r.get("isError") is .Some(e) && e.as_bool() is .Some(b) {
+            return b
+        }
+    }
+    false
+}
+
+priv fn response_content_len(resp: str) -> u64 {
+    let doc = std.json.Doc.parse(resp.trim()) catch { _ => return 0 }
+    let root = doc.root()
+    if root.get("result") is .Some(r) {
+        if r.get("content") is .Some(c) && c.is_array() {
+            return c.len()
+        }
+    }
+    0
+}
+
+
+test "mcp prompts expose arguments and interpolate safely" {
+    provide { std.sys.MemFs } {
+        let srv = scalpta.mcp.McpServer.new([])
+        let list = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/list\"}") ?? ""
+        assert list.contains("\"prompts\"")
+        assert list.contains("\"name\":\"print-ready-part\"")
+        assert list.contains("\"arguments\":[{\"name\":\"part\"")
+        assert list.contains("\"required\":false")
+        assert list.contains("\"name\":\"assembly-check\"")
+        assert list.contains("\"argument\":\"parts\"") == false
+
+        let named = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"prompts/get\",\"params\":{\"name\":\"visual-review\",\"arguments\":{\"part\":\"  bracket\\n\"}}}") ?? ""
+        assert named.contains("Review how bracket looks")
+        assert named.contains("iso")
+
+        let fallback = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"prompts/get\",\"params\":{\"name\":\"visual-review\",\"arguments\":{\"part\":5}}}") ?? ""
+        assert fallback.contains("the whole scene")
+
+        let bad = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"prompts/get\",\"params\":{\"name\":\"Visual-Review\"}}") ?? ""
+        assert bad.contains("\"code\":-32602")
+        assert bad.contains("unknown prompt; use one of: print-ready-part, visual-review, assembly-check")
+    }
+}
+
+test "mcp resources advertise normals and refuse unknown topics" {
+    provide { std.sys.MemFs } {
+        let srv = scalpta.mcp.McpServer.new([])
+        let list = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/list\"}") ?? ""
+        assert list.contains("scalpta://spec/normals")
+        assert list.contains("Smooth and flat shading")
+        assert list.contains("\"description\":\"Short specification")
+        assert list.contains("scalpta://spec/patterns")
+
+        let read = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":\"scalpta://spec/normals\"}}") ?? ""
+        assert read.contains("\"result\"")
+        assert read.contains("normals")
+
+        let legacy = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/read\",\"params\":{\"uri\":\"sculta://spec/patterns\"}}") ?? ""
+        assert legacy.contains("\"result\"")
+
+        let bad = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/read\",\"params\":{\"uri\":\"scalpta://spec/limits\"}}") ?? ""
+        assert bad.contains("\"code\":-32602")
+        assert bad.contains("unknown resource; use one of:")
+
+        let normals = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect\",\"arguments\":{\"topic\":\"normals\"}}}") ?? ""
+        assert !response_is_error(normals)
+        assert response_text(normals).contains("Smooth Normals")
+
+        let limits = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect\",\"arguments\":{\"topic\":\"limits\"}}}") ?? ""
+        assert !response_is_error(limits)
+        assert response_text(limits).contains("limits")
+    }
+}
+
+test "mcp rejects unknown and wrong-typed arguments before mutation" {
+    provide { std.sys.MemFs } {
+        let srv = scalpta.mcp.McpServer.new([])
+        let setup = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"a = box(1, 1, 1)\"}}}") ?? ""
+        assert !response_is_error(setup)
+
+        let typo = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"b = box(2, 2, 2)\",\"stirct\":false}}}") ?? ""
+        assert response_is_error(typo)
+        assert response_text(typo).contains("ERR: eval: unknown argument 'stirct' (valid: code, dialect, inline, mode, out, part, scene, size, strict, unit, view)")
+
+        let wrong_bool = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"c = box(3, 3, 3)\",\"strict\":\"false\"}}}") ?? ""
+        assert response_is_error(wrong_bool)
+        assert response_text(wrong_bool) == "ERR: 'strict' must be a boolean, got \"false\""
+
+        let wrong_tag = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"tx\",\"arguments\":{\"action\":\"checkpoint\",\"tag\":7}}}") ?? ""
+        assert response_text(wrong_tag) == "ERR: 'tag' must be a string, got 7"
+
+        let inspect = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect\",\"arguments\":{}}}") ?? ""
+        assert response_text(inspect).contains("a:")
+        assert !response_text(inspect).contains("b:")
+        assert !response_text(inspect).contains("c:")
+
+        let null_ok = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect\",\"arguments\":{\"lint\":null,\"part\":null,\"topic\":null,\"profile\":null}}}") ?? ""
+        assert !response_is_error(null_ok)
+        assert response_text(null_ok).contains("a:")
+
+        let part_info = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect\",\"arguments\":{\"part\":\"a\"}}}") ?? ""
+        assert !response_is_error(part_info)
+        assert response_text(part_info).contains("features(a):")
+        assert response_text(part_info).contains("planes(6):")
+        assert response_text(part_info).contains("sym=XYZ")
+    }
+}
+
+test "mcp preview arguments are preflighted before eval and partial exports keep receipts" {
+    provide { std.sys.MemFs } {
+        let srv = scalpta.mcp.McpServer.new([])
+        let bad_view = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"extra = box(2,2,2)\",\"strict\":false,\"out\":[\"/tmp/a.glb\",\"/tmp/a.png\"],\"view\":\"sideways\"}}}") ?? ""
+        assert response_is_error(bad_view)
+        assert response_text(bad_view).contains("'view' must name a preview angle")
+
+        let bad_size = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"path\":\"/tmp/a.png\",\"size\":4294967296}}}") ?? ""
+        assert response_is_error(bad_size)
+        assert response_text(bad_size).contains("'size' must be a non-negative 32-bit integer")
+
+        let conflict = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"extra2 = box(2,2,2)\",\"out\":[\"/tmp/c.glb\"],\"part\":\"a\",\"scene\":true}}}") ?? ""
+        assert response_is_error(conflict)
+        assert response_text(conflict).contains("Choose 'part' or 'scene=true'")
+
+        let after = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect\",\"arguments\":{}}}") ?? ""
+        assert !response_text(after).contains("extra:")
+        assert !response_text(after).contains("extra2:")
+
+        let ok = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"base = box(2, 2, 2)\\ntop = box(1, 1, 1, at=(0,0,2))\",\"out\":\"/tmp/preview.png\",\"size\":64,\"view\":\"top\"}}}") ?? ""
+        assert !response_is_error(ok)
+        assert response_text(ok).contains("64x64")
+        assert response_text(ok).contains("OK rendered 64x64 quad") == false
+        assert response_text(ok).contains("64x64 top preview")
+        assert response_content_len(ok) == 2
+
+        let inline_false = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"path\":\"/tmp/no-inline.png\",\"size\":64,\"inline\":false}}}") ?? ""
+        assert !response_is_error(inline_false)
+        assert response_content_len(inline_false) == 1
+        assert response_text(inline_false).contains("NOTE: exported last part 'top' only (parts=2); pass scene=true for all parts [omitted: base]")
+
+        let partial = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"paths\":[\"/tmp/first.glb\",\"/tmp/bad.xyz\",\"/tmp/never.glb\"],\"scene\":true}}}") ?? ""
+        assert response_is_error(partial)
+        let partial_txt = response_text(partial)
+        assert partial_txt.contains("OK exported multi-node scene '/tmp/first.glb'")
+        assert partial_txt.contains("ERR: export '/tmp/bad.xyz' failed: unsupported export format 'xyz'")
+    }
+}
+
+test "mcp tx rollback without tag restores latest checkpoint and auto-lint reports clashes" {
+    provide { std.sys.MemFs } {
+        let srv = scalpta.mcp.McpServer.new([])
+        let empty = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"tx\",\"arguments\":{\"action\":\"rollback\"}}}") ?? ""
+        assert response_is_error(empty)
+        assert response_text(empty).contains("no checkpoints saved")
+
+        let _p = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"p = box(1,1,1, z0=0)\"}}}") ?? ""
+        let ck = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"tx\",\"arguments\":{\"action\":\"checkpoint\",\"tag\":\"before\"}}}") ?? ""
+        assert response_text(ck).contains("OK checkpoint 'before' saved (parts=1, rev=r")
+
+        let dirty = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"q = box(1,1,1, z0=1.0004)\"}}}") ?? ""
+        assert !response_is_error(dirty)
+        assert response_text(dirty).contains("lint[WARN|GRAZING_GAP]")
+
+        let lint = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect\",\"arguments\":{\"lint\":true}}}") ?? ""
+        assert response_text(lint).contains("LINT: 1 finding(s)")
+        assert response_text(lint).contains("contacts:")
+
+        let rb = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"tx\",\"arguments\":{\"action\":\"rollback\"}}}") ?? ""
+        assert !response_is_error(rb)
+        assert response_text(rb).contains("OK rolled back to 'before'")
+        assert response_text(rb).contains("parts=1")
+
+        let undo_rb = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"tx\",\"arguments\":{\"action\":\"undo\"}}}") ?? ""
+        assert !response_is_error(undo_rb)
+        assert response_text(undo_rb).contains("OK undo")
+        assert response_text(undo_rb).contains("parts=2")
+
+        let es = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"q = box(2,2,2)\"}}}") ?? ""
+        assert !response_is_error(es)
+        let und = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"tx\",\"arguments\":{\"action\":\"undo\"}}}") ?? ""
+        assert response_text(und).contains("OK undo")
+    }
+}
+
+test "mcp root confinement refuses outside and dotdot outputs before writes" {
+    provide { std.sys.MemFs } {
+        let srv = scalpta.mcp.McpServer.new(["/root"])
+        let bad = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"p = box(1,1,1)\",\"out\":[\"/root/ok.glb\",\"/outside/no.glb\"]}}}") ?? ""
+        assert response_is_error(bad)
+        assert response_text(bad).contains("outside allowed --root")
+        let empty = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect\",\"arguments\":{}}}") ?? ""
+        assert response_text(empty).contains("parts=0")
+
+        let dotdot = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"path\":\"/root/../outside.glb\"}}}") ?? ""
+        assert response_is_error(dotdot)
+        assert response_text(dotdot).contains("outside allowed --root")
+
+        let ok = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"inside = box(1,1,1)\",\"out\":\"/root/nested/ok.glb\"}}}") ?? ""
+        assert !response_is_error(ok)
+        assert response_text(ok).contains("OK exported '/root/nested/ok.glb'")
+        assert response_text(ok).contains("WT=ok")
+    }
+}
+test "mcp inspect and export address instance nodes" {
+    provide { std.sys.MemFs } {
+        let srv = scalpta.mcp.McpServer.new([])
+        let ev = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"_plank = box(2.5, 1, 0.5)\\ninst(_plank, at=[(0.25, 0, 1), (2.75, 0, 1)])\"}}}") ?? ""
+        assert !response_is_error(ev)
+
+        let insp = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect\",\"arguments\":{\"part\":\"plank_0\"}}}") ?? ""
+        assert !response_is_error(insp)
+        assert response_text(insp).contains("plank_0:")
+        assert response_text(insp).contains("features(plank_0):")
+
+        let exp = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"part\":\"plank_1\",\"path\":\"/tmp/plank.glb\"}}}") ?? ""
+        assert !response_is_error(exp)
+        assert response_text(exp).contains("OK exported '/tmp/plank.glb'")
+        assert response_text(exp).contains("WT=ok")
+
+        let mixed = scalpta.mcp.McpServer.new([])
+        let mev = scalpta.mcp.handle_request(mut mixed, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"a = box(1, 1, 1)\\n_s = box(0.5, 0.5, 0.5)\\ninst(_s, at=[(2, 0, 0), (4, 0, 0)])\"}}}") ?? ""
+        assert !response_is_error(mev)
+        let note = scalpta.mcp.handle_request(mut mixed, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"path\":\"/tmp/one.glb\"}}}") ?? ""
+        assert !response_is_error(note)
+        assert response_text(note).contains("NOTE: exported last part 'a' only")
+        assert response_text(note).contains("omitted: s_0, s_1")
+    }
+}
+
+test "mcp preserves dialect, unit and root safety across reset" {
+    provide { std.sys.MemFs } {
+        let srv = scalpta.mcp.McpServer.new(["/root"])
+        let compact = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"units mm\\nnew plate box 2 3 4\",\"dialect\":\"compact\",\"unit\":\"mm\"}}}") ?? ""
+        assert !response_is_error(compact)
+        assert response_text(compact).contains("unit=mm")
+        assert response_text(compact).contains("plate:")
+
+        let wrong_dialect = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"p = box(1,1,1)\",\"dialect\":\"nope\"}}}") ?? ""
+        assert response_is_error(wrong_dialect)
+
+        let reset = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"tx\",\"arguments\":{\"action\":\"reset\"}}}") ?? ""
+        assert !response_is_error(reset)
+        let outside = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"p = box(1,1,1)\",\"out\":\"/root/../after-reset.glb\"}}}") ?? ""
+        assert response_is_error(outside)
+        assert response_text(outside).contains("outside the allowed --root")
+        let still_empty = scalpta.mcp.handle_request(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect\",\"arguments\":{}}}") ?? ""
+        assert response_text(still_empty).contains("parts=0")
+    }
+}

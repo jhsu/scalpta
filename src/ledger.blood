@@ -1,0 +1,1286 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scalpta contributors, 2026-12-25: Blood rewrite of Sculta by wrong-nebula
+// and the Sculta contributors (https://github.com/wrong-nebula/sculta).
+
+namespace scalpta.ledger
+
+// Per-session token ledger for Scalpta MCP JSONL journals (--log / SCALPTA_MCP_LOG)
+// and optional host coding-agent JSONL transcripts (--transcript).
+//
+// Splits session token spend into five buckets:
+// 1. skill_docs — MCP tool schema, skill/doc files read, inspect(topic=...) specs,
+//    host file-read/search tool output (Read/Grep/Glob), and print_profiles lookups.
+// 2. script_source — Scalpta-Pipe source submitted in successful eval(code=...) calls.
+// 3. retries_after_errors — Failed tool calls (args + script + error diagnostics) and
+//    follow-up repair turns triggered by errors or lint[WARN|...] findings.
+// 4. diagnostics_renders — MCP text diagnostics (observe, inspect, lint, tx,
+//    print_check, print_prep, cad_*) and inline PNG preview vision tokens.
+// 5. exports — Export tool calls (export, print_export), fused out path arguments,
+//    and non-PNG export receipts.
+
+/// Default estimated o200k tokens for Scalpta-MCP's 4-tool tools/list schema.
+pub const DEFAULT_MCP_SCHEMA_TOKENS: u64 = 900
+
+/// Default vision token estimate for a 512x512 inline PNG when dimensions are unavailable.
+pub const DEFAULT_VISION_TOKENS_PER_IMAGE: u64 = 350
+
+pub struct LedgerError {
+    pub message: str
+}
+
+/// Options controlling how a session journal is accounted into token buckets.
+pub struct LedgerOptions {
+    pub schema_tokens: u64 = DEFAULT_MCP_SCHEMA_TOKENS
+    pub skill_files: Vec<str> = []
+    pub transcript_files: Vec<str> = []
+    pub vision_tokens_override: Option<u64> = .None
+}
+
+/// Token counts split across the five canonical session buckets.
+@derive(Copy)
+pub struct TokenBuckets {
+    pub skill_docs: u64 = 0
+    pub script_source: u64 = 0
+    pub retries_after_errors: u64 = 0
+    pub diagnostics_renders: u64 = 0
+    pub exports: u64 = 0
+}
+
+/// Breakdown of one external skill or doc file charged to skill_docs.
+pub struct SkillFileEntry {
+    pub path: str
+    pub bytes: u64
+    pub tokens: u64
+}
+
+/// Aggregated host-agent transcript metrics (API usage, cached reads, doc-read tools).
+@derive(Copy)
+pub struct HostTranscriptSummary {
+    pub turns: u64 = 0
+    pub doc_read_calls: u64 = 0
+    pub doc_read_tokens: u64 = 0
+    pub api_prompt_tokens: u64 = 0
+    pub api_completion_tokens: u64 = 0
+    pub api_cached_tokens: u64 = 0
+}
+
+/// Full per-session token ledger report.
+pub struct LedgerReport {
+    pub records: u64
+    pub strict_verified: bool
+    pub errors: u64
+    pub retries: u64
+    pub lint_fix_turns: u64
+    pub inline_images: u64
+    pub stale_render_end: bool
+    pub stale_export_end: bool
+    pub buckets: TokenBuckets
+    pub total_direct_tokens: u64
+    pub estimated_cumulative_tokens: u64
+    pub cached_prefix_replay_tokens: u64
+    pub estimated_cached_effective_tokens: u64
+    pub largest_bucket: str
+    pub largest_bucket_pct: f64
+    pub tokens_per_verified_result: Option<u64>
+    pub cumulative_tokens_per_verified_result: Option<u64>
+    pub tool_counts: Map<str, u64>
+    pub error_taxonomy: Map<str, u64>
+    pub servers: Vec<str>
+    pub skill_files: Vec<SkillFileEntry>
+    pub host_transcript: Option<HostTranscriptSummary>
+    pub token_estimator: str
+}
+
+/// Estimate tokens for UTF-8 text (~4 bytes/token, exactly 0 for empty).
+pub fn estimate_text_tokens(text: str) -> u64 {
+    let bytes = text.len()
+    if bytes == 0 { 0 } else { div_ceil(bytes, 4) }
+}
+
+/// Estimate vision tokens for an inline PNG of width x height pixels.
+pub fn estimate_image_tokens(width: u64, height: u64) -> u64 {
+    let w = width % 4294967296
+    let h = height % 4294967296
+    let pixels = w * h
+    if pixels == 0 {
+        return DEFAULT_VISION_TOKENS_PER_IMAGE
+    }
+    let t = div_ceil(pixels, 750)
+    if t < 85 { 85 } else { t }
+}
+
+priv fn div_ceil(a: u64, b: u64) -> u64 {
+    a / b + if a % b != 0 { 1 } else { 0 }
+}
+
+priv fn sat_sub(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0 }
+}
+
+priv fn sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { return 0 }
+    if a > 18446744073709551615 / b { 18446744073709551615 } else { a * b }
+}
+
+/// Classify an MCP error message into a concise root-cause bucket for the ledger.
+pub fn classify_error(tool: str, text: str) -> str {
+    let lower = scalpta.units.to_ascii_lower(text)
+    if lower.contains("exceeds limit")
+        || lower.contains("exceeded face limit")
+        || lower.contains("exceeding safety budget")
+        || lower.contains("exceeding max_faces_per_part")
+        || lower.contains("exceeds max subdiv")
+        || lower.contains("statement limit")
+        || (lower.contains("exceeds ") && lower.contains("limit"))
+    {
+        return "limit_hit"
+    }
+    if lower.contains("invariant violation")
+        || lower.contains("sculta_boolean_approximate")
+        || lower.contains("non-manifold")
+        || lower.contains("watertight")
+    {
+        return "strict_manifold"
+    }
+    if tool == "export"
+        || tool == "print_export"
+        || lower.contains("export '")
+        || lower.contains("failed writing")
+        || lower.contains("outside the allowed --root")
+    {
+        return "export_error"
+    }
+    if lower.contains("line ")
+        || lower.contains("unknown argument")
+        || lower.contains("unknown keyword")
+        || lower.contains("unknown identifier")
+        || lower.contains("expected ")
+        || lower.contains("unexpected ")
+        || lower.contains("missing ")
+        || lower.contains("must be ")
+        || lower.contains("parse error")
+    {
+        return "syntax_error"
+    }
+    "other_error"
+}
+
+priv fn is_host_doc_read_tool(name: str) -> bool {
+    let lower = scalpta.units.to_ascii_lower(name)
+    match lower {
+        "read" | "read_file" | "view_file" | "glob" | "grep"
+        | "grep_search" | "find_by_name" | "list_dir" | "ls" => true
+        _ => false
+    }
+}
+
+priv fn extract_content_text(val: std.json.DocNode) -> str {
+    if val.is_str() {
+        return val.as_str() ?? ""
+    }
+    if val.is_array() {
+        let out = std.bytes.Bytes.new()
+        for i in 0..val.len() {
+            if val.at(i) is .Some(item) {
+                let pushed_text = false
+                if item.get("text") is .Some(tv) {
+                    if tv.as_str() is .Some(t) {
+                        out.push_str(t)
+                        out.push_byte('\n')
+                        pushed_text = true
+                    }
+                }
+                if !pushed_text {
+                    if item.get("content") is .Some(c) {
+                        out.push_str(extract_content_text(c))
+                    }
+                }
+            }
+        }
+        return out.to_str() ?? ""
+    }
+    if val.is_object() {
+        if val.get("text") is .Some(tv) {
+            if tv.as_str() is .Some(t) {
+                return t
+            }
+        }
+        return val.encode()
+    }
+    ""
+}
+
+/// Ingest a host coding-agent JSONL transcript (Claude Code / OpenAI format) to extract
+/// actual API token counts, cached prefix reads, and out-of-band doc reads.
+priv fn ingest_host_transcript(
+    raw: str
+    mut summary: HostTranscriptSummary
+) fails { LedgerError } {
+    let doc_tool_call_ids: Set<str> = Set.new()
+    let lines = raw.lines()
+    for li in 0..lines.len() {
+        let trimmed = lines[li].trim()
+        if trimmed.is_empty() { continue }
+        let doc = std.json.Doc.parse(trimmed) catch {
+            e => fail LedgerError { message: "invalid JSON on transcript line ${li + 1}: ${e}" }
+        }
+        let rec = doc.root()
+
+        // Extract API usage blocks (top-level usage or message.usage).
+        let usage_opt: Option<std.json.DocNode> = if rec.get("usage") is .Some(u) {
+            .Some(u)
+        } else if rec.get("message") is .Some(m) {
+            m.get("usage")
+        } else {
+            .None
+        }
+        if usage_opt is .Some(u) && u.is_object() {
+            let prompt: u64 = if u.get("prompt_tokens") is .Some(v) {
+                v.as_u64() ?? 0
+            } else if u.get("input_tokens") is .Some(v) {
+                v.as_u64() ?? 0
+            } else {
+                0
+            }
+            let comp: u64 = if u.get("completion_tokens") is .Some(v) {
+                v.as_u64() ?? 0
+            } else if u.get("output_tokens") is .Some(v) {
+                v.as_u64() ?? 0
+            } else {
+                0
+            }
+            let cached: u64 = if u.get("cache_read_input_tokens") is .Some(v)
+                && v.as_u64() is .Some(c)
+            {
+                c
+            } else if u.get("prompt_tokens_details") is .Some(d) {
+                if d.get("cached_tokens") is .Some(cv) {
+                    cv.as_u64() ?? 0
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+            if prompt > 0 || comp > 0 {
+                summary.turns += 1
+                summary.api_prompt_tokens += prompt
+                summary.api_completion_tokens += comp
+                summary.api_cached_tokens += cached
+            }
+        }
+
+        // Inspect assistant tool calls (OpenAI tool_calls or Anthropic content[type=tool_use]).
+        let msg = if rec.get("message") is .Some(m) { m } else { rec }
+        if msg.get("tool_calls") is .Some(tcs) && tcs.is_array() {
+            for ti in 0..tcs.len() {
+                if tcs.at(ti) is .Some(tc) {
+                    let name: str = if tc.get("function") is .Some(f)
+                        && f.get("name") is .Some(nv)
+                        && nv.as_str() is .Some(ns)
+                    {
+                        ns
+                    } else if tc.get("name") is .Some(nv) && nv.as_str() is .Some(ns) {
+                        ns
+                    } else {
+                        ""
+                    }
+                    if is_host_doc_read_tool(name) {
+                        summary.doc_read_calls += 1
+                        let args_str: str = if tc.get("function") is .Some(f)
+                            && f.get("arguments") is .Some(av)
+                        {
+                            av.encode()
+                        } else {
+                            ""
+                        }
+                        summary.doc_read_tokens += estimate_text_tokens(args_str)
+                        if tc.get("id") is .Some(iv) {
+                            if iv.as_str() is .Some(id) {
+                                let _ = doc_tool_call_ids.insert(id)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if msg.get("content") is .Some(blocks) && blocks.is_array() {
+            for bi in 0..blocks.len() {
+                if blocks.at(bi) is .Some(bl) {
+                    let btype: str = if bl.get("type") is .Some(tv) {
+                        tv.as_str() ?? ""
+                    } else {
+                        ""
+                    }
+                    if btype == "tool_use" {
+                        let name: str = if bl.get("name") is .Some(nv) {
+                            nv.as_str() ?? ""
+                        } else {
+                            ""
+                        }
+                        if is_host_doc_read_tool(name) {
+                            summary.doc_read_calls += 1
+                            let inp: str = if bl.get("input") is .Some(iv) {
+                                iv.encode()
+                            } else {
+                                ""
+                            }
+                            summary.doc_read_tokens += estimate_text_tokens(inp)
+                            if bl.get("id") is .Some(iv) {
+                                if iv.as_str() is .Some(id) {
+                                    let _ = doc_tool_call_ids.insert(id)
+                                }
+                            }
+                        }
+                    } else if btype == "tool_result" {
+                        let id: str = if bl.get("tool_use_id") is .Some(iv) {
+                            iv.as_str() ?? ""
+                        } else {
+                            ""
+                        }
+                        if doc_tool_call_ids.contains(id) {
+                            let txt: str = if bl.get("content") is .Some(cv) {
+                                extract_content_text(cv)
+                            } else {
+                                ""
+                            }
+                            summary.doc_read_tokens += estimate_text_tokens(txt)
+                        }
+                    }
+                }
+            }
+        }
+
+        // OpenAI-style role == "tool" response matching a recorded doc-read tool_call_id.
+        if msg.get("role") is .Some(rv) {
+            if rv.as_str() is .Some(role) && role == "tool" {
+                let id: str = if msg.get("tool_call_id") is .Some(iv) {
+                    iv.as_str() ?? ""
+                } else {
+                    ""
+                }
+                if doc_tool_call_ids.contains(id) {
+                    let txt: str = if msg.get("content") is .Some(cv) {
+                        extract_content_text(cv)
+                    } else {
+                        ""
+                    }
+                    summary.doc_read_tokens += estimate_text_tokens(txt)
+                }
+            }
+        }
+    }
+}
+
+priv fn compute_record_image_tokens(
+    rec: std.json.DocNode
+    images: u64
+    override_per_image: Option<u64>
+) -> u64 {
+    if images == 0 { return 0 }
+    if override_per_image is .Some(fixed) {
+        return sat_mul(images, fixed)
+    }
+    if rec.get("telemetry") is .Some(t) && t.get("image_dims") is .Some(dims) && dims.is_array() {
+        if dims.len() > 0 {
+            let total: u64 = 0
+            for di in 0..dims.len() {
+                if dims.at(di) is .Some(pair) {
+                    let w: u64 = if pair.at(0) is .Some(wv) { wv.as_u64() ?? 512 } else { 512 }
+                    let h: u64 = if pair.at(1) is .Some(hv) { hv.as_u64() ?? 512 } else { 512 }
+                    total += estimate_image_tokens(w, h)
+                }
+            }
+            return total
+        }
+    }
+    sat_mul(images, DEFAULT_VISION_TOKENS_PER_IMAGE)
+}
+
+priv fn split_eval_response_lines(text: str) -> (u64, u64) {
+    let diag = std.bytes.Bytes.new()
+    let exp = std.bytes.Bytes.new()
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.starts_with("OK exported ")
+            || line.starts_with("OK drew ")
+            || line.starts_with("NOTE: exported last part")
+            || line.starts_with("note: scene includes ")
+        {
+            exp.push_str(line)
+            exp.push_byte('\n')
+        } else {
+            diag.push_str(line)
+            diag.push_byte('\n')
+        }
+    }
+    (estimate_text_tokens(diag.to_str() ?? ""), estimate_text_tokens(exp.to_str() ?? ""))
+}
+
+priv fn split_export_response_lines(text: str) -> (u64, u64) {
+    let render = std.bytes.Bytes.new()
+    let exp = std.bytes.Bytes.new()
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.starts_with("OK rendered ") {
+            render.push_str(line)
+            render.push_byte('\n')
+        } else {
+            exp.push_str(line)
+            exp.push_byte('\n')
+        }
+    }
+    (estimate_text_tokens(render.to_str() ?? ""), estimate_text_tokens(exp.to_str() ?? ""))
+}
+
+priv fn bump_count(mut m: Map<str, u64>, key: str) {
+    let prev = m.lookup(key) ?? 0
+    m.insert(key.clone(), prev + 1)
+}
+
+priv fn opts_arg(args: Vec<str>, i: u64) -> Option<str> {
+    if i + 1 >= args.len() { return .None }
+    let value = args[i + 1]
+    if value.starts_with("--") { return .None }
+    if value.len() == 2 && value.byte(0) == '-' {
+        let c = value.byte(1)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+            return .None
+        }
+    }
+    .Some(value.clone())
+}
+
+/// Parse one or more Scalpta MCP JSONL transcripts and compute the 5-bucket token ledger.
+pub fn analyze_jsonl(
+    jsonl: str
+    opts: LedgerOptions
+) -> LedgerReport needs { std.sys.Fs } fails { LedgerError } {
+    let buckets = TokenBuckets { skill_docs: opts.schema_tokens }
+    let skill_files: Vec<SkillFileEntry> = []
+    for i in 0..opts.skill_files.len() {
+        let path = opts.skill_files[i]
+        let content = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => fail LedgerError { message: "cannot read skill file '$path': failed to read" }
+            std.Malformed { .. } => fail LedgerError { message: "cannot read skill file '$path': invalid UTF-8" }
+        }
+        let toks = estimate_text_tokens(content)
+        buckets.skill_docs += toks
+        skill_files.push(SkillFileEntry { path: path.clone(), bytes: content.len(), tokens: toks })
+    }
+
+    let hs = HostTranscriptSummary {}
+    if !opts.transcript_files.is_empty() {
+        for i in 0..opts.transcript_files.len() {
+            let path = opts.transcript_files[i]
+            let raw = std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { .. } => fail LedgerError { message: "cannot read transcript '$path': failed to read" }
+                std.Malformed { .. } => fail LedgerError { message: "cannot read transcript '$path': invalid UTF-8" }
+            }
+            ingest_host_transcript(raw, mut hs)?
+        }
+        buckets.skill_docs += hs.doc_read_tokens
+    }
+    let host_out: Option<HostTranscriptSummary> = if opts.transcript_files.is_empty() {
+        .None
+    } else {
+        .Some(hs)
+    }
+
+    let records: u64 = 0
+    let errors: u64 = 0
+    let retries: u64 = 0
+    let lint_fix_turns: u64 = 0
+    let inline_images: u64 = 0
+    let stale_render_end = false
+    let stale_export_end = false
+    let saw_strict_eval_ok = false
+    let saw_non_strict_eval = false
+    let saw_non_core_ok = false
+    let final_watertight_bad = false
+    let tool_counts: Map<str, u64> = Map.new()
+    let error_taxonomy: Map<str, u64> = Map.new()
+    let servers_set: Set<str> = Set.new()
+
+    // Track running context length to estimate cumulative multi-turn prompt+completion replay.
+    let context_so_far = buckets.skill_docs
+    let estimated_cumulative_tokens = buckets.skill_docs
+    let cached_prefix_replay_tokens: u64 = 0
+    let prev_call_failed = false
+    let prev_eval_had_lint_warn = false
+
+    let lines = jsonl.lines()
+    for line_idx in 0..lines.len() {
+        let trimmed = lines[line_idx].trim()
+        if trimmed.is_empty() { continue }
+        let doc = std.json.Doc.parse(trimmed) catch {
+            e => fail LedgerError { message: "invalid JSON on journal line ${line_idx + 1}: ${e}" }
+        }
+        let rec = doc.root()
+        records += 1
+
+        let server: str = if rec.get("server") is .Some(v) {
+            v.as_str() ?? "sculta-mcp"
+        } else {
+            "sculta-mcp"
+        }
+        let _ = servers_set.insert(server.clone())
+
+        let tool: str = if rec.get("tool") is .Some(v) {
+            v.as_str() ?? "unknown"
+        } else {
+            "unknown"
+        }
+        bump_count(mut tool_counts, tool)
+
+        let ok: bool = if rec.get("ok") is .Some(v) { v.as_bool() ?? true } else { true }
+        let args_opt = rec.get("args")
+        let args_json: str = if args_opt is .Some(a) { a.encode() } else { "null" }
+        let text: str = if rec.get("text") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let images: u64 = if rec.get("images") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+        stale_render_end = if rec.get("stale_render") is .Some(v) { v.as_bool() ?? false } else { false }
+        stale_export_end = if rec.get("stale_export") is .Some(v) { v.as_bool() ?? false } else { false }
+
+        let args_toks = estimate_text_tokens(args_json)
+        let text_toks = estimate_text_tokens(text)
+        let image_toks = compute_record_image_tokens(rec, images, opts.vision_tokens_override)
+        inline_images += images
+
+        let call_delta = args_toks + text_toks + image_toks
+        cached_prefix_replay_tokens += context_so_far
+        estimated_cumulative_tokens += context_so_far + call_delta
+        context_so_far += call_delta
+
+        let is_retry_flag: bool = if rec.get("telemetry") is .Some(t) {
+            if t.get("is_retry") is .Some(v) { v.as_bool() ?? false } else { false }
+        } else {
+            false
+        }
+
+        if !ok {
+            errors += 1
+            let cat = classify_error(tool, text)
+            bump_count(mut error_taxonomy, cat)
+            buckets.retries_after_errors += args_toks + text_toks
+            prev_call_failed = true
+            continue
+        }
+
+        if prev_call_failed || is_retry_flag {
+            retries += 1
+        }
+        prev_call_failed = false
+
+        if tool == "eval" {
+            let strict: bool = if args_opt is .Some(a) && a.get("strict") is .Some(v) {
+                v.as_bool() ?? true
+            } else {
+                true
+            }
+            if strict {
+                saw_strict_eval_ok = true
+            } else {
+                saw_non_strict_eval = true
+            }
+            final_watertight_bad = text.contains("WT=BAD") || text.contains("ERR [")
+
+            let is_lint_fix = prev_eval_had_lint_warn
+            if is_lint_fix {
+                lint_fix_turns += 1
+                bump_count(mut error_taxonomy, "lint_fix")
+            }
+            prev_eval_had_lint_warn = text.contains("lint[WARN|")
+
+            let code: str = if args_opt is .Some(a) && a.get("code") is .Some(c) {
+                c.as_str() ?? ""
+            } else {
+                ""
+            }
+            let code_toks = estimate_text_tokens(code)
+            let out_arg_toks: u64 = if args_opt is .Some(a) && a.get("out") is .Some(o) {
+                estimate_text_tokens(o.encode())
+            } else {
+                0
+            }
+            let other_arg_toks = sat_sub(args_toks, code_toks + out_arg_toks)
+
+            if is_lint_fix {
+                buckets.retries_after_errors += code_toks + other_arg_toks
+            } else {
+                buckets.script_source += code_toks + other_arg_toks
+            }
+            buckets.exports += out_arg_toks
+
+            let (diag_lines_toks, export_lines_toks) = split_eval_response_lines(text)
+            buckets.diagnostics_renders += diag_lines_toks + image_toks
+            buckets.exports += export_lines_toks
+        } else if tool == "inspect" {
+            let is_topic: bool = if args_opt is .Some(a) && a.get("topic") is .Some(tv) {
+                if tv.as_str() is .Some(t) { !t.trim().is_empty() } else { false }
+            } else {
+                false
+            }
+            if is_topic {
+                buckets.skill_docs += args_toks + text_toks
+            } else {
+                if text.contains("WT=BAD") || text.contains("ERR [") {
+                    final_watertight_bad = true
+                }
+                buckets.diagnostics_renders += args_toks + text_toks + image_toks
+            }
+        } else if tool == "export" || tool == "print_export" {
+            if tool == "print_export" {
+                saw_non_core_ok = true
+            }
+            let (render_lines_toks, export_lines_toks) = split_export_response_lines(text)
+            buckets.exports += args_toks + export_lines_toks
+            buckets.diagnostics_renders += render_lines_toks + image_toks
+        } else if tool == "print_profiles" || tool == "cad_iso_fit" {
+            saw_non_core_ok = true
+            buckets.skill_docs += args_toks + text_toks
+        } else if tool == "print_check" || tool == "print_prep" || tool == "cad_cnc_check"
+            || tool == "cad_inspect_step" || tool == "cad_import_step"
+            || tool == "cad_params" || tool == "cad_probe"
+        {
+            saw_non_core_ok = true
+            let out_str: Option<str> = if args_opt is .Some(a) && a.get("out") is .Some(ov) {
+                ov.as_str()
+            } else {
+                .None
+            }
+            if out_str is .Some(os) {
+                let out_toks = estimate_text_tokens(os)
+                buckets.exports += out_toks
+                buckets.diagnostics_renders += sat_sub(args_toks, out_toks) + text_toks + image_toks
+            } else {
+                buckets.diagnostics_renders += args_toks + text_toks + image_toks
+            }
+        } else if tool == "tx" {
+            buckets.diagnostics_renders += args_toks + text_toks
+        } else {
+            buckets.diagnostics_renders += args_toks + text_toks + image_toks
+        }
+    }
+
+    let strict_verified = (saw_strict_eval_ok || (!saw_non_strict_eval && saw_non_core_ok))
+        && !saw_non_strict_eval
+        && !final_watertight_bad
+        && !stale_render_end
+        && !stale_export_end
+    let total_direct_tokens = buckets.skill_docs
+        + buckets.script_source
+        + buckets.retries_after_errors
+        + buckets.diagnostics_renders
+        + buckets.exports
+    let estimated_cached_effective_tokens =
+        total_direct_tokens + div_ceil(cached_prefix_replay_tokens, 10)
+
+    let largest_name = "none"
+    let largest_val: u64 = 0
+    if buckets.skill_docs > 0 && buckets.skill_docs >= largest_val {
+        largest_name = "skill_docs"
+        largest_val = buckets.skill_docs
+    }
+    if buckets.script_source > 0 && buckets.script_source >= largest_val {
+        largest_name = "script_source"
+        largest_val = buckets.script_source
+    }
+    if buckets.retries_after_errors > 0 && buckets.retries_after_errors >= largest_val {
+        largest_name = "retries_after_errors"
+        largest_val = buckets.retries_after_errors
+    }
+    if buckets.diagnostics_renders > 0 && buckets.diagnostics_renders >= largest_val {
+        largest_name = "diagnostics_renders"
+        largest_val = buckets.diagnostics_renders
+    }
+    if buckets.exports > 0 && buckets.exports >= largest_val {
+        largest_name = "exports"
+        largest_val = buckets.exports
+    }
+    let largest_bucket_pct: f64 = if total_direct_tokens > 0 {
+        std.f64.round((largest_val.to_f64() / total_direct_tokens.to_f64()) * 1000.0) / 10.0
+    } else {
+        0.0
+    }
+    let tokens_per_verified_result: Option<u64> = if strict_verified {
+        .Some(total_direct_tokens)
+    } else {
+        .None
+    }
+    let cumulative_tokens_per_verified_result: Option<u64> = if strict_verified {
+        .Some(estimated_cumulative_tokens)
+    } else {
+        .None
+    }
+
+    let servers: Vec<str> = []
+    let sv = servers_set.items_view()
+    for i in 0..sv.len() {
+        servers.push(sv[i].clone())
+    }
+    servers.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+    LedgerReport {
+        records: records
+        strict_verified: strict_verified
+        errors: errors
+        retries: retries
+        lint_fix_turns: lint_fix_turns
+        inline_images: inline_images
+        stale_render_end: stale_render_end
+        stale_export_end: stale_export_end
+        buckets: buckets
+        total_direct_tokens: total_direct_tokens
+        estimated_cumulative_tokens: estimated_cumulative_tokens
+        cached_prefix_replay_tokens: cached_prefix_replay_tokens
+        estimated_cached_effective_tokens: estimated_cached_effective_tokens
+        largest_bucket: largest_name
+        largest_bucket_pct: largest_bucket_pct
+        tokens_per_verified_result: tokens_per_verified_result
+        cumulative_tokens_per_verified_result: cumulative_tokens_per_verified_result
+        tool_counts: tool_counts
+        error_taxonomy: error_taxonomy
+        servers: servers
+        skill_files: skill_files
+        host_transcript: host_out
+        token_estimator: "utf8_bytes_div_4_plus_png_area_750"
+    }
+}
+
+priv fn sorted_map_keys(m: Map<str, u64>) -> Vec<str> {
+    let keys: Vec<str> = []
+    let kv = m.keys_view()
+    for i in 0..kv.len() {
+        keys.push(kv[i].clone())
+    }
+    keys.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    keys
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(if s.len() > width { s.len() } else { width })
+    b.push_str(s)
+    while b.len() < width {
+        b.push_byte(' ')
+    }
+    b.to_str() ?? ""
+}
+
+priv fn pad_left(s: str, width: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(if s.len() > width { s.len() } else { width })
+    if s.len() < width {
+        let pad = width - s.len()
+        for _ in 0..pad {
+            b.push_byte(' ')
+        }
+    }
+    b.push_str(s)
+    b.to_str() ?? ""
+}
+
+/// Convert the ledger report into compact machine-readable JSON.
+pub fn LedgerReport.to_json(rep: LedgerReport) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"buckets\":{")
+    b.push_str("\"diagnostics_renders\":")
+    b.push_u64(rep.buckets.diagnostics_renders)
+    b.push_str(",\"exports\":")
+    b.push_u64(rep.buckets.exports)
+    b.push_str(",\"retries_after_errors\":")
+    b.push_u64(rep.buckets.retries_after_errors)
+    b.push_str(",\"script_source\":")
+    b.push_u64(rep.buckets.script_source)
+    b.push_str(",\"skill_docs\":")
+    b.push_u64(rep.buckets.skill_docs)
+    b.push_str("},\"cached_prefix_replay_tokens\":")
+    b.push_u64(rep.cached_prefix_replay_tokens)
+    b.push_str(",\"cumulative_tokens_per_verified_result\":")
+    if rep.cumulative_tokens_per_verified_result is .Some(v) {
+        b.push_u64(v)
+    } else {
+        b.push_str("null")
+    }
+    b.push_str(",\"error_taxonomy\":{")
+    let ekeys = sorted_map_keys(rep.error_taxonomy)
+    for i in 0..ekeys.len() {
+        if i > 0 { b.push_byte(',') }
+        b.push_str(scalpta.scene.json_escape(ekeys[i]))
+        b.push_byte(':')
+        b.push_u64(rep.error_taxonomy.lookup(ekeys[i]) ?? 0)
+    }
+    b.push_str("},\"errors\":")
+    b.push_u64(rep.errors)
+    b.push_str(",\"estimated_cached_effective_tokens\":")
+    b.push_u64(rep.estimated_cached_effective_tokens)
+    b.push_str(",\"estimated_cumulative_tokens\":")
+    b.push_u64(rep.estimated_cumulative_tokens)
+    if rep.host_transcript is .Some(h) {
+        b.push_str(",\"host_transcript\":{")
+        b.push_str("\"api_cached_tokens\":")
+        b.push_u64(h.api_cached_tokens)
+        b.push_str(",\"api_completion_tokens\":")
+        b.push_u64(h.api_completion_tokens)
+        b.push_str(",\"api_prompt_tokens\":")
+        b.push_u64(h.api_prompt_tokens)
+        b.push_str(",\"doc_read_calls\":")
+        b.push_u64(h.doc_read_calls)
+        b.push_str(",\"doc_read_tokens\":")
+        b.push_u64(h.doc_read_tokens)
+        b.push_str(",\"turns\":")
+        b.push_u64(h.turns)
+        b.push_byte('}')
+    }
+    b.push_str(",\"inline_images\":")
+    b.push_u64(rep.inline_images)
+    b.push_str(",\"largest_bucket\":")
+    b.push_str(scalpta.scene.json_escape(rep.largest_bucket))
+    b.push_str(",\"largest_bucket_pct\":")
+    b.push_str(scalpta.math.fmt_f64(rep.largest_bucket_pct, 1))
+    b.push_str(",\"lint_fix_turns\":")
+    b.push_u64(rep.lint_fix_turns)
+    b.push_str(",\"records\":")
+    b.push_u64(rep.records)
+    b.push_str(",\"retries\":")
+    b.push_u64(rep.retries)
+    b.push_str(",\"servers\":[")
+    for i in 0..rep.servers.len() {
+        if i > 0 { b.push_byte(',') }
+        b.push_str(scalpta.scene.json_escape(rep.servers[i]))
+    }
+    b.push_str("],\"skill_files\":[")
+    for i in 0..rep.skill_files.len() {
+        if i > 0 { b.push_byte(',') }
+        let f = rep.skill_files[i]
+        b.push_str("{\"bytes\":")
+        b.push_u64(f.bytes)
+        b.push_str(",\"path\":")
+        b.push_str(scalpta.scene.json_escape(f.path))
+        b.push_str(",\"tokens\":")
+        b.push_u64(f.tokens)
+        b.push_byte('}')
+    }
+    b.push_str("],\"stale_export_end\":")
+    b.push_str(if rep.stale_export_end { "true" } else { "false" })
+    b.push_str(",\"stale_render_end\":")
+    b.push_str(if rep.stale_render_end { "true" } else { "false" })
+    b.push_str(",\"strict_verified\":")
+    b.push_str(if rep.strict_verified { "true" } else { "false" })
+    b.push_str(",\"token_estimator\":")
+    b.push_str(scalpta.scene.json_escape(rep.token_estimator))
+    b.push_str(",\"tokens_per_verified_result\":")
+    if rep.tokens_per_verified_result is .Some(v) {
+        b.push_u64(v)
+    } else {
+        b.push_str("null")
+    }
+    b.push_str(",\"tool_counts\":{")
+    let tkeys = sorted_map_keys(rep.tool_counts)
+    for i in 0..tkeys.len() {
+        if i > 0 { b.push_byte(',') }
+        b.push_str(scalpta.scene.json_escape(tkeys[i]))
+        b.push_byte(':')
+        b.push_u64(rep.tool_counts.lookup(tkeys[i]) ?? 0)
+    }
+    b.push_str("},\"total_direct_tokens\":")
+    b.push_u64(rep.total_direct_tokens)
+    b.push_byte('}')
+    b.to_str() ?? "{}"
+}
+
+/// Format a compact human- and agent-readable ledger summary.
+pub fn LedgerReport.format_text(rep: LedgerReport) -> str {
+    let b = std.bytes.Bytes.new()
+    let verified = if rep.strict_verified { "PASS" } else { "FAIL" }
+    b.push_str("TOKEN LEDGER | calls=")
+    b.push_u64(rep.records)
+    b.push_str(" errors=")
+    b.push_u64(rep.errors)
+    b.push_str(" retries=")
+    b.push_u64(rep.retries)
+    b.push_str(" lint_fixes=")
+    b.push_u64(rep.lint_fix_turns)
+    b.push_str(" images=")
+    b.push_u64(rep.inline_images)
+    b.push_str(" strict_verified=$verified\n")
+
+    b.push_str("TOTAL: direct=")
+    b.push_u64(rep.total_direct_tokens)
+    b.push_str(" tok | est_cumulative=")
+    b.push_u64(rep.estimated_cumulative_tokens)
+    b.push_str(" tok (cached_90pct=")
+    b.push_u64(rep.estimated_cached_effective_tokens)
+    b.push_str(" tok) | largest=")
+    b.push_str(rep.largest_bucket)
+    b.push_str(" (")
+    b.push_str(scalpta.math.fmt_f64(rep.largest_bucket_pct, 1))
+    b.push_str("%)\n")
+
+    let names: Vec<str> = ["skill_docs", "script_source", "retries_after_errors", "diagnostics_renders", "exports"]
+    let vals: Vec<u64> = [
+        rep.buckets.skill_docs
+        rep.buckets.script_source
+        rep.buckets.retries_after_errors
+        rep.buckets.diagnostics_renders
+        rep.buckets.exports
+    ]
+    for i in 0..5 {
+        let toks = vals[i]
+        let pct: f64 = if rep.total_direct_tokens > 0 {
+            (toks.to_f64() / rep.total_direct_tokens.to_f64()) * 100.0
+        } else {
+            0.0
+        }
+        b.push_str("  ")
+        b.push_str(pad_right(names[i], 22))
+        b.push_byte(' ')
+        b.push_str(pad_left(std.text.show(toks), 7))
+        b.push_str(" tok (")
+        b.push_str(pad_left(scalpta.math.fmt_f64(pct, 1), 5))
+        b.push_str("%)\n")
+    }
+
+    if rep.error_taxonomy.len() > 0 {
+        b.push_str("error_taxonomy:")
+        let keys = sorted_map_keys(rep.error_taxonomy)
+        for i in 0..keys.len() {
+            b.push_byte(' ')
+            b.push_str(keys[i])
+            b.push_byte('=')
+            b.push_u64(rep.error_taxonomy.lookup(keys[i]) ?? 0)
+        }
+        b.push_byte('\n')
+    }
+    if rep.host_transcript is .Some(h) {
+        b.push_str("host_transcript: turns=")
+        b.push_u64(h.turns)
+        b.push_str(" api_prompt=")
+        b.push_u64(h.api_prompt_tokens)
+        b.push_str(" api_comp=")
+        b.push_u64(h.api_completion_tokens)
+        b.push_str(" api_cached=")
+        b.push_u64(h.api_cached_tokens)
+        b.push_str(" doc_reads=")
+        b.push_u64(h.doc_read_calls)
+        b.push_str(" (")
+        b.push_u64(h.doc_read_tokens)
+        b.push_str(" tok)\n")
+    }
+    if rep.skill_files.len() > 0 {
+        b.push_str("skill_files:")
+        for i in 0..rep.skill_files.len() {
+            if i > 0 { b.push_byte(',') }
+            let f = rep.skill_files[i]
+            b.push_byte(' ')
+            b.push_str(f.path)
+            b.push_str(" (")
+            b.push_u64(f.tokens)
+            b.push_str(" tok)")
+        }
+        b.push_byte('\n')
+    }
+    if rep.tool_counts.len() > 0 {
+        b.push_str("tools:")
+        let keys = sorted_map_keys(rep.tool_counts)
+        for i in 0..keys.len() {
+            b.push_byte(' ')
+            b.push_str(keys[i])
+            b.push_byte('=')
+            b.push_u64(rep.tool_counts.lookup(keys[i]) ?? 0)
+        }
+        b.push_byte('\n')
+    }
+    let s = b.to_str() ?? ""
+    if s.ends_with("\n") { s[0..(s.len() - 1)].clone() } else { s }
+}
+
+priv fn write_stdout_line(line: str) -> bool needs { std.sys.Stdio } {
+    let res = std.sys.Stdio.write_out_or_broken_pipe("$line\n") catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("ERR: stdout write failed")
+            return false
+        }
+    }
+    let _ = res
+    true
+}
+
+priv fn read_stdin_all() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut b)? > 0 {}
+    b.to_str()?
+}
+
+/// Run the ledger subcommand. args[0] is "ledger".
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let as_json = false
+    let schema_tokens: u64 = DEFAULT_MCP_SCHEMA_TOKENS
+    let skill_files: Vec<str> = []
+    let transcript_files: Vec<str> = []
+    let vision_override: Option<u64> = .None
+    let in_file: Option<str> = .None
+
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+            i += 1
+        } else if a == "--schema-tokens" {
+            if opts_arg(args, i) is .Some(val) {
+                schema_tokens = std.num.parse_u64(val) catch {
+                    _ => {
+                        std.sys.Stdio.eprintln("ERR: invalid --schema-tokens '$val' (expected integer >= 0)")
+                        return 2
+                    }
+                }
+                i += 2
+            } else {
+                std.sys.Stdio.eprintln("ERR: --schema-tokens requires a non-negative integer")
+                return 2
+            }
+        } else if a == "--skill-file" {
+            if opts_arg(args, i) is .Some(val) {
+                skill_files.push(val.clone())
+                i += 2
+            } else {
+                std.sys.Stdio.eprintln("ERR: --skill-file requires a file path")
+                return 2
+            }
+        } else if a == "--transcript" {
+            if opts_arg(args, i) is .Some(val) {
+                transcript_files.push(val.clone())
+                i += 2
+            } else {
+                std.sys.Stdio.eprintln("ERR: --transcript requires a host agent JSONL transcript path")
+                return 2
+            }
+        } else if a == "--vision-tokens-per-image" {
+            if opts_arg(args, i) is .Some(val) {
+                let parsed = std.num.parse_u64(val) catch {
+                    _ => {
+                        std.sys.Stdio.eprintln("ERR: invalid --vision-tokens-per-image '$val' (expected integer >= 0)")
+                        return 2
+                    }
+                }
+                vision_override = .Some(parsed)
+                i += 2
+            } else {
+                std.sys.Stdio.eprintln("ERR: --vision-tokens-per-image requires a non-negative integer")
+                return 2
+            }
+        } else if a.starts_with("-") && a != "-" {
+            std.sys.Stdio.eprintln("ERR: unknown flag '$a' for `scalpta ledger`. Run `scalpta help ledger`.")
+            return 2
+        } else {
+            if in_file.is_some() {
+                std.sys.Stdio.eprintln("ERR: unexpected extra input file '$a' (only one script file is accepted)")
+                return 2
+            }
+            in_file = .Some(a.clone())
+            i += 1
+        }
+    }
+
+    let raw = if in_file is .Some(path) && path != "-" {
+        std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("ERR: cannot read '$path': failed to read")
+                return 1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("ERR: cannot read '$path': invalid UTF-8")
+                return 1
+            }
+        }
+    } else {
+        read_stdin_all() catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("ERR: stdin read failed")
+                return 1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("ERR: stdin read failed: stream did not contain valid UTF-8")
+                return 1
+            }
+        }
+    }
+
+    let opts = LedgerOptions {
+        schema_tokens: schema_tokens
+        skill_files: skill_files
+        transcript_files: transcript_files
+        vision_tokens_override: vision_override
+    }
+    let report = analyze_jsonl(raw, opts) catch {
+        e => {
+            if as_json {
+                let err_json = "{\"error\":${scalpta.scene.json_escape(e.message)},\"ok\":false}"
+                let _ = write_stdout_line(err_json)
+            } else {
+                std.sys.Stdio.eprintln("ERR: ${e.message}")
+            }
+            return 1
+        }
+    }
+    if as_json {
+        if !write_stdout_line(report.to_json()) { return 1 }
+    } else {
+        if !write_stdout_line(report.format_text()) { return 1 }
+    }
+    0
+}
+
+test "ledger splits session into five buckets and flags largest" {
+    provide { std.sys.MemFs } {
+        let log: Vec<str> = []
+        log.push("{\"rec\":\"r1\",\"tool\":\"inspect\",\"rev\":0,\"ms\":0.1,\"ok\":true,\"stale_render\":false,\"stale_export\":false,\"images\":0,\"args\":{\"topic\":\"curves\"},\"summary\":\"Scalpta-Pipe // Curves\",\"text\":\"Scalpta-Pipe // Curves: bezier(), sweep()\"}")
+        log.push("{\"rec\":\"r2\",\"tool\":\"eval\",\"rev\":0,\"ms\":0.4,\"ok\":false,\"stale_render\":false,\"stale_export\":false,\"images\":0,\"args\":{\"code\":\"p = box(1,1,1) | array(300, step=(2,0,0))\"},\"summary\":\"ERR: array count 300 exceeds limit (256)\",\"text\":\"ERR: array count 300 exceeds limit (256). Split into batches of 256 or use inst(proto, at=[...])\"}")
+        log.push("{\"rec\":\"r3\",\"tool\":\"eval\",\"rev\":1,\"ms\":2.1,\"ok\":true,\"stale_render\":false,\"stale_export\":false,\"images\":1,\"args\":{\"code\":\"p = box(4, 2, 0.4)\",\"out\":[\"part.glb\",\"preview.png\"]},\"summary\":\"OK [1.20ms] parts=1\",\"text\":\"OK [1.20ms] parts=1\\n- p: V=8 F=6 WT=ok NM=0 B=0 g=0 vol=3.200\\nOK exported 'part.glb' V=8 F=6 WT=ok NM=0 vol=3.200\\nOK rendered 512x512 quad preview 'preview.png' [2.00ms]\",\"telemetry\":{\"args_bytes\":58,\"code_bytes\":18,\"resp_text_bytes\":170,\"image_bytes\":12000,\"image_dims\":[[512,512]],\"is_retry\":true}}")
+        let log_s = std.text.join(log, "\n")
+        let rep = analyze_jsonl(log_s, LedgerOptions {})?
+        assert rep.records == 3
+        assert rep.errors == 1
+        assert rep.retries == 1
+        assert rep.inline_images == 1
+        assert rep.strict_verified
+        assert (rep.error_taxonomy.lookup("limit_hit") ?? 0) == 1
+        assert rep.buckets.skill_docs > DEFAULT_MCP_SCHEMA_TOKENS
+        assert rep.buckets.script_source > 0
+        assert rep.buckets.retries_after_errors > 0
+        assert rep.buckets.diagnostics_renders >= 350
+        assert rep.buckets.exports > 0
+        assert rep.buckets.skill_docs == 916
+        assert rep.buckets.script_source == 9
+        assert rep.buckets.retries_after_errors == 37
+        assert rep.buckets.diagnostics_renders == 380
+        assert rep.buckets.exports == 20
+        assert rep.total_direct_tokens == 1362
+        assert rep.estimated_cumulative_tokens == 4131
+        assert rep.cached_prefix_replay_tokens == 2769
+        assert rep.estimated_cached_effective_tokens == 1639
+        assert rep.largest_bucket_pct == 67.3
+        assert rep.total_direct_tokens == rep.buckets.skill_docs + rep.buckets.script_source + rep.buckets.retries_after_errors + rep.buckets.diagnostics_renders + rep.buckets.exports
+        assert rep.estimated_cached_effective_tokens < rep.estimated_cumulative_tokens
+        let txt = rep.format_text()
+        assert txt.contains("TOKEN LEDGER | calls=3 errors=1 retries=1 lint_fixes=0 images=1 strict_verified=PASS")
+        assert txt.contains("  skill_docs                 916 tok ( 67.3%)")
+        assert txt.contains("error_taxonomy: limit_hit=1")
+        assert txt.contains("tools: eval=2 inspect=1")
+        assert rep.largest_bucket == "skill_docs"
+        assert rep.tokens_per_verified_result == .Some(rep.total_direct_tokens)
+    }
+}
+
+test "ledger tracks lint fix turns and error taxonomy" {
+    provide { std.sys.MemFs } {
+        let log: Vec<str> = []
+        log.push("{\"rec\":\"r1\",\"tool\":\"eval\",\"rev\":1,\"ms\":1.0,\"ok\":true,\"stale_render\":false,\"stale_export\":false,\"images\":0,\"args\":{\"code\":\"a=box(2,2,2)\\nb=box(2,2,2,at=(0.5,0,0))\"},\"summary\":\"OK\",\"text\":\"OK [1.00ms] parts=2\\nlint[WARN|PART_INTERSECTION]: a<->b: clash\"}")
+        log.push("{\"rec\":\"r2\",\"tool\":\"eval\",\"rev\":2,\"ms\":1.0,\"ok\":true,\"stale_render\":false,\"stale_export\":false,\"images\":0,\"args\":{\"code\":\"b=box(2,2,2,at=(3,0,0))\"},\"summary\":\"OK\",\"text\":\"OK [1.00ms] parts=2\"}")
+        let rep = analyze_jsonl(std.text.join(log, "\n"), LedgerOptions {})?
+        assert rep.lint_fix_turns == 1
+        assert (rep.error_taxonomy.lookup("lint_fix") ?? 0) == 1
+        assert rep.buckets.retries_after_errors > 0
+    }
+}
+
+test "ledger non-strict or stale session is not verified" {
+    provide { std.sys.MemFs } {
+        let log = "{\"rec\":\"r1\",\"tool\":\"eval\",\"rev\":1,\"ms\":1.0,\"ok\":true,\"stale_render\":true,\"stale_export\":false,\"images\":0,\"args\":{\"code\":\"p = box(1,1,1)\",\"strict\":true},\"summary\":\"OK\",\"text\":\"OK [1.00ms] parts=1\\n- p: V=8 F=6 WT=ok NM=0 B=0\"}"
+        let rep = analyze_jsonl(log, LedgerOptions {})?
+        assert !rep.strict_verified
+        assert rep.tokens_per_verified_result == .None
+    }
+}
+
+test "ledger error classification and token estimates" {
+    assert classify_error("eval", "ERR: array count 300 exceeds limit (256)") == "limit_hit"
+    assert classify_error("eval", "invariant violation: non-manifold edge") == "strict_manifold"
+    assert classify_error("export", "failed writing file") == "export_error"
+    assert classify_error("print_export", "failed writing file") == "export_error"
+    assert classify_error("eval", "line 3: unknown keyword foo") == "syntax_error"
+    assert classify_error("tx", "boom") == "other_error"
+    assert estimate_text_tokens("") == 0
+    assert estimate_text_tokens("abcd") == 1
+    assert estimate_text_tokens("abcde") == 2
+    assert estimate_image_tokens(512, 512) == 350
+    assert estimate_image_tokens(0, 0) == 350
+    assert estimate_image_tokens(10, 10) == 85
+}
+
+test "ledger ingests host transcript doc reads and api usage" {
+    provide { std.sys.MemFs } {
+        let transcript: Vec<str> = []
+        transcript.push("{\"role\":\"assistant\",\"usage\":{\"prompt_tokens\":2400,\"completion_tokens\":120,\"cache_read_input_tokens\":1800},\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"Read\",\"input\":{\"file_path\":\"SKILL.md\"}}]}")
+        transcript.push("{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_1\",\"content\":\"# Scalpta Skill\\nUse inst() for large counts.\\n\"}]}")
+        transcript.push("{\"role\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":50}},\"tool_calls\":[{\"id\":\"call_2\",\"function\":{\"name\":\"Grep\",\"arguments\":\"{\\\"pattern\\\":\\\"box\\\"}\"}}]},\"content\":\"ok\"}")
+        transcript.push("{\"role\":\"tool\",\"tool_call_id\":\"call_2\",\"content\":\"box p = box(1,1,1)\"}")
+        std.sys.write_text("/host.jsonl", std.text.join(transcript, "\n"))?
+        let skill = "# Skill\nUse inst() for large counts.\n"
+        std.sys.write_text("/skill.md", skill)?
+        let opts = LedgerOptions {
+            skill_files: ["/skill.md"]
+            transcript_files: ["/host.jsonl"]
+        }
+        let log = "{\"tool\":\"inspect\",\"args\":{\"topic\":\"limits\"},\"text\":\"Limits: 200,000 faces\"}"
+        let rep = analyze_jsonl(log, opts)?
+        assert rep.records == 1
+        assert rep.servers.len() == 1 && rep.servers[0] == "sculta-mcp"
+        assert rep.skill_files.len() == 1 && rep.skill_files[0].tokens == estimate_text_tokens(skill)
+        assert rep.host_transcript.is_some()
+        let .Some(h) = rep.host_transcript else { return }
+        assert h.turns == 2
+        assert h.api_prompt_tokens == 2500
+        assert h.api_completion_tokens == 140
+        assert h.api_cached_tokens == 1850
+        assert h.doc_read_calls == 2
+        assert h.doc_read_tokens > 0
+        assert rep.buckets.skill_docs > rep.skill_files[0].tokens
+    }
+}
+
+test "ledger run json flags, stdin, and text output" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let log = "{\"tool\":\"eval\",\"ok\":true,\"args\":{\"code\":\"p = box(4, 2, 0.4)\"},\"text\":\"OK [1.20ms] parts=1\\n- p: V=8 F=6 WT=ok\",\"images\":1,\"telemetry\":{\"image_dims\":[[512,512]]}}\n"
+        std.sys.write_text("/session.jsonl", log)?
+        std.sys.write_text("/skill.md", "# Skill\n")?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["ledger", "--json", "--schema-tokens", "391", "--skill-file", "/skill.md", "--vision-tokens-per-image", "10", "/session.jsonl"]) == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"records\":1")
+        assert out.contains("\"strict_verified\":true")
+        assert out.contains("\"servers\":[\"sculta-mcp\"]")
+        assert out.contains("\"token_estimator\":\"utf8_bytes_div_4_plus_png_area_750\"")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text(log)
+        assert run(["ledger", "-", "--schema-tokens", "0"]) == 0
+        let txt = std.sys.Stdio.Capture.stdout_text()?
+        assert txt.contains("TOKEN LEDGER")
+        assert txt.contains("strict_verified=PASS")
+        assert txt.contains("skill_docs")
+        assert txt.contains("tools: eval=1")
+    }
+}
+
+test "ledger run rejects bad flags and bad json" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["ledger", "--bogus"]) == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown flag")
+        assert run(["ledger", "--schema-tokens", "abc"]) == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("invalid --schema-tokens")
+        assert run(["ledger", "/a", "/b"]) == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unexpected extra input file")
+        assert run(["ledger", "--skill-file"]) == 2
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.write_text("/bad.jsonl", "not json\n")?
+        assert run(["ledger", "--json", "/bad.jsonl"]) == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"ok\":false")
+        assert out.contains("invalid JSON on journal line 1")
+        assert run(["ledger", "/missing.jsonl"]) == 1
+    }
+}

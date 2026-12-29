@@ -26,6 +26,8 @@ pub struct ConvertOptions {
     pub smooth_deg: f64 = 35.0
     pub render_size: u64 = 512
     pub render_view: str = "quad"
+    pub voxel_res: u64 = 32
+    pub dialect: scalpta.lang.Dialect = .Pipe
 }
 
 pub fn infer_format(path: str) -> str {
@@ -50,14 +52,120 @@ pub fn infer_format(path: str) -> str {
     }
 }
 
-priv fn convert_up_axis(mut m: scalpta.mesh.PolyMesh, y_to_z: bool) {
-    for i in 0..m.verts.len() {
-        let v = m.verts[i]
-        if y_to_z {
-            m.verts[i] = scalpta.math.Vec3.new(v.x, -v.z, v.y)
-        } else {
-            m.verts[i] = scalpta.math.Vec3.new(v.x, v.z, -v.y)
+pub fn resolve_to_yup(to_up: str, fmt: str) -> bool {
+    let low = scalpta.units.to_ascii_lower(to_up.trim())
+    if low == "y" || low == "yup" || low == "y-up" || low == "y_up" { return true }
+    if low == "z" || low == "zup" || low == "z-up" || low == "z_up" { return false }
+    match scalpta.units.to_ascii_lower(fmt.trim()) {
+        "glb" | "gltf" | "usda" | "usdz" | "x3d" | "wrl" | "vrml" | "fbx" | "blend" => true
+        _ => false
+    }
+}
+
+pub fn resolve_from_up(from_up: str, file_yup: bool) -> bool {
+    let low = scalpta.units.to_ascii_lower(from_up.trim())
+    if low == "y" || low == "yup" || low == "y-up" || low == "y_up" { return true }
+    if low == "z" || low == "zup" || low == "z-up" || low == "z_up" { return false }
+    file_yup
+}
+
+priv fn named_from_imported(parts: Vec<scalpta.import.ImportedPart>) -> Vec<scalpta.convert_fmt.NamedMesh> {
+    let out: Vec<scalpta.convert_fmt.NamedMesh> = Vec.with_capacity(parts.len())
+    for p in parts {
+        out.push(scalpta.convert_fmt.NamedMesh { name: p.name.clone(), mesh: p.mesh })
+    }
+    out
+}
+
+priv fn obj_header_yup(raw: [u8]) -> bool {
+    let text = std.text.from_utf8_slice(raw) catch { _ => return false }
+    for line in text.lines() {
+        let low = scalpta.units.to_ascii_lower(line.trim())
+        if low.contains("up: y") { return true }
+        if low.contains("up: z") { return false }
+    }
+    false
+}
+
+priv fn load_raw_format(
+    fmt: str
+    raw: [u8]
+    extrude_depth: f64
+) -> scalpta.convert_fmt.RawImport fails { ConvertError } {
+    match fmt {
+        "glb" => {
+            let parts = scalpta.import.import_glb_parts(raw, .Meter, .Some(false)) catch {
+                e => fail ConvertError { message: e.message }
+            }
+            scalpta.convert_fmt.RawImport { parts: named_from_imported(parts), unit: .Some(.Meter), file_yup: true }
         }
+        "gltf" => scalpta.convert_fmt.read_gltf_raw(raw) catch {
+            e => fail ConvertError { message: e.message }
+        }
+        "obj" => {
+            let parts = scalpta.import.import_obj_parts(raw, .Some(false)) catch {
+                e => fail ConvertError { message: e.message }
+            }
+            scalpta.convert_fmt.RawImport { parts: named_from_imported(parts), unit: .None, file_yup: obj_header_yup(raw) }
+        }
+        "stl" => {
+            let m = scalpta.import.import_stl_bytes(raw) catch {
+                e => fail ConvertError { message: e.message }
+            }
+            scalpta.convert_fmt.RawImport { parts: [scalpta.convert_fmt.NamedMesh { name: "mesh", mesh: m }], unit: .None, file_yup: false }
+        }
+        "3mf" => scalpta.convert_fmt.read_3mf_raw(raw) catch {
+            e => fail ConvertError { message: e.message }
+        }
+        "ply" => {
+            let m = scalpta.import.import_ply_bytes(raw) catch {
+                e => fail ConvertError { message: e.message }
+            }
+            scalpta.convert_fmt.RawImport { parts: [scalpta.convert_fmt.NamedMesh { name: "mesh", mesh: m }], unit: .None, file_yup: false }
+        }
+        "off" => {
+            let m = scalpta.import.import_off_bytes(raw) catch {
+                e => fail ConvertError { message: e.message }
+            }
+            scalpta.convert_fmt.RawImport { parts: [scalpta.convert_fmt.NamedMesh { name: "mesh", mesh: m }], unit: .None, file_yup: false }
+        }
+        "usda" => scalpta.convert_fmt.read_usda_raw(raw) catch {
+            e => fail ConvertError { message: e.message }
+        }
+        "usdz" => scalpta.convert_fmt.read_usdz_raw(raw) catch {
+            e => fail ConvertError { message: e.message }
+        }
+        "dae" => scalpta.convert_fmt.read_dae_raw(raw) catch {
+            e => fail ConvertError { message: e.message }
+        }
+        "amf" => scalpta.convert_fmt.read_amf_raw(raw) catch {
+            e => fail ConvertError { message: e.message }
+        }
+        "x3d" => scalpta.convert_fmt.read_x3d_raw(raw) catch {
+            e => fail ConvertError { message: e.message }
+        }
+        "wrl" | "vrml" => scalpta.convert_fmt.read_wrl_raw(raw) catch {
+            e => fail ConvertError { message: e.message }
+        }
+        "vox" => scalpta.convert_fmt.read_vox_raw(raw) catch {
+            e => fail ConvertError { message: e.message }
+        }
+        "fbx" => scalpta.convert_fmt.read_fbx_raw(raw) catch {
+            e => fail ConvertError { message: e.message }
+        }
+        "dxf" => {
+            let m = scalpta.import.import_dxf_extrude(raw, extrude_depth) catch {
+                e => fail ConvertError { message: e.message }
+            }
+            scalpta.convert_fmt.RawImport { parts: [scalpta.convert_fmt.NamedMesh { name: "dxf_extrude", mesh: m }], unit: .None, file_yup: false }
+        }
+        "svg" => {
+            let m = scalpta.import.import_svg_extrude(raw, extrude_depth) catch {
+                e => fail ConvertError { message: e.message }
+            }
+            scalpta.convert_fmt.RawImport { parts: [scalpta.convert_fmt.NamedMesh { name: "svg_extrude", mesh: m }], unit: .None, file_yup: false }
+        }
+        _ => fail ConvertError { message: "unsupported import format '${fmt}'" }
     }
 }
 
@@ -70,51 +178,15 @@ pub fn import_by_format(
     extrude_depth: f64
 ) -> Vec<scalpta.import.ImportedPart> fails { ConvertError } {
     let fmt = scalpta.units.to_ascii_lower(fmt_in.trim())
-    match fmt {
-        "glb" => scalpta.import.import_glb_parts(raw, unit, yup_override) catch {
-            e => fail ConvertError { message: e.message }
-        }
-        "obj" => scalpta.import.import_obj_parts(raw, yup_override) catch {
-            e => fail ConvertError { message: e.message }
-        }
-        "stl" => {
-            let m = scalpta.import.import_stl_bytes(raw) catch {
-                e => fail ConvertError { message: e.message }
-            }
-            [scalpta.import.ImportedPart { name: "mesh", mesh: m }]
-        }
-        "3mf" => {
-            let m = scalpta.import.import_3mf_bytes(raw) catch {
-                e => fail ConvertError { message: e.message }
-            }
-            [scalpta.import.ImportedPart { name: "mesh", mesh: m }]
-        }
-        "ply" => {
-            let m = scalpta.import.import_ply_bytes(raw) catch {
-                e => fail ConvertError { message: e.message }
-            }
-            [scalpta.import.ImportedPart { name: "mesh", mesh: m }]
-        }
-        "off" => {
-            let m = scalpta.import.import_off_bytes(raw) catch {
-                e => fail ConvertError { message: e.message }
-            }
-            [scalpta.import.ImportedPart { name: "mesh", mesh: m }]
-        }
-        "dxf" => {
-            let m = scalpta.import.import_dxf_extrude(raw, extrude_depth) catch {
-                e => fail ConvertError { message: e.message }
-            }
-            [scalpta.import.ImportedPart { name: "dxf_extrude", mesh: m }]
-        }
-        "svg" => {
-            let m = scalpta.import.import_svg_extrude(raw, extrude_depth) catch {
-                e => fail ConvertError { message: e.message }
-            }
-            [scalpta.import.ImportedPart { name: "svg_extrude", mesh: m }]
-        }
-        _ => fail ConvertError { message: "unsupported import format '$fmt'" }
+    let loaded = load_raw_format(fmt, raw, extrude_depth)?
+    let converted = scalpta.convert_fmt.raw_apply_axis_and_unit(loaded, unit, yup_override) catch {
+        e => fail ConvertError { message: e.message }
     }
+    let out: Vec<scalpta.import.ImportedPart> = Vec.with_capacity(converted.len())
+    for p in converted {
+        out.push(scalpta.import.ImportedPart { name: p.name.clone(), mesh: p.mesh })
+    }
+    out
 }
 
 /// Export named parts to bytes in format `fmt`.
@@ -126,12 +198,12 @@ pub fn export_by_format(
     opts: ConvertOptions
 ) -> Vec<u8> fails { ConvertError } {
     let fmt = scalpta.units.to_ascii_lower(fmt_in.trim())
+    let to_yup = resolve_to_yup(opts.to_up, fmt)
     let work_meshes = meshes.clone()
-    if scalpta.units.to_ascii_lower(opts.to_up) == "y"
-        && fmt != "glb" && fmt != "gltf"
-    {
+    let handles_yup = fmt == "usda" || fmt == "usdz" || fmt == "dae" || fmt == "amf" || fmt == "x3d" || fmt == "wrl" || fmt == "vrml" || fmt == "glb" || fmt == "gltf"
+    if to_yup && !handles_yup {
         for i in 0..work_meshes.len() {
-            convert_up_axis(mut work_meshes[i], false)
+            scalpta.convert_fmt.zup_to_yup_mesh(mut work_meshes[i])
         }
     }
 
@@ -151,7 +223,27 @@ pub fn export_by_format(
         "ply" => scalpta.export.write_ply_bytes(work_meshes, opts.ascii)
         "off" => scalpta.export.write_off_bytes(work_meshes)
         "step" | "stp" => scalpta.export.write_step_bytes(names, work_meshes, unit)
-        "usda" => scalpta.export.write_usda_bytes(names, work_meshes, unit)
+        "usda" => scalpta.convert_fmt.write_usda_scene(names, meshes, unit, to_yup) catch {
+            e => fail ConvertError { message: e.message }
+        }
+        "usdz" => scalpta.convert_fmt.write_usdz_scene(names, meshes, unit, to_yup) catch {
+            e => fail ConvertError { message: e.message }
+        }
+        "dae" => scalpta.convert_fmt.write_dae_scene(names, meshes, unit, to_yup) catch {
+            e => fail ConvertError { message: e.message }
+        }
+        "amf" => scalpta.convert_fmt.write_amf_scene(names, meshes, unit, to_yup) catch {
+            e => fail ConvertError { message: e.message }
+        }
+        "x3d" => scalpta.convert_fmt.write_x3d_scene(names, meshes, to_yup) catch {
+            e => fail ConvertError { message: e.message }
+        }
+        "wrl" | "vrml" => scalpta.convert_fmt.write_wrl_scene(names, meshes, to_yup) catch {
+            e => fail ConvertError { message: e.message }
+        }
+        "vox" => scalpta.convert_fmt.write_vox_scene(names, work_meshes, opts.voxel_res) catch {
+            e => fail ConvertError { message: e.message }
+        }
         "dxf" => {
             if opts.section_z is .Some(z) {
                 let merged = merge_all(work_meshes)
@@ -178,7 +270,8 @@ pub fn export_by_format(
                 view: opts.render_view.clone()
             }
         )
-        _ => fail ConvertError { message: "unsupported export format '$fmt'" }
+        "fbx" | "blend" => fail ConvertError { message: ".${fmt} export requires an external Blender bridge (unsupported in pure Blood)" }
+        _ => fail ConvertError { message: "unsupported export format '${fmt}'" }
     }
 }
 
@@ -188,6 +281,53 @@ priv fn merge_all(meshes: Vec<scalpta.mesh.PolyMesh>) -> scalpta.mesh.PolyMesh {
     out
 }
 
+/// Convert a Scalpta/Sculpta script to bytes in `to_fmt` using the script dialect in opts.
+pub fn convert_script_bytes(
+    raw: [u8]
+    from_fmt: str
+    to_fmt: str
+    opts: ConvertOptions
+) -> Vec<u8> fails { ConvertError } {
+    let _ = from_fmt
+    let src = std.text.from_utf8_slice(raw) catch {
+        _ => fail ConvertError { message: "invalid UTF-8 in script" }
+    }
+    let sc = scalpta.scene.Scene.new()
+    sc.strict = false
+    let _ = scalpta.lang.eval_script(mut sc, opts.dialect, src, opts.from_unit) catch {
+        e => fail ConvertError { message: e.message }
+    }
+    let (names, meshes) = sc.export_parts()
+    if meshes.is_empty() {
+        fail ConvertError { message: "input produced no geometry" }
+    }
+    let out_opts = opts.clone()
+    match out_opts.pivot {
+        .Origin => { out_opts.pivot = sc.pivot_default }
+        _ => {}
+    }
+    if scalpta.math.abs_f64(out_opts.smooth_deg - 35.0) < 1e-12 {
+        out_opts.smooth_deg = sc.smooth_default
+    }
+    let source_unit = out_opts.from_unit ?? sc.unit
+    let target_unit = out_opts.to_unit ?? source_unit
+    let scale = source_unit.meters_per_unit() / target_unit.meters_per_unit()
+    for i in 0..meshes.len() {
+        if scalpta.math.abs_f64(scale - 1.0) > 1e-12 {
+            scalpta.convert_fmt.scale_mesh(mut meshes[i], scale)
+        }
+        if out_opts.repair {
+            scalpta.ops.repair_mesh(mut meshes[i], 0.0, true, true)
+        }
+    }
+    if out_opts.merge && meshes.len() > 1 {
+        let merged = merge_all(meshes)
+        export_by_format(to_fmt, [names[0].clone()], [merged], target_unit, out_opts)?
+    } else {
+        export_by_format(to_fmt, names, meshes, target_unit, out_opts)?
+    }
+}
+
 /// Full byte-to-byte conversion pipeline with optional unit scaling, repair, merge, and axis conversion.
 pub fn convert_bytes(
     raw: [u8]
@@ -195,36 +335,42 @@ pub fn convert_bytes(
     to_fmt: str
     opts: ConvertOptions
 ) -> Vec<u8> fails { ConvertError } {
-    let in_unit = opts.from_unit ?? .Meter
-    let out_unit = opts.to_unit ?? in_unit
-    let yup_ov: Option<bool> = match scalpta.units.to_ascii_lower(opts.from_up) {
-        "y" => .Some(true)
-        "z" => .Some(false)
-        _ => .None
+    let fmt_in = scalpta.units.to_ascii_lower(from_fmt.trim())
+    if fmt_in == "scalpta" || fmt_in == "sculta" {
+        return convert_script_bytes(raw, fmt_in, to_fmt, opts)?
     }
-
-    let parts = import_by_format(from_fmt, raw, in_unit, yup_ov, opts.extrude_depth)?
-    let scale = in_unit.meters_per_unit() / out_unit.meters_per_unit()
-
-    let names: Vec<str> = []
-    let meshes: Vec<scalpta.mesh.PolyMesh> = []
-    for p in parts {
-        let m = p.mesh.clone()
+    let loaded = load_raw_format(fmt_in, raw, opts.extrude_depth)?
+    let (source_unit, target_unit) = match (opts.from_unit, opts.to_unit, loaded.unit) {
+        (.Some(src), .Some(dst), _) => (src, dst),
+        (.Some(src), .None, _) => (src, src),
+        (.None, .Some(dst), .Some(file_u)) => (file_u, dst),
+        (.None, .Some(dst), .None) => (dst, dst),
+        (.None, .None, .Some(file_u)) => (file_u, file_u),
+        (.None, .None, .None) => (scalpta.units.Unit.Meter, scalpta.units.Unit.Meter)
+    }
+    let convert_y = resolve_from_up(opts.from_up, loaded.file_yup)
+    let scale = source_unit.meters_per_unit() / target_unit.meters_per_unit()
+    let names: Vec<str> = Vec.with_capacity(loaded.parts.len())
+    let meshes: Vec<scalpta.mesh.PolyMesh> = Vec.with_capacity(loaded.parts.len())
+    for p in loaded.parts {
+        let nm = p.name.clone()
+        let mesh = p.mesh
+        if convert_y { scalpta.convert_fmt.yup_to_zup_mesh(mut mesh) }
         if scalpta.math.abs_f64(scale - 1.0) > 1e-12 {
-            m.scale_xyz(scale, scale, scale)
+            scalpta.convert_fmt.scale_mesh(mut mesh, scale)
         }
         if opts.repair {
-            scalpta.ops.repair_mesh(mut m, 0.0, true, true)
+            scalpta.ops.repair_mesh(mut mesh, 0.0, true, true)
         }
-        names.push(p.name.clone())
-        meshes.push(move m)
+        names.push(nm)
+        meshes.push(move mesh)
     }
 
     if opts.merge && meshes.len() > 1 {
         let merged = merge_all(meshes)
-        export_by_format(to_fmt, ["merged"], [merged], out_unit, opts)?
+        export_by_format(to_fmt, ["merged"], [merged], target_unit, opts)?
     } else {
-        export_by_format(to_fmt, names, meshes, out_unit, opts)?
+        export_by_format(to_fmt, names, meshes, target_unit, opts)?
     }
 }
 
@@ -240,4 +386,361 @@ test "convert stl to glb and png with unit scaling" {
     assert glb.len() > 100 && glb[0] == 'g'
     let png = convert_bytes(stl.view_of(), "stl", "png", opts)?
     assert png.len() > 100 && png[1] == 'P'
+}
+
+test "native format matrix round-trips geometry and units" {
+    let b = scalpta.primitives.make_box(2.0, 4.0, 6.0)
+    let fmts = ["usda", "usdz", "dae", "amf", "x3d", "wrl", "vox", "gltf", "3mf", "stl"]
+    let opts = ConvertOptions { render_size: 64 }
+    for fmt in fmts {
+        let blobs = export_by_format(fmt, ["box"], [b.clone()], .Meter, opts)?
+        let back = convert_bytes(blobs.view_of(), fmt, "stl", opts)?
+        let m = scalpta.import.import_stl_bytes(back.view_of())?
+        let inv = scalpta.invariants.compute(m)
+        assert inv.watertight
+        if fmt != "vox" {
+            assert scalpta.math.abs_f64(inv.volume - 48.0) < 0.05
+        } else {
+            assert inv.volume > 20.0
+        }
+    }
+    let mf = export_by_format("3mf", ["box"], [b.clone()], .Millimeter, opts)?
+    let unpacked = scalpta.import.import_3mf_parts(mf.view_of())?
+    assert unpacked.0 == .Millimeter
+    assert unpacked.1.len() == 1
+}
+
+test "compact script conversion preserves parts and dialect" {
+    let src = "units mm\nnew base box 10 20 5\nnew pin box 2 2 8\n"
+    let png_opts = ConvertOptions { dialect: .Compact, merge: false }
+    let glb = convert_bytes(src, "scalpta", "glb", png_opts)?
+    assert glb.len() > 100 && glb[0] == 'g'
+    let merged_opts = ConvertOptions { dialect: .Compact, merge: true }
+    let stl = convert_bytes(src, "scalpta", "stl", merged_opts)?
+    assert stl.len() > 84
+}
+
+test "unit scaling matches intrinsic formats" {
+    let mm_box = scalpta.primitives.make_box(40.0, 30.0, 10.0)
+    let mf_bytes = scalpta.export.write_3mf_bytes(["box"], [mm_box.clone()], .Millimeter)
+    let opts = ConvertOptions {}
+    let glb = convert_bytes(mf_bytes.view_of(), "3mf", "glb", opts)?
+    let glb_parts = scalpta.import.import_glb_parts(glb.view_of(), .Meter, .None)?
+    let gi = scalpta.invariants.compute(glb_parts[0].mesh)
+    assert scalpta.math.abs_f64(gi.size.x - 0.04) < 1e-5
+    assert scalpta.math.abs_f64(gi.size.y - 0.03) < 1e-5
+    assert scalpta.math.abs_f64(gi.size.z - 0.01) < 1e-5
+
+    let mm_opts = ConvertOptions { to_unit: .Some(.Millimeter) }
+    let mf_back = convert_bytes(glb.view_of(), "glb", "3mf", mm_opts)?
+    let (u, parts) = scalpta.import.import_3mf_parts(mf_back.view_of())?
+    assert u == .Millimeter
+    let mi = scalpta.invariants.compute(parts[0].mesh)
+    assert scalpta.math.abs_f64(mi.size.x - 40.0) < 1e-3
+    assert scalpta.math.abs_f64(mi.size.y - 30.0) < 1e-3
+    assert scalpta.math.abs_f64(mi.size.z - 10.0) < 1e-3
+
+    let cube = scalpta.primitives.make_box(1.0, 1.0, 1.0)
+    let stl_in = scalpta.export.write_stl_binary([cube])
+    let in_mm = ConvertOptions { from_unit: .Some(.Inch), to_unit: .Some(.Millimeter) }
+    let stl_mm = convert_bytes(stl_in.view_of(), "stl", "stl", in_mm)?
+    let sm = scalpta.import.import_stl_bytes(stl_mm.view_of())?
+    let si = scalpta.invariants.compute(sm)
+    assert scalpta.math.abs_f64(si.size.x - 25.4) < 1e-3
+
+    let tag_only = ConvertOptions { to_unit: .Some(.Millimeter) }
+    let mf_tagged = convert_bytes(stl_mm.view_of(), "stl", "3mf", tag_only)?
+    let (ut, pt) = scalpta.import.import_3mf_parts(mf_tagged.view_of())?
+    assert ut == .Millimeter
+    let ti = scalpta.invariants.compute(pt[0].mesh)
+    assert scalpta.math.abs_f64(ti.size.x - 25.4) < 1e-3
+}
+
+test "axis conversion and multipart fidelity" {
+    let boxz = scalpta.primitives.make_box(2.0, 4.0, 6.0)
+    let obj = scalpta.convert_fmt.write_wrl_scene(["box"], [boxz.clone()], false)?
+    let _ = obj
+    let mf = scalpta.export.write_3mf_bytes(["base"], [boxz.clone()], .Millimeter)
+    let _ = mf
+    let obj_z = scalpta.export.write_obj_bytes(["box"], [boxz.clone()])
+    let to_y = ConvertOptions { to_up: "y" }
+    let obj_y = convert_bytes(obj_z.view_of(), "obj", "obj", to_y)?
+    let raw_y = scalpta.import.import_obj_parts(obj_y.view_of(), .Some(false))?
+    let iy = scalpta.invariants.compute(raw_y[0].mesh)
+    assert scalpta.math.abs_f64(iy.size.x - 2.0) < 1e-4
+    assert scalpta.math.abs_f64(iy.size.y - 6.0) < 1e-4
+    assert scalpta.math.abs_f64(iy.size.z - 4.0) < 1e-4
+    let from_y = ConvertOptions { from_up: "y" }
+    let stl_back = convert_bytes(obj_y.view_of(), "obj", "stl", from_y)?
+    let ib = scalpta.invariants.compute(scalpta.import.import_stl_bytes(stl_back.view_of())?)
+    assert scalpta.math.abs_f64(ib.size.x - 2.0) < 1e-4
+    assert scalpta.math.abs_f64(ib.size.y - 4.0) < 1e-4
+    assert scalpta.math.abs_f64(ib.size.z - 6.0) < 1e-4
+
+    let scene_mf = scalpta.export.write_3mf_bytes(["base", "pin"], [boxz.clone(), scalpta.primitives.make_box(1.0, 1.0, 1.0)], .Millimeter)
+    let scene_obj = convert_bytes(scene_mf.view_of(), "3mf", "obj", ConvertOptions {})?
+    let op = scalpta.import.import_obj_parts(scene_obj.view_of(), .None)?
+    assert op.len() == 2 && op[0].name == "base" && op[1].name == "pin"
+}
+
+test "script conversion pipe and compact fidelity" {
+    let pipe_src = """
+    units("mm")
+    base = box(10, 20, 5)
+    pin = box(2, 2, 8) | move(0, 0, 5)
+    """
+    let mf = convert_bytes(pipe_src, "scalpta", "3mf", ConvertOptions {})?
+    let (u, parts) = scalpta.import.import_3mf_parts(mf.view_of())?
+    assert u == .Millimeter
+    assert parts.len() == 2
+    assert parts[0].name == "base" && parts[1].name == "pin"
+    let inv = scalpta.invariants.compute(parts[0].mesh)
+    assert scalpta.math.abs_f64(inv.size.x - 10.0) < 1e-6
+    let compact_src = "units mm\nnew base box 10 20 5\nnew pin box 2 2 8\n"
+    let mf2 = convert_bytes(compact_src, "scalpta", "usdz", ConvertOptions { dialect: .Compact })?
+    let usdz_back = convert_bytes(mf2.view_of(), "usdz", "stl", ConvertOptions {})?
+    let ui = scalpta.invariants.compute(scalpta.import.import_stl_bytes(usdz_back.view_of())?)
+    assert scalpta.math.abs_f64(ui.size.x - 10.0) < 1e-3
+    assert scalpta.math.abs_f64(ui.size.y - 20.0) < 1e-3
+}
+
+test "fbx ascii import and conversion" {
+    let ascii_fbx = r#"; FBX 7.4.0 project file
+Objects:  {
+    Geometry: 1001, "Geometry::Tet", "Mesh" {
+        Vertices: *12 {
+            a: 0,0,0, 2,0,0, 0,2,0, 0,0,2
+        }
+        PolygonVertexIndex: *12 {
+            a: 0,2,-2, 0,1,-4, 1,2,-4, 0,3,-3
+        }
+    }
+}
+"#
+    let parts = scalpta.import.import_fbx_parts(ascii_fbx, .Centimeter, .None)?
+    assert parts.len() == 1
+    assert parts[0].name == "Tet"
+    let inv = scalpta.invariants.compute(parts[0].mesh)
+    assert inv.watertight
+    assert scalpta.math.abs_f64(inv.volume - 8.0 / 6.0) < 1e-4
+    let glb = convert_bytes(ascii_fbx, "fbx", "glb", ConvertOptions {})?
+    assert glb.len() > 100 && glb[0] == 'g'
+}
+
+test "usdz 64-byte alignment and usda xforms" {
+    let b = scalpta.primitives.make_box(2.0, 3.0, 4.0)
+    let usdz = export_by_format("usdz", ["box"], [b], .Millimeter, ConvertOptions {})?
+    assert usdz[0] == 'P' && usdz[1] == 'K' && usdz[2] == 3 && usdz[3] == 4
+    let method = usdz[8].to_u16() | (usdz[9].to_u16() << 8)
+    assert method == 0
+    let name_len = usdz[26].to_u16() | (usdz[27].to_u16() << 8)
+    let extra_len = usdz[28].to_u16() | (usdz[29].to_u16() << 8)
+    assert (30 + name_len.to_u64() + extra_len.to_u64()) % 64 == 0
+    let parts = scalpta.import.import_usdz_parts(usdz.view_of(), .Millimeter, .None)?
+    assert parts.len() == 1
+    assert scalpta.invariants.compute(parts[0].mesh).watertight
+
+    let usda = r#"#usda 1.0
+(
+    upAxis = "Y"
+    metersPerUnit = 0.001
+)
+def Xform "Root" {
+    matrix4d xformOp:transform = ( (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (10, 20, 30, 1) )
+    def Mesh "Tet" {
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)]
+        int[] faceVertexCounts = [3, 3, 3, 3]
+        int[] faceVertexIndices = [0, 2, 1, 0, 1, 3, 1, 2, 3, 0, 3, 2]
+    }
+}
+"#
+    let sp = scalpta.import.import_usda_parts(usda, .Millimeter, .None)?
+    assert sp.len() == 1 && sp[0].name == "Tet"
+    let si = scalpta.invariants.compute(sp[0].mesh)
+    assert si.watertight
+    assert scalpta.math.abs_f64(si.volume - 1.0 / 6.0) < 1e-5
+
+    let usda2 = r#"#usda 1.0
+(
+    upAxis = "Z"
+    metersPerUnit = 1.0
+)
+def Xform "Rig" {
+    float3 xformOp:translate = (10, 0, 0)
+    float xformOp:rotateX = 90
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateX"]
+    def Mesh "ParentBox" {
+        point3f[] points = [(0,0,0), (2,0,0), (2,4,0), (0,4,0), (0,0,1), (2,0,1), (2,4,1), (0,4,1)]
+        int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+        int[] faceVertexIndices = [0,3,2,1, 4,5,6,7, 0,1,5,4, 1,2,6,5, 2,3,7,6, 3,0,4,7]
+    }
+}
+"#
+    let p2 = scalpta.import.import_usda_parts(usda2, .Meter, .None)?
+    let i2 = scalpta.invariants.compute(p2[0].mesh)
+    assert scalpta.math.abs_f64(i2.size.x - 2.0) < 1e-3
+    assert scalpta.math.abs_f64(i2.size.y - 1.0) < 1e-3
+    assert scalpta.math.abs_f64(i2.size.z - 4.0) < 1e-3
+}
+
+test "wrl group, dae material, amf material, x3d name" {
+    let wrl = r#"#VRML V2.0 utf8
+Group {
+  children [
+    DEF RedTet Shape {
+      appearance Appearance {
+        material Material { diffuseColor 0.9 0.1 0.2 transparency 0.0 }
+      }
+      geometry IndexedFaceSet {
+        coord Coordinate { point [ 0 0 0, 2 0 0, 0 2 0, 0 0 2 ] }
+        coordIndex [ 0 2 1 -1, 0 1 3 -1, 1 2 3 -1, 0 3 2 -1 ]
+      }
+    }
+  ]
+}
+"#
+    let wp = scalpta.import.import_wrl_parts(wrl, .Meter, .None)?
+    assert wp.len() == 1 && wp[0].name == "RedTet"
+    assert wp[0].mesh.materials.len() > 0
+    assert scalpta.math.abs_f64(wp[0].mesh.materials[0].r - 0.9) < 1e-3
+    assert scalpta.invariants.compute(wp[0].mesh).watertight
+
+    let green = scalpta.primitives.make_box(2.0, 2.0, 2.0)
+    green.materials[0] = scalpta.mesh.Material { name: "emerald", r: 0.1, g: 0.85, b: 0.3 }
+    let dae = export_by_format("dae", ["box"], [green], .Meter, ConvertOptions {})?
+    let dp = scalpta.import.import_dae_parts(dae.view_of(), .Meter, .None)?
+    assert dp.len() == 1
+    assert dp[0].mesh.materials.len() > 0
+    assert scalpta.math.abs_f64(dp[0].mesh.materials[0].g - 0.85) < 1e-3
+
+    let amf = r#"<?xml version="1.0" encoding="UTF-8"?>
+<amf unit="millimeter">
+  <material id="7">
+    <color><r>0.8</r><g>0.2</g><b>0.9</b><a>1.0</a></color>
+  </material>
+  <object id="1">
+    <metadata type="name">PurpleTet</metadata>
+    <mesh>
+      <vertices>
+        <vertex><coordinates><x>0</x><y>0</y><z>0</z></coordinates></vertex>
+        <vertex><coordinates><x>2</x><y>0</y><z>0</z></coordinates></vertex>
+        <vertex><coordinates><x>0</x><y>2</y><z>0</z></coordinates></vertex>
+        <vertex><coordinates><x>0</x><y>0</y><z>2</z></coordinates></vertex>
+      </vertices>
+      <volume materialid="7">
+        <triangle><v1>0</v1><v2>2</v2><v3>1</v3></triangle>
+        <triangle><v1>0</v1><v2>1</v2><v3>3</v3></triangle>
+        <triangle><v1>1</v1><v2>2</v2><v3>3</v3></triangle>
+        <triangle><v1>0</v1><v2>3</v2><v3>2</v3></triangle>
+      </volume>
+    </mesh>
+  </object>
+</amf>"#
+    let ap = scalpta.import.import_amf_parts(amf, .Millimeter, .None)?
+    assert ap.len() == 1 && ap[0].name == "PurpleTet"
+    assert ap[0].mesh.materials.len() > 0
+    assert scalpta.math.abs_f64(ap[0].mesh.materials[0].r - 0.8) < 1e-3
+    assert scalpta.math.abs_f64(ap[0].mesh.materials[0].b - 0.9) < 1e-3
+
+    let x3d = r#"<X3D><Scene>
+      <Shape DEF="BracketShape">
+        <IndexedFaceSet coordIndex="0 2 1 -1 0 1 3 -1 1 2 3 -1 0 3 2 -1">
+          <Coordinate point="0 0 0 1 0 0 0 1 0 0 0 1"/>
+        </IndexedFaceSet>
+      </Shape>
+    </Scene></X3D>"#
+    let xp = scalpta.import.import_x3d_parts(x3d, .Meter, .None)?
+    assert xp.len() == 1 && xp[0].name == "BracketShape"
+}
+
+test "threemf components transforms materials and mirrored winding" {
+    let model = r##"<?xml version="1.0" encoding="UTF-8"?>
+<model unit="inch" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+<resources>
+<basematerials id="10"><base name="brass" displaycolor="#D4AF37"/></basematerials>
+<object id="1" name="tet" pid="10" pindex="0" type="model"><mesh><vertices>
+<vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/><vertex x="0" y="0" z="1"/>
+</vertices><triangles>
+<triangle v1="0" v2="2" v3="1"/><triangle v1="0" v2="1" v3="3"/><triangle v1="1" v2="2" v3="3"/><triangle v1="0" v2="3" v3="2"/>
+</triangles></mesh></object>
+<object id="2" name="mirrored_pair" type="model"><components>
+<component objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>
+<component objectid="1" transform="-1 0 0 0 1 0 0 0 1 5 0 0"/>
+</components></object>
+</resources><build><item objectid="2"/></build></model>"##
+    let entries: Vec<(str, Vec<u8>)> = [("3D/3dmodel.model", std.bytes.of_str(model))]
+    let zip = scalpta.convert_fmt.write_zip_stored(entries)
+    let (u, parts) = scalpta.import.import_3mf_parts(zip.view_of())?
+    assert u == .Inch
+    assert parts.len() == 1 && parts[0].name == "mirrored_pair"
+    let inv = scalpta.invariants.compute(parts[0].mesh)
+    assert inv.watertight
+    assert scalpta.math.abs_f64(inv.volume - 2.0 / 6.0) < 1e-5
+    assert parts[0].mesh.materials.len() == 1
+    assert parts[0].mesh.materials[0].name == "brass"
+}
+
+test "fbx preration and material connections" {
+    let fbx = r#"; FBX 7.4.0 project file
+GlobalSettings:  {
+    Properties70:  {
+        P: "UnitScaleFactor", "double", "Number", "", 100.0
+        P: "UpAxis", "int", "Integer", "", 2
+    }
+}
+Objects:  {
+    Geometry: 1001, "Geometry::BoxGeo", "Mesh" {
+        Vertices: *24 {
+            a: 0,0,0, 2,0,0, 2,4,0, 0,4,0, 0,0,1, 2,0,1, 2,4,1, 0,4,1
+        }
+        PolygonVertexIndex: *24 {
+            a: 0,3,2,-2, 4,5,6,-8, 0,1,5,-5, 1,2,6,-6, 2,3,7,-7, 3,0,4,-8
+        }
+    }
+    Model: 2001, "Model::RotatedBox", "Mesh" {
+        Properties70:  {
+            P: "PreRotation", "Vector3D", "Vector", "", 90, 0, 0
+        }
+    }
+    Material: 3001, "Material::Copper", "" {
+        Properties70:  {
+            P: "DiffuseColor", "Color", "", "A", 0.72, 0.45, 0.20
+        }
+    }
+}
+Connections:  {
+    C: "OO", 1001, 2001
+    C: "OO", 3001, 2001
+}
+"#
+    let parts = scalpta.import.import_fbx_parts(fbx, .Meter, .None)?
+    assert parts.len() == 1 && parts[0].name == "RotatedBox"
+    assert parts[0].mesh.materials.len() > 0
+    assert scalpta.math.abs_f64(parts[0].mesh.materials[0].r - 0.72) < 1e-3
+    let inv = scalpta.invariants.compute(parts[0].mesh)
+    assert inv.watertight
+    assert scalpta.math.abs_f64(inv.size.x - 2.0) < 1e-3
+    assert scalpta.math.abs_f64(inv.size.y - 1.0) < 1e-3
+    assert scalpta.math.abs_f64(inv.size.z - 4.0) < 1e-3
+}
+
+test "dxf bulge and svg path arc transform" {
+    let dxf_slot = "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n10\n0\n20\n0\n10\n10\n20\n0\n42\n1.0\n10\n10\n20\n4\n10\n0\n20\n4\n42\n1.0\n0\nENDSEC\n0\nEOF\n"
+    let ext = ConvertOptions { extrude_depth: 2.0 }
+    let slot_glb = convert_bytes(dxf_slot, "dxf", "glb", ext)?
+    let slot_inv = scalpta.invariants.compute(scalpta.import.import_glb_parts(slot_glb.view_of(), .Meter, .None)?[0].mesh)
+    assert slot_inv.watertight
+    let expected_slot = (40.0 + scalpta.math.PI * 4.0) * 2.0
+    assert scalpta.math.abs_f64(slot_inv.volume - expected_slot) < 1.5
+
+    let svg_arc = r#"<svg xmlns="http://www.w3.org/2000/svg">
+        <g transform="translate(5, 5) scale(2)">
+            <path d="M 0 0 L 10 0 A 2 2 0 0 1 10 4 L 0 4 A 2 2 0 0 1 0 0 Z"/>
+        </g>
+    </svg>"#
+    let arc_glb = convert_bytes(svg_arc, "svg", "glb", ext)?
+    let arc_inv = scalpta.invariants.compute(scalpta.import.import_glb_parts(arc_glb.view_of(), .Meter, .None)?[0].mesh)
+    assert arc_inv.watertight
+    let expected_arc = (40.0 + scalpta.math.PI * 4.0) * 4.0 * 2.0
+    assert scalpta.math.abs_f64(arc_inv.volume - expected_arc) < 4.0
 }

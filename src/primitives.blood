@@ -6,6 +6,32 @@ namespace scalpta.primitives
 
 // Strictly watertight double-precision 3D solid primitives with semantic face tags.
 
+/// Hard upper segment cap when refining circular primitives for a geometric chord error budget.
+pub const MAX_CHORD_SEGS: u64 = 1024
+
+/// Minimum circular segment count so the radial sagitta `R * (1 - cos(pi / N))` is at most
+/// `chord_tol`, respecting `requested` as a floor and `max_segs` as a hard upper bound.
+/// Returns `(segs_to_use, capped)`.
+pub fn segs_for_chord_tol(radius: f64, chord_tol: f64, requested: u64, max_segs: u64) -> (u64, bool) {
+    let req_clamped = if requested < 3 { 3 } else if requested > max_segs { max_segs } else { requested }
+    if !std.f64.is_finite(radius) || !std.f64.is_finite(chord_tol) || radius <= 1e-12 || chord_tol <= 0.0 {
+        return (req_clamped, false)
+    }
+    if chord_tol >= radius {
+        return (req_clamped, false)
+    }
+    let cos_half = scalpta.math.clamp_f64(1.0 - chord_tol / radius, -1.0, 1.0 - 1e-15)
+    let half_ang = std.f64.acos(cos_half)
+    if half_ang <= 1e-12 {
+        return (max_segs, true)
+    }
+    let n_req = std.f64.ceil(scalpta.math.PI / half_ang).to_u64()
+    let capped = n_req > max_segs
+    let raw = if n_req > requested { n_req } else { requested }
+    let segs = if raw < 3 { 3 } else if raw > max_segs { max_segs } else { raw }
+    (segs, capped)
+}
+
 pub fn make_box(sx: f64, sy: f64, sz: f64) -> scalpta.mesh.PolyMesh {
     let hx = scalpta.math.abs_f64(sx) * 0.5
     let hy = scalpta.math.abs_f64(sy) * 0.5
@@ -29,7 +55,7 @@ pub fn make_box(sx: f64, sy: f64, sz: f64) -> scalpta.mesh.PolyMesh {
 }
 
 pub fn make_cyl(r: f64, h: f64, segs_in: u64, axis: u8) -> scalpta.mesh.PolyMesh {
-    let segs = if segs_in < 3 { 32 } else if segs_in > 256 { 256 } else { segs_in }
+    let segs = if segs_in < 3 { 32 } else if segs_in > MAX_CHORD_SEGS { MAX_CHORD_SEGS } else { segs_in }
     let rad = scalpta.math.abs_f64(r)
     let hh = scalpta.math.abs_f64(h) * 0.5
     let m = scalpta.mesh.PolyMesh.with_capacity(segs * 2, segs + 2)
@@ -62,7 +88,7 @@ pub fn make_cyl(r: f64, h: f64, segs_in: u64, axis: u8) -> scalpta.mesh.PolyMesh
 }
 
 pub fn make_cone(r0_in: f64, r1_in: f64, h: f64, segs_in: u64) -> scalpta.mesh.PolyMesh {
-    let segs = if segs_in < 3 { 32 } else if segs_in > 256 { 256 } else { segs_in }
+    let segs = if segs_in < 3 { 32 } else if segs_in > MAX_CHORD_SEGS { MAX_CHORD_SEGS } else { segs_in }
     let r0 = scalpta.math.max_f64(0.0, r0_in)
     let r1 = scalpta.math.max_f64(0.0, r1_in)
     let hh = scalpta.math.abs_f64(h) * 0.5
@@ -122,12 +148,12 @@ pub fn make_cone(r0_in: f64, r1_in: f64, h: f64, segs_in: u64) -> scalpta.mesh.P
 }
 
 pub fn make_sphere(r: f64, segs_in: u64, rings_in: u64) -> scalpta.mesh.PolyMesh {
-    let segs = if segs_in < 3 { 32 } else if segs_in > 128 { 128 } else { segs_in }
+    let segs = if segs_in < 3 { 32 } else if segs_in > MAX_CHORD_SEGS { MAX_CHORD_SEGS } else { segs_in }
     let rings = if rings_in < 3 {
         let def_r = segs / 2
         if def_r < 12 { 12 } else { def_r }
-    } else if rings_in > 64 {
-        64
+    } else if rings_in > MAX_CHORD_SEGS / 2 {
+        MAX_CHORD_SEGS / 2
     } else {
         rings_in
     }
@@ -240,12 +266,12 @@ priv fn ico_midpoint(
 }
 
 pub fn make_torus(major_r: f64, minor_r: f64, segs_in: u64, rings_in: u64) -> scalpta.mesh.PolyMesh {
-    let segs = if segs_in < 3 { 32 } else if segs_in > 128 { 128 } else { segs_in }
+    let segs = if segs_in < 3 { 32 } else if segs_in > MAX_CHORD_SEGS { MAX_CHORD_SEGS } else { segs_in }
     let rings = if rings_in < 3 {
         let def_r = segs / 2
         if def_r < 12 { 12 } else { def_r }
-    } else if rings_in > 64 {
-        64
+    } else if rings_in > MAX_CHORD_SEGS / 2 {
+        MAX_CHORD_SEGS / 2
     } else {
         rings_in
     }
@@ -280,7 +306,7 @@ pub fn make_torus(major_r: f64, minor_r: f64, segs_in: u64, rings_in: u64) -> sc
 }
 
 pub fn make_pipe(ro_in: f64, ri_in: f64, h: f64, segs_in: u64) -> scalpta.mesh.PolyMesh {
-    let segs = if segs_in < 3 { 32 } else if segs_in > 128 { 128 } else { segs_in }
+    let segs = if segs_in < 3 { 32 } else if segs_in > MAX_CHORD_SEGS { MAX_CHORD_SEGS } else { segs_in }
     let ro = scalpta.math.max_f64(ro_in, ri_in)
     let ri = scalpta.math.min_f64(ro_in, ri_in)
     if ri <= 1e-12 {
@@ -317,7 +343,7 @@ pub fn make_pipe(ro_in: f64, ri_in: f64, h: f64, segs_in: u64) -> scalpta.mesh.P
 /// Lathe a 2D (r, z) profile around the Z axis.
 /// If first == last, forms a closed hollow ring/bowl; otherwise closes endpoints to r = 0.
 pub fn make_revolve(profile_in: Vec<scalpta.math.Vec2>, segs_in: u64) -> scalpta.mesh.PolyMesh {
-    let segs = if segs_in < 3 { 32 } else if segs_in > 128 { 128 } else { segs_in }
+    let segs = if segs_in < 3 { 32 } else if segs_in > MAX_CHORD_SEGS { MAX_CHORD_SEGS } else { segs_in }
     let m = scalpta.mesh.PolyMesh.new()
     if profile_in.len() < 2 { return m }
 
@@ -677,6 +703,19 @@ pub fn make_arc_tube(
 
 /// Involute spur gear extruded to height `h` (centered at Z=0) with optional circular bore.
 pub fn make_gear(teeth_in: u64, module: f64, h: f64, pressure_deg: f64, bore: f64) -> scalpta.mesh.PolyMesh {
+    make_gear_ex(teeth_in, module, h, pressure_deg, bore, 0.0, 0)
+}
+
+/// Involute spur or helical gear (helix angle in degrees, twisted about Z across the height).
+pub fn make_gear_ex(
+    teeth_in: u64,
+    module: f64,
+    h: f64,
+    pressure_deg: f64,
+    bore: f64,
+    helix_deg: f64,
+    _helix_steps: u64
+) -> scalpta.mesh.PolyMesh {
     let z = if teeth_in < 4 { 12 } else { teeth_in }
     let m = scalpta.math.abs_f64(module)
     let alpha = scalpta.math.deg_to_rad(scalpta.math.clamp_f64(pressure_deg, 10.0, 35.0))
@@ -726,8 +765,134 @@ pub fn make_gear(teeth_in: u64, module: f64, h: f64, pressure_deg: f64, bore: f6
         let bcirc = scalpta.sketch2d.circle2d(bore, 0.0, 0.0, 32)
         holes.push(bcirc.loops[0].clone())
     }
-    let hh = scalpta.math.abs_f64(h) * 0.5
-    make_extrude2d(pts, -hh, hh, holes)
+    let height = scalpta.math.abs_f64(h)
+    let hh = height * 0.5
+    let m_out = make_extrude2d(pts, -hh, hh, holes)
+    if scalpta.math.abs_f64(helix_deg) > 1e-9 && height > 1e-12 && r_pitch > 1e-12 {
+        let total_twist = height * std.f64.tan(scalpta.math.deg_to_rad(helix_deg)) / r_pitch
+        for i in 0..m_out.verts.len() {
+            let v = m_out.verts[i]
+            let ang = total_twist * (v.z / height)
+            let (sn, cs) = std.f64.sin_cos(ang)
+            m_out.verts[i] = scalpta.math.Vec3.new(v.x * cs - v.y * sn, v.x * sn + v.y * cs, v.z)
+        }
+    }
+    m_out
+}
+
+priv fn gear_inv_at_r(r: f64, rb: f64) -> f64 {
+    if r <= rb {
+        0.0
+    } else {
+        let phi = std.f64.acos(scalpta.math.clamp_f64(rb / r, -1.0, 1.0))
+        std.f64.tan(phi) - phi
+    }
+}
+
+/// Internal ring gear with inward-facing involute teeth and tip clearance.
+pub fn make_gear_internal(
+    teeth_in: u64,
+    module: f64,
+    height: f64,
+    pressure_deg: f64,
+    rim_thickness: f64
+) -> scalpta.mesh.PolyMesh {
+    let teeth = if teeth_in < 8 { 8 } else if teeth_in > 200 { 200 } else { teeth_in }
+    let m = scalpta.math.abs_f64(module)
+    let z = teeth.to_f64()
+    let rp = m * z * 0.5
+    let r_tip_in = scalpta.math.max_f64(rp - m, 0.2 * rp)
+    let r_root_out = rp + 1.25 * m
+    let r_outer = r_root_out + rim_thickness
+    let alpha = scalpta.math.deg_to_rad(scalpta.math.clamp_f64(pressure_deg, 5.0, 45.0))
+    let rb = rp * std.f64.cos(alpha)
+    let inv_p = std.f64.tan(alpha) - alpha
+    let half_space_ang = (scalpta.math.PI / (2.0 * z)) + (0.04 * m) / (2.0 * rp)
+
+    let inner_loop: Vec<scalpta.math.Vec2> = []
+    let n_flank: u64 = 3
+    for k in 0..teeth {
+        let tc = scalpta.math.TAU * k.to_f64() / z
+        for j in 0..n_flank {
+            let t = j.to_f64() / (n_flank - 1).to_f64()
+            let r = r_tip_in + t * (r_root_out - r_tip_in)
+            let ang = scalpta.math.clamp_f64(
+                half_space_ang - inv_p + gear_inv_at_r(r, rb),
+                0.005,
+                (scalpta.math.PI / z) * 0.92
+            )
+            let (s, c) = std.f64.sin_cos(tc - ang)
+            inner_loop.push(scalpta.math.Vec2.new(r * c, r * s))
+        }
+        let j = n_flank
+        while j > 0 {
+            j -= 1
+            let t = j.to_f64() / (n_flank - 1).to_f64()
+            let r = r_tip_in + t * (r_root_out - r_tip_in)
+            let ang = scalpta.math.clamp_f64(
+                half_space_ang - inv_p + gear_inv_at_r(r, rb),
+                0.005,
+                (scalpta.math.PI / z) * 0.92
+            )
+            let (s, c) = std.f64.sin_cos(tc + ang)
+            inner_loop.push(scalpta.math.Vec2.new(r * c, r * s))
+        }
+    }
+    let outer_segs = if teeth * 2 < 32 { 32 } else if teeth * 2 > 128 { 128 } else { teeth * 2 }
+    let outer_loop: Vec<scalpta.math.Vec2> = Vec.with_capacity(outer_segs)
+    for i in 0..outer_segs {
+        let a = scalpta.math.TAU * (i.to_f64() / outer_segs.to_f64())
+        let (s, c) = std.f64.sin_cos(a)
+        outer_loop.push(scalpta.math.Vec2.new(r_outer * c, r_outer * s))
+    }
+    let hz = height * 0.5
+    let holes: Vec<Vec<scalpta.math.Vec2>> = [inner_loop]
+    make_extrude2d(outer_loop, -hz, hz, holes)
+}
+
+/// Straight bevel gear with conical pitch frustum, tapering the tooth deck toward the pitch cone apex.
+pub fn make_bevel_gear(
+    teeth_in: u64,
+    module: f64,
+    cone_angle_deg: f64,
+    face_width: f64,
+    pressure_deg: f64,
+    bore: f64
+) -> scalpta.mesh.PolyMesh {
+    let teeth = if teeth_in < 6 { 6 } else if teeth_in > 120 { 120 } else { teeth_in }
+    let m = scalpta.math.abs_f64(module)
+    let rp_back = m * teeth.to_f64() * 0.5
+    let cone_rad = scalpta.math.deg_to_rad(cone_angle_deg)
+    let cone_dist = rp_back / std.f64.sin(cone_rad)
+    let fw = scalpta.math.clamp_f64(face_width, 0.1 * cone_dist, 0.45 * cone_dist)
+    let scale_front = scalpta.math.clamp_f64((cone_dist - fw) / cone_dist, 0.35, 0.98)
+    let height = fw * std.f64.cos(cone_rad)
+    let g = make_gear(teeth, m, height, pressure_deg, bore)
+    let hz = height * 0.5
+    let bore_tol = bore + 1e-4
+    for i in 0..g.verts.len() {
+        let v = g.verts[i]
+        let u = scalpta.math.clamp_f64((v.z + hz) / height, 0.0, 1.0)
+        let r_xy = scalpta.math.sqrt_f64(v.x * v.x + v.y * v.y)
+        if bore <= 0.0 || r_xy > bore_tol {
+            let s = 1.0 + (scale_front - 1.0) * u
+            g.verts[i] = scalpta.math.Vec3.new(v.x * s, v.y * s, v.z)
+        }
+    }
+    g
+}
+
+/// Helical worm screw matching `module` and `starts`.
+pub fn make_worm(module: f64, starts_in: u64, length: f64, pitch_radius: f64) -> scalpta.mesh.PolyMesh {
+    let module_abs = scalpta.math.abs_f64(module)
+    let m = if module_abs < 1e-6 { 1.0 } else { module_abs }
+    let starts = if starts_in < 1 { 1 } else if starts_in > 4 { 4 } else { starts_in }
+    let rp = if pitch_radius > 0.0 { pitch_radius } else { 5.0 * m }
+    let r_minor = scalpta.math.max_f64(rp - 1.2 * m, 0.25 * rp)
+    let r_major = rp + m
+    let axial_pitch = scalpta.math.PI * m * starts.to_f64()
+    let turns = scalpta.math.max_f64(0.5, scalpta.math.abs_f64(length) / axial_pitch)
+    make_thread(r_minor, r_major, axial_pitch, turns, 24)
 }
 
 /// Watertight helical screw thread solid with minor radius `r0`, major radius `r1`, `pitch`, and `turns`.
@@ -793,7 +958,996 @@ pub fn make_facets(
         let ftags: Vec<str> = if fi < tags.len() && !tags[fi].is_empty() { [tags[fi].clone()] } else { [] }
         m.add_face(scalpta.mesh.Face.new(move fvs, move ftags))
     }
+    let inv = scalpta.invariants.compute(m)
+    if inv.signed_volume < 0.0 { m.flip_winding() }
     m
+}
+
+/// Watertight solid sheet with front/back offsets and rim faces, optionally periodic in U.
+pub fn make_sheet(grid: Vec<Vec<scalpta.math.Vec3>>, thickness: f64, wrap_u: bool) -> scalpta.mesh.PolyMesh {
+    let rows = grid.len()
+    let m = scalpta.mesh.PolyMesh.new()
+    if rows < 2 { return m }
+    let cols = grid[0].len()
+    let min_cols = if wrap_u { 3 } else { 2 }
+    if cols < min_cols { return m }
+    for r in 0..rows {
+        if grid[r].len() != cols { return scalpta.mesh.PolyMesh.new() }
+    }
+    let n_u = if wrap_u { cols } else { cols - 1 }
+
+    let normals: Vec<Vec<scalpta.math.Vec3>> = Vec.with_capacity(rows)
+    for r in 0..rows {
+        let row: Vec<scalpta.math.Vec3> = Vec.with_capacity(cols)
+        for c in 0..cols { row.push(scalpta.math.Vec3.zero()) }
+        normals.push(move row)
+    }
+    for r in 0..(rows - 1) {
+        for c in 0..n_u {
+            let cn = (c + 1) % cols
+            let p00 = grid[r][c]
+            let p01 = grid[r][cn]
+            let p11 = grid[r + 1][cn]
+            let p10 = grid[r + 1][c]
+            let qn = p01.sub(p00).cross(p11.sub(p00)).add(p11.sub(p00).cross(p10.sub(p00)))
+            if qn.len_sq() > 1e-24 {
+                normals[r][c] = normals[r][c].add(qn)
+                normals[r][cn] = normals[r][cn].add(qn)
+                normals[r + 1][cn] = normals[r + 1][cn].add(qn)
+                normals[r + 1][c] = normals[r + 1][c].add(qn)
+            }
+        }
+    }
+    let any_valid_n = scalpta.math.Vec3.unit_z()
+    let found_valid = false
+    for r in 0..rows {
+        if found_valid { break }
+        for c in 0..cols {
+            if normals[r][c].len_sq() > 1e-24 {
+                any_valid_n = normals[r][c].normalized()
+                found_valid = true
+                break
+            }
+        }
+    }
+
+    let half_t = 0.5 * thickness
+    let front: Vec<Vec<u64>> = Vec.with_capacity(rows)
+    let back: Vec<Vec<u64>> = Vec.with_capacity(rows)
+    for r in 0..rows {
+        let frow: Vec<u64> = Vec.with_capacity(cols)
+        let brow: Vec<u64> = Vec.with_capacity(cols)
+        for c in 0..cols {
+            let n_raw = normals[r][c]
+            let n = if n_raw.len_sq() > 1e-24 {
+                n_raw.normalized()
+            } else {
+                let fb = scalpta.math.Vec3.zero()
+                if r > 0 && normals[r - 1][c].len_sq() > 1e-24 { fb = fb.add(normals[r - 1][c].normalized()) }
+                if r + 1 < rows && normals[r + 1][c].len_sq() > 1e-24 { fb = fb.add(normals[r + 1][c].normalized()) }
+                if c > 0 && normals[r][c - 1].len_sq() > 1e-24 { fb = fb.add(normals[r][c - 1].normalized()) }
+                if c + 1 < cols && normals[r][c + 1].len_sq() > 1e-24 { fb = fb.add(normals[r][c + 1].normalized()) }
+                if fb.len_sq() > 1e-24 { fb.normalized() } else { any_valid_n }
+            }
+            let p = grid[r][c]
+            frow.push(m.add_vert(p.add(n.scale(half_t))))
+            brow.push(m.add_vert(p.sub(n.scale(half_t))))
+        }
+        front.push(move frow)
+        back.push(move brow)
+    }
+
+    for r in 0..(rows - 1) {
+        for c in 0..n_u {
+            let cn = (c + 1) % cols
+            m.add_face(scalpta.mesh.Face.quad(front[r][c], front[r][cn], front[r + 1][cn], front[r + 1][c], "front"))
+            m.add_face(scalpta.mesh.Face.quad(back[r][c], back[r + 1][c], back[r + 1][cn], back[r][cn], "back"))
+        }
+    }
+    let last_r = rows - 1
+    for c in 0..n_u {
+        let cn = (c + 1) % cols
+        m.add_face(scalpta.mesh.Face.quad(front[0][c], back[0][c], back[0][cn], front[0][cn], "rim"))
+        m.add_face(scalpta.mesh.Face.quad(front[last_r][c], front[last_r][cn], back[last_r][cn], back[last_r][c], "rim"))
+    }
+    if !wrap_u {
+        let last_c = cols - 1
+        for r in 0..(rows - 1) {
+            m.add_face(scalpta.mesh.Face.quad(front[r][0], front[r + 1][0], back[r + 1][0], back[r][0], "rim"))
+            m.add_face(scalpta.mesh.Face.quad(front[r][last_c], back[r][last_c], back[r + 1][last_c], front[r + 1][last_c], "rim"))
+        }
+    }
+
+    let has_degenerate = false
+    for r in 0..rows {
+        for c in 0..cols {
+            if grid[r][c].sub(grid[r][(c + 1) % cols]).len_sq() < 1e-24 { has_degenerate = true }
+            if r + 1 < rows && grid[r][c].sub(grid[r + 1][c]).len_sq() < 1e-24 { has_degenerate = true }
+        }
+    }
+    if has_degenerate {
+        let tol_raw = thickness * 1e-6
+        let tol = if tol_raw < 1e-9 { tol_raw } else { 1e-9 }
+        m.weld(tol)
+    }
+    let inv = scalpta.invariants.compute(m)
+    if inv.signed_volume < 0.0 { m.flip_winding() }
+    m
+}
+
+/// Single-sided open surface sheet (boundary mesh, intended outside strict mode).
+pub fn make_sheet_open(grid: Vec<Vec<scalpta.math.Vec3>>, wrap_u: bool) -> scalpta.mesh.PolyMesh {
+    let m = scalpta.mesh.PolyMesh.new()
+    let rows = grid.len()
+    if rows < 2 { return m }
+    let cols = grid[0].len()
+    let min_cols = if wrap_u { 3 } else { 2 }
+    if cols < min_cols { return m }
+    for r in 0..rows {
+        if grid[r].len() != cols { return scalpta.mesh.PolyMesh.new() }
+    }
+    let idx: Vec<Vec<u64>> = Vec.with_capacity(rows)
+    for r in 0..rows {
+        let row: Vec<u64> = Vec.with_capacity(cols)
+        for c in 0..cols { row.push(m.add_vert(grid[r][c])) }
+        idx.push(move row)
+    }
+    let n_u = if wrap_u { cols } else { cols - 1 }
+    for r in 0..(rows - 1) {
+        for c in 0..n_u {
+            let cn = (c + 1) % cols
+            let quad: Vec<u64> = [idx[r][c], idx[r][cn], idx[r + 1][cn], idx[r + 1][c]]
+            let dedup: Vec<u64> = []
+            for vi in quad {
+                let p = m.verts[vi]
+                let is_dup = dedup.len() > 0 && m.verts[dedup[dedup.len() - 1]].sub(p).len_sq() < 1e-24
+                if !is_dup { dedup.push(vi) }
+            }
+            if dedup.len() >= 3
+                && m.verts[dedup[0]].sub(m.verts[dedup[dedup.len() - 1]]).len_sq() < 1e-24 {
+                let _ = dedup.pop() ?? 0u64
+            }
+            if dedup.len() >= 3 {
+                m.add_face(scalpta.mesh.Face.new(dedup, ["front"]))
+            }
+        }
+    }
+    m
+}
+
+/// Watertight triaxial ellipsoid with semi-axes (rx, ry, rz).
+pub fn make_ellipsoid(rx: f64, ry: f64, rz: f64, segs: u64, rings: u64) -> scalpta.mesh.PolyMesh {
+    if scalpta.math.abs_f64(rx - ry) <= 1e-12 && scalpta.math.abs_f64(rx - rz) <= 1e-12 {
+        return make_sphere(rx, segs, rings)
+    }
+    let m = make_sphere(1.0, segs, rings)
+    for i in 0..m.verts.len() {
+        let v = m.verts[i]
+        m.verts[i] = scalpta.math.Vec3.new(v.x * rx, v.y * ry, v.z * rz)
+    }
+    m
+}
+
+/// Watertight stadium capsule: cylinder of radius r and body length h capped with hemispheres.
+pub fn make_capsule(r: f64, h: f64, segs_in: u64, axis: u8) -> scalpta.mesh.PolyMesh {
+    let segs = if segs_in < 6 { 6 } else if segs_in > 128 { 128 } else { segs_in }
+    let hemi_rings = if segs / 4 < 4 { 4 } else if segs / 4 > 24 { 24 } else { segs / 4 }
+    let m = if h <= 1e-9 {
+        make_sphere(r, segs, hemi_rings * 2)
+    } else {
+        let half_h = h * 0.5
+        let prof: Vec<scalpta.math.Vec2> = Vec.with_capacity(hemi_rings * 2 + 2)
+        for i in 0..=hemi_rings {
+            let a = -0.5 * scalpta.math.PI + 0.5 * scalpta.math.PI * (i.to_f64() / hemi_rings.to_f64())
+            let (s, c) = std.f64.sin_cos(a)
+            let rad = if i == 0 { 0.0 } else { r * c }
+            prof.push(scalpta.math.Vec2.new(rad, -half_h + r * s))
+        }
+        for i in 0..=hemi_rings {
+            let a = 0.5 * scalpta.math.PI * (i.to_f64() / hemi_rings.to_f64())
+            let (s, c) = std.f64.sin_cos(a)
+            let rad = if i == hemi_rings { 0.0 } else { r * c }
+            prof.push(scalpta.math.Vec2.new(rad, half_h + r * s))
+        }
+        make_revolve(prof, segs)
+    }
+    if axis == 'x' || axis == 'X' {
+        m.rotate_euler_deg(0.0, 90.0, 0.0)
+    } else if axis == 'y' || axis == 'Y' {
+        m.rotate_euler_deg(-90.0, 0.0, 0.0)
+    }
+    m
+}
+
+priv fn nurbs_clamped_knots(n: u64, p: u64) -> Vec<f64> {
+    let count = n + p + 1
+    let internal = if n > p { n - p } else { 1 }
+    let out: Vec<f64> = Vec.with_capacity(count)
+    for i in 0..count {
+        let v = if i <= p {
+            0.0
+        } else if i >= n {
+            1.0
+        } else {
+            (i - p).to_f64() / internal.to_f64()
+        }
+        out.push(v)
+    }
+    out
+}
+
+priv fn nurbs_periodic_knots(n_eff: u64, p: u64) -> Vec<f64> {
+    let count = n_eff + p + 1
+    let out: Vec<f64> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(i.to_f64())
+    }
+    out
+}
+
+priv fn bspline_basis(n: u64, p: u64, knots: Vec<f64>, t_raw: f64, t_hi: f64) -> Vec<f64> {
+    let t = if scalpta.math.abs_f64(t_raw - t_hi) < 1e-13 {
+        let span = scalpta.math.max_f64(scalpta.math.abs_f64(t_hi - knots[0]), 1.0)
+        t_hi - 1e-12 * span
+    } else {
+        t_raw
+    }
+    let basis: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        if t >= knots[i] && t < knots[i + 1] { basis.push(1.0) } else { basis.push(0.0) }
+    }
+    let d: u64 = 1
+    while d <= p {
+        let next: Vec<f64> = Vec.with_capacity(n)
+        for i in 0..n {
+            let d1 = knots[i + d] - knots[i]
+            let t1 = if scalpta.math.abs_f64(d1) > 1e-12 {
+                ((t - knots[i]) / d1) * basis[i]
+            } else { 0.0 }
+            let t2 = if i + 1 < n {
+                let d2 = knots[i + d + 1] - knots[i + 1]
+                if scalpta.math.abs_f64(d2) > 1e-12 {
+                    ((knots[i + d + 1] - t) / d2) * basis[i + 1]
+                } else { 0.0 }
+            } else { 0.0 }
+            next.push(t1 + t2)
+        }
+        basis = next
+        d += 1
+    }
+    basis
+}
+
+priv struct NurbsGrid {
+    pub ctrl: Vec<Vec<scalpta.math.Vec3>>
+    pub weights: Vec<Vec<f64>>
+    pub nu: u64
+    pub nu_eff: u64
+    pub nv: u64
+    pub pu: u64
+    pub pv: u64
+    pub knots_u: Vec<f64>
+    pub knots_v: Vec<f64>
+    pub u_min: f64
+    pub u_max: f64
+}
+
+priv fn nurbs_eval_grid(ev: NurbsGrid, u_norm: f64, v_norm: f64) -> scalpta.math.Vec3 {
+    let u = ev.u_min + scalpta.math.clamp_f64(u_norm, 0.0, 1.0) * (ev.u_max - ev.u_min)
+    let v = scalpta.math.clamp_f64(v_norm, 0.0, 1.0)
+    let bu = bspline_basis(ev.nu_eff, ev.pu, ev.knots_u, u, ev.u_max)
+    let bv = bspline_basis(ev.nv, ev.pv, ev.knots_v, v, 1.0)
+    let num = scalpta.math.Vec3.zero()
+    let den: f64 = 0.0
+    let has_w = ev.weights.len() > 0
+    for j in 0..bv.len() {
+        let bvj = bv[j]
+        if bvj == 0.0 { continue }
+        for i in 0..bu.len() {
+            let bui = bu[i]
+            if bui == 0.0 { continue }
+            let ci = i % ev.nu
+            let w = if has_w { ev.weights[j][ci] } else { 1.0 }
+            let bw = bui * bvj * w
+            num = num.add(ev.ctrl[j][ci].scale(bw))
+            den += bw
+        }
+    }
+    if scalpta.math.abs_f64(den) > 1e-12 { num.scale(1.0 / den) } else { ev.ctrl[0][0] }
+}
+
+/// Weighted NURBS surface with adaptive chord-error refinement, thickened into a solid sheet.
+pub fn make_nurbs_surface(
+    ctrl_in: Vec<Vec<scalpta.math.Vec3>>,
+    weights: Vec<Vec<f64>>,
+    deg_u_in: u64,
+    deg_v_in: u64,
+    tol: f64,
+    thickness: f64,
+    wrap_u: bool
+) -> scalpta.mesh.PolyMesh {
+    let nv = ctrl_in.len()
+    if nv < 2 { return scalpta.mesh.PolyMesh.new() }
+    let nu = ctrl_in[0].len()
+    if nu < 2 { return scalpta.mesh.PolyMesh.new() }
+    let max_pv = if nv - 1 < 5 { nv - 1 } else { 5 }
+    let pv = if deg_v_in < 1 { 1 } else if deg_v_in > max_pv { max_pv } else { deg_v_in }
+    let max_pu = if nu - 1 < 5 { nu - 1 } else { 5 }
+    let pu = if deg_u_in < 1 { 1 } else if deg_u_in > max_pu { max_pu } else { deg_u_in }
+    let nu_eff = if wrap_u { nu + pu } else { nu }
+    let knots_v = nurbs_clamped_knots(nv, pv)
+    let knots_u = if wrap_u { nurbs_periodic_knots(nu_eff, pu) } else { nurbs_clamped_knots(nu_eff, pu) }
+    let u_min = if wrap_u { knots_u[pu] } else { 0.0 }
+    let u_max = if wrap_u { knots_u[nu_eff] } else { 1.0 }
+
+    let init_u = if wrap_u {
+        if nu > 6 { nu } else { 6 }
+    } else if pu == 1 {
+        nu - 1
+    } else if nu - 1 > 2 { nu - 1 } else { 2 }
+    let init_v = if pv == 1 {
+        nv - 1
+    } else if nv - 1 > 2 { nv - 1 } else { 2 }
+
+    let us: Vec<f64> = Vec.with_capacity(init_u + 1)
+    for i in 0..=init_u { us.push(i.to_f64() / init_u.to_f64()) }
+    let vs: Vec<f64> = Vec.with_capacity(init_v + 1)
+    for i in 0..=init_v { vs.push(i.to_f64() / init_v.to_f64()) }
+
+    let ev = NurbsGrid {
+        ctrl: ctrl_in.clone()
+        weights: weights.clone()
+        nu
+        nu_eff
+        nv
+        pu
+        pv
+        knots_u
+        knots_v
+        u_min
+        u_max
+    }
+
+    for _iter in 0..8u64 {
+        let changed = false
+        if pu > 1 && us.len() >= 2 {
+            let next_us: Vec<f64> = Vec.with_capacity(us.len() * 2)
+            let base_us = us.len()
+            let probe_vs: Vec<f64> = [0.0, 0.25, 0.5, 0.75, 1.0]
+            for wi in 0..(us.len() - 1) {
+                next_us.push(us[wi])
+                let mid = 0.5 * (us[wi] + us[wi + 1])
+                let max_err: f64 = 0.0
+                for pvi in 0..5 {
+                    let v = probe_vs[pvi]
+                    let p0 = nurbs_eval_grid(ev, us[wi], v)
+                    let p1 = nurbs_eval_grid(ev, us[wi + 1], v)
+                    let pm = nurbs_eval_grid(ev, mid, v)
+                    let err = pm.sub(p0.add(p1).scale(0.5)).len()
+                    if err > max_err { max_err = err }
+                }
+                if max_err > tol && (next_us.len() + base_us) * vs.len() < 65536 {
+                    next_us.push(mid)
+                    changed = true
+                }
+            }
+            next_us.push(us[us.len() - 1])
+            us = next_us
+        }
+        if pv > 1 && vs.len() >= 2 {
+            let next_vs: Vec<f64> = Vec.with_capacity(vs.len() * 2)
+            let base_vs = vs.len()
+            let probe_us: Vec<f64> = [0.0, 0.25, 0.5, 0.75, 1.0]
+            for wi in 0..(vs.len() - 1) {
+                next_vs.push(vs[wi])
+                let mid = 0.5 * (vs[wi] + vs[wi + 1])
+                let max_err: f64 = 0.0
+                for pui in 0..5 {
+                    let u = probe_us[pui]
+                    let p0 = nurbs_eval_grid(ev, u, vs[wi])
+                    let p1 = nurbs_eval_grid(ev, u, vs[wi + 1])
+                    let pm = nurbs_eval_grid(ev, u, mid)
+                    let err = pm.sub(p0.add(p1).scale(0.5)).len()
+                    if err > max_err { max_err = err }
+                }
+                if max_err > tol && us.len() * (next_vs.len() + base_vs) < 65536 {
+                    next_vs.push(mid)
+                    changed = true
+                }
+            }
+            next_vs.push(vs[vs.len() - 1])
+            vs = next_vs
+        }
+        if !changed { break }
+    }
+
+    let u_count = if wrap_u && us.len() > 1 { us.len() - 1 } else { us.len() }
+    let grid: Vec<Vec<scalpta.math.Vec3>> = Vec.with_capacity(vs.len())
+    for vi in 0..vs.len() {
+        let row: Vec<scalpta.math.Vec3> = Vec.with_capacity(u_count)
+        for ui in 0..u_count {
+            row.push(nurbs_eval_grid(ev, us[ui], vs[vi]))
+        }
+        grid.push(move row)
+    }
+    make_sheet(grid, thickness, wrap_u)
+}
+
+/// Watertight relief solid with straight vertical walls and a flat base from a 2D elevation grid.
+pub fn make_heightfield_from_grid(
+    heights: Vec<Vec<f64>>,
+    cell_x: f64,
+    cell_y: f64,
+    base_z: f64,
+    z_scale: f64
+) -> scalpta.mesh.PolyMesh {
+    let m = scalpta.mesh.PolyMesh.new()
+    let nr = heights.len()
+    if nr < 2 { return m }
+    let nc = heights[0].len()
+    if nc < 2 { return m }
+    let min_top: f64 = std.f64.INFINITY
+    for r in 0..nr {
+        if heights[r].len() != nc { return scalpta.mesh.PolyMesh.new() }
+        for c in 0..nc {
+            let h = heights[r][c] * z_scale
+            if h < min_top { min_top = h }
+        }
+    }
+    let cell_max = scalpta.math.max_f64(cell_x, cell_y)
+    let effective_base = scalpta.math.min_f64(base_z, min_top - 1e-3 * cell_max)
+    let ox = -0.5 * ((nc - 1).to_f64()) * cell_x
+    let oy = -0.5 * ((nr - 1).to_f64()) * cell_y
+    let top: Vec<Vec<u64>> = Vec.with_capacity(nr)
+    let bot: Vec<Vec<u64>> = Vec.with_capacity(nr)
+    for r in 0..nr {
+        let trow: Vec<u64> = Vec.with_capacity(nc)
+        let brow: Vec<u64> = Vec.with_capacity(nc)
+        let y = oy + ((nr - 1 - r).to_f64()) * cell_y
+        for c in 0..nc {
+            let x = ox + c.to_f64() * cell_x
+            let z = heights[r][c] * z_scale
+            trow.push(m.add_vert(scalpta.math.Vec3.new(x, y, z)))
+            brow.push(m.add_vert(scalpta.math.Vec3.new(x, y, effective_base)))
+        }
+        top.push(move trow)
+        bot.push(move brow)
+    }
+    for r in 0..(nr - 1) {
+        for c in 0..(nc - 1) {
+            m.add_face(scalpta.mesh.Face.tri(top[r][c], top[r + 1][c], top[r + 1][c + 1], "top"))
+            m.add_face(scalpta.mesh.Face.tri(top[r][c], top[r + 1][c + 1], top[r][c + 1], "top"))
+            m.add_face(scalpta.mesh.Face.tri(bot[r][c], bot[r + 1][c + 1], bot[r + 1][c], "bottom"))
+            m.add_face(scalpta.mesh.Face.tri(bot[r][c], bot[r][c + 1], bot[r + 1][c + 1], "bottom"))
+        }
+    }
+    for c in 0..(nc - 1) {
+        m.add_face(scalpta.mesh.Face.quad(top[0][c], top[0][c + 1], bot[0][c + 1], bot[0][c], "back"))
+        m.add_face(scalpta.mesh.Face.quad(top[nr - 1][c + 1], top[nr - 1][c], bot[nr - 1][c], bot[nr - 1][c + 1], "front"))
+    }
+    for r in 0..(nr - 1) {
+        m.add_face(scalpta.mesh.Face.quad(top[r + 1][0], top[r][0], bot[r][0], bot[r + 1][0], "left"))
+        m.add_face(scalpta.mesh.Face.quad(top[r][nc - 1], top[r + 1][nc - 1], bot[r + 1][nc - 1], bot[r][nc - 1], "right"))
+    }
+    let inv = scalpta.invariants.compute(m)
+    if inv.signed_volume < 0.0 { m.flip_winding() }
+    m
+}
+
+/// Parse an ESRI ASCII grid (.asc) into (rows, cellsize); returns empty rows on malformed input.
+pub fn parse_esri_ascii_grid(text: str) -> (Vec<Vec<f64>>, f64) {
+    let lines = text.lines()
+    let ncols: u64 = 0
+    let nrows: u64 = 0
+    let cellsize: f64 = 1.0
+    let nodata: Option<f64> = .None
+    let vals: Vec<f64> = []
+    let in_data = false
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let toks = split_ws_str(line)
+        if !in_data && toks.len() >= 2 {
+            let kl = scalpta.units.to_ascii_lower(toks[0].clone())
+            if kl == "ncols" { ncols = std.num.parse_u64(toks[1].clone()) ?? 0; continue }
+            if kl == "nrows" { nrows = std.num.parse_u64(toks[1].clone()) ?? 0; continue }
+            if kl == "cellsize" { cellsize = std.num.parse_f64(toks[1].clone()) ?? 1.0; continue }
+            if kl == "nodata_value" { nodata = .Some(std.num.parse_f64(toks[1].clone()) ?? 0.0); continue }
+            if kl == "xllcorner" || kl == "yllcorner" || kl == "xllcenter" || kl == "yllcenter" { continue }
+        }
+        in_data = true
+        for tok in toks {
+            let num = std.num.parse_f64(tok) ?? 0.0
+            if nodata is .Some(nd) && scalpta.math.abs_f64(num - nd) < 1e-9 { num = 0.0 }
+            vals.push(num)
+        }
+    }
+    let rows_out: Vec<Vec<f64>> = []
+    if ncols < 2 || nrows < 2 || vals.len() < ncols * nrows { return (rows_out, cellsize) }
+    for r in 0..nrows {
+        let row: Vec<f64> = Vec.with_capacity(ncols)
+        for c in 0..ncols {
+            row.push(vals[r * ncols + c])
+        }
+        rows_out.push(move row)
+    }
+    (rows_out, cellsize)
+}
+
+priv fn split_ws_str(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p0 in line.split(" ") {
+        for p1 in p0.split("\t") {
+            let p = p1.trim()
+            if !p.is_empty() { out.push(p.clone()) }
+        }
+    }
+    out
+}
+
+/// Merge a list of meshes into one multi-shell solid (materials and tags preserved).
+pub fn make_merge(meshes: Vec<scalpta.mesh.PolyMesh>) -> scalpta.mesh.PolyMesh {
+    if meshes.is_empty() { return scalpta.mesh.PolyMesh.new() }
+    let out = meshes[0].clone()
+    let total = out.expected_shells
+    for i in 1..meshes.len() {
+        out.merge_from(meshes[i].clone())
+        total += meshes[i].expected_shells
+    }
+    out.expected_shells = total
+    out
+}
+
+priv struct HullFace {
+    pub a: u64
+    pub b: u64
+    pub c: u64
+    pub n: scalpta.math.Vec3
+    pub d: f64
+}
+
+priv fn hull_make_face(
+    pts: Vec<scalpta.math.Vec3>,
+    center: scalpta.math.Vec3,
+    a: u64,
+    b: u64,
+    c: u64
+) -> HullFace {
+    let n_raw = pts[b].sub(pts[a]).cross(pts[c].sub(pts[a]))
+    if n_raw.dot(pts[a].sub(center)) < 0.0 {
+        let n2 = pts[c].sub(pts[a]).cross(pts[b].sub(pts[a]))
+        let nu = n2.normalized()
+        HullFace { a, b: c, c: b, n: nu, d: nu.dot(pts[a]) }
+    } else {
+        let nu = n_raw.normalized()
+        HullFace { a, b, c, n: nu, d: nu.dot(pts[a]) }
+    }
+}
+
+/// Watertight convex hull of a 3D point cloud (incremental face horizon).
+pub fn make_hull(points: Vec<scalpta.math.Vec3>) -> scalpta.mesh.PolyMesh {
+    let m_empty = scalpta.mesh.PolyMesh.new()
+    let bb = scalpta.math.Aabb.empty()
+    let finite_count: u64 = 0
+    for p in points {
+        if p.is_finite() {
+            bb.include(p)
+            finite_count += 1
+        }
+    }
+    if finite_count < 4 { return m_empty }
+    let scale = scalpta.math.max_f64(bb.size().len(), 1.0)
+    let eps = 1e-9 * scale
+    let eps_sq = eps * eps
+    let pts: Vec<scalpta.math.Vec3> = []
+    for p in points {
+        if !p.is_finite() { continue }
+        let dup = false
+        for q in pts {
+            if p.sub(q).len_sq() <= eps_sq { dup = true; break }
+        }
+        if !dup { pts.push(p) }
+    }
+    if pts.len() < 4 { return m_empty }
+
+    let i0: u64 = 0
+    for i in 1..pts.len() {
+        let a = pts[i]
+        let b = pts[i0]
+        if a.x < b.x || (a.x == b.x && (a.y < b.y || (a.y == b.y && a.z < b.z))) { i0 = i }
+    }
+    let best_d: f64 = -1.0
+    let i1: u64 = 0
+    for i in 0..pts.len() {
+        let d = pts[i].sub(pts[i0]).len_sq()
+        if d > best_d { best_d = d; i1 = i }
+    }
+    let e01 = pts[i1].sub(pts[i0])
+    if e01.len() <= eps { return m_empty }
+
+    let best_c: f64 = -1.0
+    let i2: u64 = 0
+    for i in 0..pts.len() {
+        let c = e01.cross(pts[i].sub(pts[i0])).len_sq()
+        if c > best_c { best_c = c; i2 = i }
+    }
+    let base_n = e01.cross(pts[i2].sub(pts[i0]))
+    if base_n.len() <= eps * e01.len() { return m_empty }
+    let base_unit = base_n.normalized()
+    let best_h: f64 = -1.0
+    let i3: u64 = 0
+    for i in 0..pts.len() {
+        let h = scalpta.math.abs_f64(pts[i].sub(pts[i0]).dot(base_unit))
+        if h > best_h { best_h = h; i3 = i }
+    }
+    if best_h <= eps { return m_empty }
+
+    let center = pts[i0].add(pts[i1]).add(pts[i2]).add(pts[i3]).scale(0.25)
+    let faces: Vec<HullFace> = [
+        hull_make_face(pts, center, i0, i1, i2),
+        hull_make_face(pts, center, i0, i1, i3),
+        hull_make_face(pts, center, i1, i2, i3),
+        hull_make_face(pts, center, i2, i0, i3)
+    ]
+    let plane_eps = 1e-8 * scale
+    for pi in 0..pts.len() {
+        if pi == i0 || pi == i1 || pi == i2 || pi == i3 { continue }
+        let p = pts[pi]
+        let visible: Vec<u64> = []
+        for fi in 0..faces.len() {
+            if faces[fi].n.dot(p) - faces[fi].d > plane_eps { visible.push(fi) }
+        }
+        if visible.len() == 0 { continue }
+        let edge_counts: Map<(u64, u64), u64> = Map.new()
+        for fvi in 0..visible.len() {
+            let fi = visible[fvi]
+            let a = faces[fi].a
+            let b = faces[fi].b
+            let c = faces[fi].c
+            edge_counts.insert((a, b), (edge_counts.lookup((a, b)) ?? 0) + 1)
+            edge_counts.insert((b, c), (edge_counts.lookup((b, c)) ?? 0) + 1)
+            edge_counts.insert((c, a), (edge_counts.lookup((c, a)) ?? 0) + 1)
+        }
+        let horizon: Vec<(u64, u64)> = []
+        for fvi in 0..visible.len() {
+            let fi = visible[fvi]
+            let edges: Vec<(u64, u64)> = [
+                (faces[fi].a, faces[fi].b),
+                (faces[fi].b, faces[fi].c),
+                (faces[fi].c, faces[fi].a)
+            ]
+            for edge in edges {
+                let (u, v) = edge
+                if (edge_counts.lookup((u, v)) ?? 0) == 1 && !edge_counts.contains((v, u)) {
+                    horizon.push((u, v))
+                }
+            }
+        }
+        if horizon.len() == 0 { continue }
+        let next_faces: Vec<HullFace> = Vec.with_capacity(faces.len() + horizon.len())
+        for fi in 0..faces.len() {
+            if !visible.contains(fi) { next_faces.push(faces[fi].clone()) }
+        }
+        faces = next_faces
+        for edge in horizon {
+            let (u, v) = edge
+            let n = pts[v].sub(pts[u]).cross(p.sub(pts[u]))
+            let nlen = n.len()
+            if nlen <= 1e-12 * scale * scale { continue }
+            let nu = n.scale(1.0 / nlen)
+            faces.push(HullFace { a: u, b: v, c: pi, n: nu, d: nu.dot(pts[u]) })
+        }
+    }
+
+    let out = scalpta.mesh.PolyMesh.new()
+    let vmap: Map<u64, u64> = Map.new()
+    for f in faces {
+        let va = if vmap.lookup(f.a) is .Some(x) { x } else {
+            let ni = out.add_vert(pts[f.a])
+            vmap.insert(f.a, ni)
+            ni
+        }
+        let vb = if vmap.lookup(f.b) is .Some(x) { x } else {
+            let ni = out.add_vert(pts[f.b])
+            vmap.insert(f.b, ni)
+            ni
+        }
+        let vc = if vmap.lookup(f.c) is .Some(x) { x } else {
+            let ni = out.add_vert(pts[f.c])
+            vmap.insert(f.c, ni)
+            ni
+        }
+        out.add_face(scalpta.mesh.Face.tri(va, vb, vc, "hull"))
+    }
+    let inv = scalpta.invariants.compute(out)
+    if inv.signed_volume < 0.0 { out.flip_winding() }
+    out
+}
+
+priv fn conform_ear_clip(pts: Vec<scalpta.math.Vec2>) -> Vec<(u64, u64, u64)> {
+    let n = pts.len()
+    let out: Vec<(u64, u64, u64)> = []
+    if n < 3 { return out }
+    if n == 3 {
+        out.push((0, 1, 2))
+        return out
+    }
+    let rem: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { rem.push(i) }
+    let guard = n * n + 8
+    while rem.len() > 3 && guard > 0 {
+        guard -= 1
+        let m = rem.len()
+        let clipped = false
+        for i in 0..m {
+            let ipp = if i == 0 { m - 1 } else { i - 1 }
+            let inx = if i + 1 < m { i + 1 } else { 0 }
+            let a = pts[rem[ipp]]
+            let b = pts[rem[i]]
+            let c = pts[rem[inx]]
+            if b.sub(a).cross(c.sub(a)) <= 1e-12 { continue }
+            let ok = true
+            for j in 0..m {
+                if j == ipp || j == i || j == inx { continue }
+                let p = pts[rem[j]]
+                if p.sub(a).len() < 1e-10 || p.sub(b).len() < 1e-10 || p.sub(c).len() < 1e-10 { continue }
+                let c1 = b.sub(a).cross(p.sub(a))
+                let c2 = c.sub(b).cross(p.sub(b))
+                let c3 = a.sub(c).cross(p.sub(c))
+                if c1 >= -1e-12 && c2 >= -1e-12 && c3 >= -1e-12 {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                out.push((rem[ipp], rem[i], rem[inx]))
+                let next_rem: Vec<u64> = Vec.with_capacity(m - 1)
+                for k in 0..m {
+                    if k != i { next_rem.push(rem[k]) }
+                }
+                rem = next_rem
+                clipped = true
+                break
+            }
+        }
+        if !clipped {
+            for i in 1..(rem.len() - 1) {
+                out.push((rem[0], rem[i], rem[i + 1]))
+            }
+            return out
+        }
+    }
+    if rem.len() == 3 {
+        out.push((rem[0], rem[1], rem[2]))
+    }
+    out
+}
+
+priv struct ConformTri {
+    pub a: scalpta.math.Vec3
+    pub b: scalpta.math.Vec3
+    pub c: scalpta.math.Vec3
+    pub n: scalpta.math.Vec3
+}
+
+priv struct ConformHit {
+    pub p: scalpta.math.Vec3
+    pub n: scalpta.math.Vec3
+}
+
+priv fn conform_ray_hit(
+    orig: scalpta.math.Vec3,
+    dir: scalpta.math.Vec3,
+    tris: Vec<ConformTri>
+) -> Option<ConformHit> {
+    let best_t: f64 = std.f64.INFINITY
+    let best_n = dir.scale(-1.0)
+    let found = false
+    for tri in tris {
+        let e1 = tri.b.sub(tri.a)
+        let e2 = tri.c.sub(tri.a)
+        let h = dir.cross(e2)
+        let det = e1.dot(h)
+        if scalpta.math.abs_f64(det) < 1e-12 { continue }
+        let inv_det = 1.0 / det
+        let s = orig.sub(tri.a)
+        let u = inv_det * s.dot(h)
+        if u < -1e-6 || u > 1.0 + 1e-6 { continue }
+        let q = s.cross(e1)
+        let v = inv_det * dir.dot(q)
+        if v < -1e-6 || u + v > 1.0 + 1e-6 { continue }
+        let t = inv_det * e2.dot(q)
+        if t > 0.0 && t < best_t {
+            best_t = t
+            best_n = if tri.n.dot(dir.scale(-1.0)) >= 0.0 { tri.n } else { tri.n.scale(-1.0) }
+            found = true
+        }
+    }
+    if found {
+        .Some(ConformHit { p: orig.add(dir.scale(best_t)), n: best_n })
+    } else {
+        .None
+    }
+}
+
+/// Project a 2D outline along ray_dir onto target and thicken along the hit surface normals.
+pub fn make_conform_profile(
+    profile_in: Vec<scalpta.math.Vec2>,
+    target: scalpta.mesh.PolyMesh,
+    ray_dir: scalpta.math.Vec3,
+    thickness: f64,
+    offset: f64
+) -> scalpta.mesh.PolyMesh {
+    let empty = scalpta.mesh.PolyMesh.new()
+    if profile_in.len() < 3 { return empty }
+    let dir = ray_dir.normalized()
+    let bb = target.aabb()
+    if !bb.is_valid() { return empty }
+    let up = if scalpta.math.abs_f64(dir.z) < 0.9 { scalpta.math.Vec3.unit_z() } else { scalpta.math.Vec3.unit_x() }
+    let u_ax = up.cross(dir).normalized()
+    let v_ax = dir.cross(u_ax).normalized()
+    let start_dist = scalpta.math.max_f64(bb.size().len(), 1.0) * 2.0
+    let plane_origin = bb.center().sub(dir.scale(start_dist))
+
+    let tris: Vec<ConformTri> = []
+    for fi in 0..target.faces.len() {
+        let face_tris = scalpta.mesh.triangulate_face_indices(target, fi)
+        for t in face_tris {
+            let (ia, ib, ic) = t
+            let a = target.verts[ia]
+            let b = target.verts[ib]
+            let c = target.verts[ic]
+            let n = b.sub(a).cross(c.sub(a))
+            let nl = n.len()
+            if nl > 1e-12 {
+                tris.push(ConformTri { a, b, c, n: n.scale(1.0 / nl) })
+            }
+        }
+    }
+    if tris.len() == 0 { return empty }
+
+    let poly = scalpta.sketch2d.clean_loop(profile_in)
+    if scalpta.sketch2d.signed_area_2d(poly) < 0.0 { poly.reverse() }
+    let tris2d = conform_ear_clip(poly)
+    if tris2d.len() == 0 { return empty }
+
+    let out = scalpta.mesh.PolyMesh.new()
+    let bot_ids: Vec<u64> = Vec.with_capacity(poly.len())
+    let top_ids: Vec<u64> = Vec.with_capacity(poly.len())
+    for p in poly {
+        let ro = plane_origin.add(u_ax.scale(p.x)).add(v_ax.scale(p.y))
+        let hit_opt = conform_ray_hit(ro, dir, tris)
+        let .Some(hit) = hit_opt else { return scalpta.mesh.PolyMesh.new() }
+        bot_ids.push(out.add_vert(hit.p.add(hit.n.scale(offset))))
+        top_ids.push(out.add_vert(hit.p.add(hit.n.scale(offset + thickness))))
+    }
+    for t in tris2d {
+        let (ia, ib, ic) = t
+        out.add_face(scalpta.mesh.Face.tri(bot_ids[ia], bot_ids[ic], bot_ids[ib], "bottom"))
+        out.add_face(scalpta.mesh.Face.tri(top_ids[ia], top_ids[ib], top_ids[ic], "top"))
+    }
+    let n = bot_ids.len()
+    for i in 0..n {
+        let ni = (i + 1) % n
+        out.add_face(scalpta.mesh.Face.quad(bot_ids[i], bot_ids[ni], top_ids[ni], top_ids[i], "side"))
+    }
+    let inv = scalpta.invariants.compute(out)
+    if inv.signed_volume < 0.0 { out.flip_winding() }
+    out
+}
+
+/// Thickened (mitred) shell of an open or closed facet surface, with optional per-face tags.
+pub fn make_facets_thick(
+    points: Vec<scalpta.math.Vec3>,
+    faces: Vec<Vec<u64>>,
+    tags: Vec<str>,
+    thickness: f64,
+    offset: f64
+) -> scalpta.mesh.PolyMesh {
+    let nv = points.len()
+    let nf = faces.len()
+    let fnormals: Vec<scalpta.math.Vec3> = Vec.with_capacity(nf)
+    let dir_edges: Map<(u64, u64), u64> = Map.new()
+    for fi in 0..nf {
+        let fv = faces[fi]
+        let k = fv.len()
+        let n = scalpta.math.Vec3.zero()
+        for i in 0..k {
+            let a = points[fv[i]]
+            let b = points[fv[(i + 1) % k]]
+            n = n.add(scalpta.math.Vec3.new(
+                (a.y - b.y) * (a.z + b.z),
+                (a.z - b.z) * (a.x + b.x),
+                (a.x - b.x) * (a.y + b.y)
+            ))
+        }
+        let nn = if n.len_sq() > 1e-20 { n.normalized() } else { scalpta.math.Vec3.unit_z() }
+        fnormals.push(nn)
+        for i in 0..k {
+            dir_edges.insert((fv[i], fv[(i + 1) % k]), fi)
+        }
+    }
+    let boundary_edges: Vec<(u64, u64)> = []
+    for fi in 0..nf {
+        let fv = faces[fi]
+        let k = fv.len()
+        for i in 0..k {
+            let u = fv[i]
+            let v = fv[(i + 1) % k]
+            if !dir_edges.contains((v, u)) {
+                boundary_edges.push((u, v))
+            }
+        }
+    }
+    let v_weighted: Vec<scalpta.math.Vec3> = Vec.with_capacity(nv)
+    for _ in 0..nv { v_weighted.push(scalpta.math.Vec3.zero()) }
+    for fi in 0..nf {
+        let fv = faces[fi]
+        let k = fv.len()
+        let fnrm = fnormals[fi]
+        for ci in 0..k {
+            let vi = fv[ci]
+            let p = points[vi]
+            let prev = points[fv[(ci + k - 1) % k]]
+            let next = points[fv[(ci + 1) % k]]
+            let e1 = prev.sub(p).normalized()
+            let e2 = next.sub(p).normalized()
+            let raw_ang = std.f64.acos(scalpta.math.clamp_f64(e1.dot(e2), -1.0, 1.0))
+            let ang = if raw_ang < 1e-4 { 1e-4 } else { raw_ang }
+            v_weighted[vi] = v_weighted[vi].add(fnrm.scale(ang))
+        }
+    }
+    let off = scalpta.math.clamp_f64(offset, -1.0, 1.0)
+    let outer_fac = (off + 1.0) * 0.5
+    let inner_fac = (off - 1.0) * 0.5
+    let out = scalpta.mesh.PolyMesh.new()
+    let outer_map: Vec<Option<u64>> = Vec.with_capacity(nv)
+    let inner_map: Vec<Option<u64>> = Vec.with_capacity(nv)
+    for _ in 0..nv {
+        outer_map.push(.None)
+        inner_map.push(.None)
+    }
+    for fi in 0..nf {
+        let fv = faces[fi]
+        for vi in fv {
+            if outer_map[vi] is .None {
+                let raw_dir = v_weighted[vi]
+                let dir = if raw_dir.len_sq() > 1e-20 { raw_dir.normalized() } else { fnormals[fi] }
+                let disp = dir.scale(thickness)
+                outer_map[vi] = .Some(out.add_vert(points[vi].add(disp.scale(outer_fac))))
+                inner_map[vi] = .Some(out.add_vert(points[vi].add(disp.scale(inner_fac))))
+            }
+        }
+    }
+    for fi in 0..nf {
+        let fv = faces[fi]
+        let ov: Vec<u64> = Vec.with_capacity(fv.len())
+        let iv: Vec<u64> = Vec.with_capacity(fv.len())
+        for vi in fv {
+            let oi = outer_map[vi] ?? 0u64
+            let ii = inner_map[vi] ?? 0u64
+            ov.push(oi)
+            iv.push(ii)
+        }
+        iv.reverse()
+        let otags: Vec<str> = ["outer"]
+        if fi < tags.len() && !tags[fi].is_empty() { otags.push(tags[fi].clone()) }
+        out.add_face(scalpta.mesh.Face.new(ov, otags))
+        let itags: Vec<str> = ["inner"]
+        if fi < tags.len() && !tags[fi].is_empty() { itags.push(tags[fi].clone()) }
+        out.add_face(scalpta.mesh.Face.new(iv, itags))
+    }
+    for edge in boundary_edges {
+        let (u, v) = edge
+        let ou = outer_map[u] ?? 0u64
+        let ov = outer_map[v] ?? 0u64
+        let iu = inner_map[u] ?? 0u64
+        let iv = inner_map[v] ?? 0u64
+        out.add_face(scalpta.mesh.Face.quad(ov, ou, iu, iv, "rim"))
+    }
+    let inv = scalpta.invariants.compute(out)
+    if inv.signed_volume < 0.0 { out.flip_winding() }
+    out
 }
 
 /// 5x7 crisp bitmap-stroke extruded 3D text solid (watertight, merged boxes per glyph).
@@ -890,6 +2044,128 @@ pub fn make_text3d(text: str, height: f64, depth: f64) -> scalpta.mesh.PolyMesh 
     }
     m.expected_shells = if shells == 0 { 1 } else { shells }
     m
+}
+
+test "chord tolerance segment helper meets sagitta budget and caps" {
+    let (s1, c1) = segs_for_chord_tol(10.0, 0.01, 32, MAX_CHORD_SEGS)
+    assert !c1 && s1 >= 32
+    let dev1 = 10.0 * (1.0 - std.f64.cos(scalpta.math.PI / s1.to_f64()))
+    assert dev1 <= 0.01 + 1e-9
+
+    let (s2, c2) = segs_for_chord_tol(10.0, 0.001, 32, MAX_CHORD_SEGS)
+    assert !c2 && s2 > 128 && s2 <= MAX_CHORD_SEGS
+    let dev2 = 10.0 * (1.0 - std.f64.cos(scalpta.math.PI / s2.to_f64()))
+    assert dev2 <= 0.001 + 1e-9
+
+    let (s3, c3) = segs_for_chord_tol(10.0, 0.000001, 32, MAX_CHORD_SEGS)
+    assert c3 && s3 == MAX_CHORD_SEGS
+
+    let (s4, c4) = segs_for_chord_tol(1.0, 2.0, 32, MAX_CHORD_SEGS)
+    assert !c4 && s4 == 32
+}
+
+test "extended primitives are strictly watertight" {
+    let grid: Vec<Vec<scalpta.math.Vec3>> = [
+        [scalpta.math.Vec3.new(0.0, 0.0, 0.0), scalpta.math.Vec3.new(1.0, 0.0, 0.0), scalpta.math.Vec3.new(2.0, 0.0, 0.0)],
+        [scalpta.math.Vec3.new(0.0, 1.0, 0.2), scalpta.math.Vec3.new(1.0, 1.0, 0.4), scalpta.math.Vec3.new(2.0, 1.0, 0.2)]
+    ]
+    let sh = make_sheet(grid.clone(), 0.05, false)
+    assert scalpta.invariants.compute(sh).is_strict_ok()
+
+    let wgrid: Vec<Vec<scalpta.math.Vec3>> = [
+        [scalpta.math.Vec3.new(1.0, 0.0, 0.0), scalpta.math.Vec3.new(0.0, 1.0, 0.0), scalpta.math.Vec3.new(-1.0, 0.0, 0.0)],
+        [scalpta.math.Vec3.new(1.5, 0.0, 1.0), scalpta.math.Vec3.new(0.0, 1.5, 1.0), scalpta.math.Vec3.new(-1.5, 0.0, 1.0)]
+    ]
+    let shw = make_sheet(wgrid, 0.05, true)
+    let ishw = scalpta.invariants.compute(shw)
+    assert ishw.is_strict_ok() && ishw.genus == 1
+
+    let open_grid: Vec<Vec<scalpta.math.Vec3>> = [
+        [scalpta.math.Vec3.new(0.0, 0.0, 0.0), scalpta.math.Vec3.new(1.0, 0.0, 0.0)],
+        [scalpta.math.Vec3.new(0.0, 1.0, 0.1), scalpta.math.Vec3.new(1.0, 1.0, 0.1)]
+    ]
+    let op = make_sheet_open(open_grid, false)
+    assert op.faces.len() == 1
+
+    let el = make_ellipsoid(1.5, 1.0, 2.0, 24, 12)
+    let iel = scalpta.invariants.compute(el)
+    assert iel.is_strict_ok()
+    assert scalpta.math.abs_f64(iel.size.x - 3.0) < 1e-6
+    assert scalpta.math.abs_f64(iel.size.y - 2.0) < 1e-6
+    assert scalpta.math.abs_f64(iel.size.z - 4.0) < 1e-6
+
+    let cap = make_capsule(0.5, 2.0, 24, 'x')
+    let icap = scalpta.invariants.compute(cap)
+    assert icap.is_strict_ok() && icap.genus == 0
+    assert scalpta.math.abs_f64(icap.size.x - 3.0) < 1e-6
+    let ball = make_capsule(0.6, 0.0, 24, 'z')
+    assert scalpta.invariants.compute(ball).is_strict_ok()
+
+    let hf: Vec<Vec<f64>> = [[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]]
+    let ter = make_heightfield_from_grid(hf, 1.5, 1.5, 0.0, 1.0)
+    let iter = scalpta.invariants.compute(ter)
+    assert iter.is_strict_ok()
+    assert scalpta.math.abs_f64(iter.size.x - 3.0) < 1e-6
+    assert scalpta.math.abs_f64(iter.size.z - 4.0) < 1e-6
+
+    let ctrl: Vec<Vec<scalpta.math.Vec3>> = [
+        [scalpta.math.Vec3.new(1.0, 0.0, 0.0), scalpta.math.Vec3.new(0.0, 1.0, 0.0), scalpta.math.Vec3.new(-1.0, 0.0, 0.0)],
+        [scalpta.math.Vec3.new(1.0, 0.0, 1.0), scalpta.math.Vec3.new(0.0, 1.0, 1.0), scalpta.math.Vec3.new(-1.0, 0.0, 1.0)]
+    ]
+    let ns = make_nurbs_surface(ctrl, [], 2, 1, 0.02, 0.08, false)
+    assert scalpta.invariants.compute(ns).is_strict_ok()
+
+    let ig = make_gear_internal(24, 1.0, 4.0, 20.0, 3.0)
+    let iig = scalpta.invariants.compute(ig)
+    assert iig.is_strict_ok() && iig.genus >= 1 && iig.volume > 10.0
+
+    let bg = make_bevel_gear(16, 1.0, 45.0, 4.0, 20.0, 2.0)
+    let ibg = scalpta.invariants.compute(bg)
+    assert ibg.is_strict_ok() && ibg.volume > 10.0
+
+    let wm = make_worm(1.0, 2, 18.0, 0.0)
+    let iwm = scalpta.invariants.compute(wm)
+    assert iwm.is_strict_ok() && iwm.volume > 10.0
+
+    let hg = make_gear_ex(20, 2.0, 10.0, 20.0, 4.0, 15.0, 0)
+    let ihg = scalpta.invariants.compute(hg)
+    assert ihg.is_strict_ok() && ihg.genus == 1 && ihg.faces < 5000
+
+    let rpts: Vec<scalpta.math.Vec3> = [
+        scalpta.math.Vec3.new(-2.4, 0.0, 2.0), scalpta.math.Vec3.new(-2.4, 5.5, 2.0),
+        scalpta.math.Vec3.new(0.0, 0.0, 2.7), scalpta.math.Vec3.new(0.0, 5.5, 2.7),
+        scalpta.math.Vec3.new(2.4, 0.0, 2.0), scalpta.math.Vec3.new(2.4, 5.5, 2.0)
+    ]
+    let rfaces: Vec<Vec<u64>> = [[0u64, 2, 3, 1], [2u64, 4, 5, 3]]
+    let roof = make_facets_thick(rpts, rfaces, ["west", "east"], 0.18, 0.0)
+    let iroof = scalpta.invariants.compute(roof)
+    assert iroof.is_strict_ok() && iroof.genus == 0
+
+    let m1 = make_box(1.0, 1.0, 1.0)
+    let m2 = make_box(1.0, 1.0, 1.0)
+    m2.translate(2.0, 0.0, 0.0)
+    let merged = make_merge([m1, m2])
+    let imerged = scalpta.invariants.compute(merged)
+    assert imerged.is_strict_ok() && imerged.components == 2
+    assert scalpta.math.abs_f64(imerged.volume - 2.0) < 1e-9
+
+    let hpts: Vec<scalpta.math.Vec3> = [
+        scalpta.math.Vec3.new(0.0, 0.0, 0.0), scalpta.math.Vec3.new(1.0, 0.0, 0.0),
+        scalpta.math.Vec3.new(1.0, 1.0, 0.0), scalpta.math.Vec3.new(0.0, 1.0, 0.0),
+        scalpta.math.Vec3.new(0.0, 0.0, 1.0), scalpta.math.Vec3.new(1.0, 0.0, 1.0),
+        scalpta.math.Vec3.new(1.0, 1.0, 1.0), scalpta.math.Vec3.new(0.0, 1.0, 1.0),
+        scalpta.math.Vec3.new(0.5, 0.5, 0.5)
+    ]
+    let hullm = make_hull(hpts)
+    let ihull = scalpta.invariants.compute(hullm)
+    assert ihull.is_strict_ok() && scalpta.math.abs_f64(ihull.volume - 1.0) < 1e-9
+
+    let dome = make_sphere(3.0, 32, 16)
+    let badge_prof = scalpta.sketch2d.rect2d(1.2, 1.2, 0.0, 0.0, 0.0, 1).loops[0]
+    let badge = make_conform_profile(badge_prof, dome, scalpta.math.Vec3.new(0.0, 0.0, -1.0), 0.15, 0.02)
+    let ibadge = scalpta.invariants.compute(badge)
+    assert ibadge.is_strict_ok() && ibadge.volume > 0.05
+    assert badge.aabb().max.z > 2.8
 }
 
 test "all core primitives are strictly watertight" {

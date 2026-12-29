@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace scalpta.cad
+
+priv struct Anchor {
+    offset: u64
+    dx: f64 = 0.0
+    dy: f64 = 0.0
+}
+
+priv struct Equation {
+    name: str
+    kind: str
+    a: Anchor
+    b: Anchor
+    value: f64
+    absolute: bool
+    driving: bool
+}
+
+priv fn sketch_error(s: str) -> CadError { CadError { message: "sketch: $s", usage: true } }
+
+priv fn anchor_of(node: std.json.DocNode, key: str, ids: Map<str,u64>, kinds: Vec<str>, circle: bool) -> Anchor fails { CadError } {
+    let .Some(obj) = node.get(key) else { fail sketch_error("missing $key") }
+    let id = obj.as_str() ?? (mcp_arg_str(.Some(obj),"entity") ?? "")
+    let i = ids.get(id) catch { _ => fail sketch_error("unknown entity '$id'") }
+    if circle && kinds[i] != "circle" { fail sketch_error("'$id' must be a circle") }
+    let anchor = mcp_arg_str(.Some(obj),"anchor") ?? "center"
+    if anchor != "center" && kinds[i] != "rect" { fail sketch_error("expected a rectangle for '$anchor'") }
+    let a = Anchor { offset: i*4 }
+    match anchor {
+        "left" => { a.dx = -0.5 }
+        "right" => { a.dx = 0.5 }
+        "bottom" => { a.dy = -0.5 }
+        "top" => { a.dy = 0.5 }
+        "center" => {}
+        _ => fail sketch_error("unknown anchor '$anchor'")
+    }
+    a
+}
+
+priv fn equations(arr: std.json.DocNode, ids: Map<str,u64>, kinds: Vec<str>) -> Vec<Equation> fails { CadError } {
+    let out: Vec<Equation> = []
+    for i in 0..arr.len() {
+        let .Some(c) = arr.at(i) else { fail sketch_error("invalid constraint") }
+        let node = Option.Some(c)
+        let kind = mcp_arg_str(node,"kind") ?? fail sketch_error("missing constraint kind")
+        let name = mcp_arg_str(node,"name") ?? fail sketch_error("missing constraint name")
+        let driving = mcp_arg_bool(node,"driving",true)
+        let single = kind == "fix_x" || kind == "fix_y" || kind == "radius"
+        let circles = kind == "radius" || kind == "tangent_circles" || kind == "equal_radius"
+        let key = if kind == "radius" { "circle" } else if single { "target" } else { "a" }
+        let a = anchor_of(c,key,ids,kinds,circles)?
+        let b = if single { a.clone() } else { anchor_of(c,"b",ids,kinds,circles)? }
+        let value = match kind {
+            "fix_x" | "fix_y" | "distance" | "distance_x" | "distance_y" | "radius" => mcp_arg_f64(node,"value") ?? fail sketch_error("missing value for '$name'")
+            "symmetric_x" => mcp_arg_f64(node,"axis_x") ?? 0.0
+            "symmetric_y" => mcp_arg_f64(node,"axis_y") ?? 0.0
+            "horizontal" | "vertical" | "coincident" | "tangent_circles" | "equal_radius" => 0.0
+            _ => fail sketch_error("unknown constraint '$kind'")
+        }
+        let absolute = if kind == "tangent_circles" { mcp_arg_bool(node,"internal",false) } else { !mcp_arg_bool(node,"signed",true) }
+        let eq = Equation { name,kind,a,b,value,absolute,driving }
+        if eq.kind == "coincident" || eq.kind == "symmetric_x" || eq.kind == "symmetric_y" {
+            let extra = if eq.kind == "symmetric_y" { "vertical" } else { "horizontal" }
+            out.push(Equation { kind: extra, value: 0.0, ..eq.clone() })
+        }
+        out.push(move eq)
+    }
+    out
+}
+
+priv fn measure(e: Equation, x: Vec<f64>) -> f64 {
+    let i = e.a.offset
+    let j = e.b.offset
+    let ax = x[i]+e.a.dx*x[i+2]
+    let ay = x[i+1]+e.a.dy*x[i+3]
+    let bx = x[j]+e.b.dx*x[j+2]
+    let by = x[j+1]+e.b.dy*x[j+3]
+    let dx = bx-ax
+    let dy = by-ay
+    match e.kind {
+        "fix_x" => ax
+        "fix_y" => ay
+        "horizontal" => dy
+        "vertical" | "coincident" => dx
+        "distance_x" => if e.absolute { std.f64.abs(dx) } else { dx }
+        "distance_y" => if e.absolute { std.f64.abs(dy) } else { dy }
+        "symmetric_x" => (ax+bx)*0.5
+        "symmetric_y" => (ay+by)*0.5
+        "radius" => x[i+2]
+        "equal_radius" => x[i+2]-x[j+2]
+        "tangent_circles" => {
+            let target = if e.absolute { std.f64.abs(x[i+2]-x[j+2]) } else { x[i+2]+x[j+2] }
+            std.f64.sqrt(dx*dx+dy*dy)-target
+        }
+        _ => std.f64.sqrt(dx*dx+dy*dy)
+    }
+}
+
+// Row-reduce the Jacobian for rank, or a damped augmented normal
+// system for the update. Partial pivoting keeps the two tolerances separate.
+priv fn eliminate(mut mat: Vec<Vec<f64>>, n: u64, eps: f64) -> u64 {
+    let rank: u64 = 0
+    for col in 0..n {
+        if rank == mat.len() { break }
+        let pivot = rank
+        for i in rank..mat.len() {
+            if std.f64.abs(mat[i][col]) > std.f64.abs(mat[pivot][col]) { pivot = i }
+        }
+        let d = mat[pivot][col]
+        if std.f64.abs(d) < eps { continue }
+        let row = mat[pivot].clone()
+        mat[pivot] = mat[rank].clone()
+        for j in col..row.len() { row[j] /= d }
+        for i in 0..mat.len() {
+            if i == rank { continue }
+            let factor = mat[i][col]
+            if factor == 0.0 { continue }
+            for j in col..row.len() { mat[i][j] -= factor*row[j] }
+        }
+        mat[rank] = move row
+        rank += 1
+    }
+    rank
+}
+
+priv fn optimize(mut x: Vec<f64>, free: Vec<u64>, eqs: Vec<Equation>) -> (u64,u64,f64) {
+    let n = free.len()
+    let damping: f64 = 1e-5
+    let iterations: u64 = 0
+    loop {
+        let jac: Vec<Vec<f64>> = []
+        let mat: Vec<Vec<f64>> = Vec.filled(n,Vec.filled(n+1,0.0))
+        let peak: f64 = 0.0
+        let cost: f64 = 0.0
+        for e in eqs {
+            if !e.driving { continue }
+            let y = measure(e,x)
+            let err = y-e.value
+            peak = std.f64.max(peak,std.f64.abs(err))
+            cost += err*err
+            let row: Vec<f64> = []
+            for idx in free {
+                let old = x[idx]
+                let step = 1e-7*std.f64.max(1.0,std.f64.abs(old))
+                x[idx] = old+step
+                row.push((measure(e,x)-y)/step)
+                x[idx] = old
+            }
+            for i in 0..n {
+                if row[i] == 0.0 { continue }
+                mat[i][n] -= row[i]*err
+                for j in 0..n { mat[i][j] += row[i]*row[j] }
+            }
+            jac.push(move row)
+        }
+        if peak < 1e-8 || n == 0 || iterations >= 80 || damping > 1e10 {
+            return (eliminate(mut jac,n,1e-6),iterations,peak)
+        }
+        iterations += 1
+        for i in 0..n { mat[i][i] += damping }
+        if eliminate(mut mat,n,1e-14) != n { damping *= 10.0; continue }
+        let trial = x.clone()
+        for i in 0..n { trial[free[i]] += mat[i][n] }
+        let after: f64 = 0.0
+        for e in eqs {
+            if e.driving {
+                let err = measure(e,trial)-e.value
+                after += err*err
+            }
+        }
+        if after < cost {
+            x = move trial
+            damping = std.f64.max(1e-12,damping*0.2)
+        } else { damping *= 10.0 }
+    }
+}
+
+priv fn solve_dimensions(args: Option<std.json.DocNode>) -> str fails { CadError } {
+    let .Some(a) = args else { fail sketch_error("missing arguments") }
+    let .Some(entities) = a.get("entities") else { fail sketch_error("missing entities") }
+    let .Some(cs) = a.get("constraints") else { fail sketch_error("missing constraints") }
+    if !entities.is_array() || !cs.is_array() || entities.len() > 256 || cs.len() > 512 { fail sketch_error("expected arrays of at most 256 entities and 512 constraints") }
+    let ids: Map<str,u64> = Map.new()
+    let kinds: Vec<str> = []
+    let x: Vec<f64> = []
+    let free: Vec<u64> = []
+    let keys: Vec<Vec<str>> = []
+    for i in 0..entities.len() {
+        let obj = entities.at(i)
+        let id = mcp_arg_str(obj,"id") ?? fail sketch_error("missing id")
+        if ids.contains(id) { fail sketch_error("duplicate entity '$id'") }
+        ids.insert(id,i)
+        let kind = mcp_arg_str(obj,"kind") ?? fail sketch_error("missing kind")
+        let fields: Vec<str> = match kind {
+            "point" => ["x","y"]
+            "circle" => ["x","y","r"]
+            "rect" => ["cx","cy","w","h"]
+            _ => fail sketch_error("unknown kind '$kind'")
+        }
+        for j in 0..4 {
+            if j >= fields.len() { x.push(0.0); continue }
+            let flag = if kind == "point" { "fixed" } else if j < 2 { "fixed_center" } else if kind == "rect" { "fixed_size" } else { "fixed_radius" }
+            if !mcp_arg_bool(obj,flag,false) { free.push(x.len()) }
+            let v = mcp_arg_f64(obj,fields[j]) ?? fail sketch_error("missing ${fields[j]}")
+            x.push(v)
+        }
+        keys.push(move fields)
+        kinds.push(move kind)
+    }
+    if free.len() > 256 { fail sketch_error("too many free coordinates") }
+    let eqs = equations(cs,ids,kinds)?
+    let (rank,iters,peak) = optimize(mut x,free,eqs)
+    let n = free.len()
+    let ok = peak < 1e-6
+    let status = if !ok { "conflicting" } else if rank == n { "fully_constrained" } else { "under_constrained" }
+    let conflicts: Vec<str> = []
+    let refs: Map<str,f64> = Map.new()
+    for e in eqs {
+        let val = measure(e,x)
+        if !val.is_finite() { fail sketch_error("non-finite result") }
+        if !e.driving { refs.insert(e.name.clone(),val) }
+        else if !ok && std.f64.abs(val-e.value) > 1e-6 && !conflicts.contains(e.name) { conflicts.push(e.name.clone()) }
+    }
+    let results: Vec<str> = []
+    for i in 0..entities.len() {
+        let .Some(obj) = entities.at(i) else { continue }
+        let fields: Vec<str> = []
+        let it = obj.fields()
+        while it.next(obj) is .Some(f) {
+            let key = f.key_str()
+            let .Some(v) = obj.get(key) else { continue }
+            let value = v.encode()
+            for k in 0..keys[i].len() { if ok && keys[i][k] == key { value = "${x[4*i+k]}" } }
+            fields.push("${std.json.encode(key)}:$value")
+        }
+        results.push("{${std.text.join(fields,",")}}")
+    }
+    let info = "\"status\":\"$status\",\"converged\":$ok,\"degrees_of_freedom\":${n-rank},\"free_variables\":$n,\"jacobian_rank\":$rank,\"max_residual\":$peak,\"iterations\":$iters"
+    "{$info,\"entities\":[${std.text.join(results,",")}],\"reference_dimensions\":${std.json.encode(refs)},\"conflicting_constraints\":${std.json.encode(conflicts)}}"
+}

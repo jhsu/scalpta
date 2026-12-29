@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace scalpta.primitives
+
+priv fn end_slope(h: f64, k: f64, d: f64, e: f64) -> f64 {
+    let s = ((2.0*h+k)*d-h*e)/(h+k)
+    if s*d <= 0.0 { return 0.0 }
+    if d*e <= 0.0 && std.f64.abs(s) > 3.0*std.f64.abs(d) { return 3.0*d }
+    s
+}
+
+// Compute one coordinate at each station, using physical z as the knot parameter.
+priv fn interpolate(z: Vec<f64>, y: Vec<f64>, steps: u64, mode: str) -> Vec<f64> {
+    let last = z.len()-1
+    let h: Vec<f64> = []
+    let d: Vec<f64> = []
+    for i in 0..last {
+        h.push(z[i+1]-z[i])
+        d.push((y[i+1]-y[i])/h[i])
+    }
+    let slopes: Vec<f64> = Vec.filled(z.len(),0.0)
+    if mode == "pchip" && last > 1 {
+        slopes[0] = end_slope(h[0],h[1],d[0],d[1])
+        slopes[last] = end_slope(h[last-1],h[last-2],d[last-1],d[last-2])
+        for i in 1..last {
+            if d[i-1]*d[i] <= 0.0 { continue }
+            let a = 2.0*h[i]+h[i-1]
+            let b = h[i]+2.0*h[i-1]
+            slopes[i] = (a+b)/(a/d[i-1]+b/d[i])
+        }
+    } else if mode == "spline" {
+        // Tridiagonal solve for the natural spline's second derivatives.
+        let upper: Vec<f64> = Vec.filled(z.len(),0.0)
+        for i in 1..last {
+            let diag = 2.0*(h[i-1]+h[i])-h[i-1]*upper[i-1]
+            upper[i] = h[i]/diag
+            slopes[i] = (6.0*(d[i]-d[i-1])-h[i-1]*slopes[i-1])/diag
+        }
+        let i = last
+        while i > 1 {
+            i -= 1
+            let correction = upper[i]*slopes[i+1]
+            slopes[i] -= correction
+        }
+    }
+    let out: Vec<f64> = []
+    for i in 0..last {
+        for j in 0..steps {
+            let t = j.to_f64()/steps.to_f64()
+            let a = 1.0-t
+            let linear = a*y[i]+t*y[i+1]
+            if mode == "spline" {
+                out.push(linear + h[i]*h[i]*((a*a*a-a)*slopes[i]+(t*t*t-t)*slopes[i+1])/6.0)
+            } else if mode == "pchip" && last > 1 {
+                out.push(a*a*(1.0+2.0*t)*y[i]+t*t*(1.0+2.0*a)*y[i+1]+a*t*h[i]*(a*slopes[i]-t*slopes[i+1]))
+            } else { out.push(linear) }
+        }
+    }
+    out.push(y[last])
+    out
+}
+
+pub fn loft_sections(move sections: Vec<(f64,Vec<scalpta.math.Vec2>)>, segs: u64, exact: bool, align: bool, mode: str, steps: u64, thickness: f64) -> scalpta.mesh.PolyMesh fails { scalpta.ops.OpError } {
+    if sections.len() < 2 || thickness < 0.0 || !thickness.is_finite() { fail scalpta.ops.OpError.msg("loft requires at least two stations and nonnegative thickness") }
+    if mode != "linear" && mode != "pchip" && mode != "spline" { fail scalpta.ops.OpError.msg("loft: expected linear, pchip or spline") }
+    sections.sort_by { a,b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let n = sections[0].1.len()
+    for sec in sections {
+        if sec.1.len() != n {
+            if exact { fail scalpta.ops.OpError.msg("loft exact=true requires equal vertex counts") }
+            n = std.num.clamp(segs,8,128)
+        }
+    }
+    if n*sections.len()*steps > 1000000 || n > 4096 { fail scalpta.ops.OpError.msg("loft exceeds vertex budget") }
+    let z: Vec<f64> = []
+    let rings: Vec<Vec<scalpta.math.Vec2>> = []
+    for sec in sections {
+        if !sec.0.is_finite() || (!z.is_empty() && sec.0 <= z[z.len()-1]) { fail scalpta.ops.OpError.msg("loft requires distinct finite heights") }
+        z.push(sec.0)
+        let ring = scalpta.sketch2d.clean_loop(sec.1)
+        if ring.len() < 3 || n < 3 { fail scalpta.ops.OpError.msg("loft requires closed profiles") }
+        if scalpta.sketch2d.signed_area_2d(ring) < 0.0 { ring.reverse() }
+        if ring.len() != n { ring = resample_loop_2d(ring,n) }
+        if align && !rings.is_empty() {
+            let prev = rings[rings.len()-1]
+            let best = std.f64.INFINITY
+            let shift: u64 = 0
+            for k in 0..n {
+                let cost: f64 = 0.0
+                for j in 0..n {
+                    cost += prev[j].sub(ring[(j+k)%n]).len_sq()
+                    if cost >= best { break }
+                }
+                if cost < best { best = cost; shift = k }
+            }
+            if shift > 0 {
+                let orig = ring.clone()
+                for j in 0..n { ring[j] = orig[(j+shift)%n] }
+            }
+        }
+        rings.push(move ring)
+    }
+    let heights = interpolate(z,z,steps,"linear")
+    let sampled: Vec<(f64,Vec<scalpta.math.Vec2>)> = []
+    for height in heights { sampled.push((height,[])) }
+    for j in 0..n {
+        let xs: Vec<f64> = []
+        let ys: Vec<f64> = []
+        for ring in rings { xs.push(ring[j].x); ys.push(ring[j].y) }
+        let x = interpolate(z,xs,steps,mode)
+        let y = interpolate(z,ys,steps,mode)
+        for i in 0..heights.len() { sampled[i].1.push(scalpta.math.Vec2.new(x[i],y[i])) }
+    }
+    let mesh = make_loft(sampled,n)
+    if thickness <= 1e-9 { return mesh }
+    let _ = try mesh.faces.pop()
+    let _ = try mesh.faces.pop()
+    let count = mesh.verts.len()
+    let normals = Vec.filled(count,scalpta.math.Vec3.zero())
+    let walls = mesh.faces.len()
+    for i in 0..walls {
+        let q = mesh.faces[i].verts
+        let a = mesh.verts[q[2]].sub(mesh.verts[q[0]])
+        let b = mesh.verts[q[3]].sub(mesh.verts[q[1]])
+        let normal = a.cross(b)
+        for v in q { normals[v] = normals[v].add(normal) }
+        mesh.add_face(scalpta.mesh.Face.quad(q[0]+count,q[3]+count,q[2]+count,q[1]+count,"inner"))
+    }
+    for i in 0..count {
+        let inner = mesh.verts[i].sub(normals[i].normalized().scale(thickness))
+        mesh.verts.push(inner)
+    }
+    let top = count-n
+    for i in 0..n {
+        let j = (i+1)%n
+        mesh.add_face(scalpta.mesh.Face.quad(i,i+count,j+count,j,"bottom"))
+        mesh.add_face(scalpta.mesh.Face.quad(top+i,top+j,top+j+count,top+i+count,"top"))
+    }
+    mesh
+}

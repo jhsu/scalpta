@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace scalpta.fem
+
+pub fn analyze(path: str, opts: Options) -> str needs { std.sys.Fs } fails { FemError } {
+    let fmt = scalpta.convert.infer_format(path)
+    if fmt != "stl" && fmt != "obj" && fmt != "glb" && fmt != "3mf" { fail FemError { message: "expected .stl, .obj, .glb or .3mf" } }
+    let raw = std.sys.Fs.read(path) catch { _ => fail FemError { message: "could not read '$path'" } }
+    let parts = scalpta.convert.import_by_format(fmt,raw.view_of(),.Millimeter,.None,1.0) catch {
+        e => fail FemError { message: e.message }
+    }
+    let mesh = scalpta.mesh.PolyMesh.new()
+    for p in parts { mesh.merge_from(p.mesh) }
+    std.json.encode(solve(mesh,opts)?)
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cmd = args.get(1) ?? "help"
+    if cmd == "materials" {
+        let _ = try std.sys.Stdio.write_out("${std.json.encode(materials())}\n")
+        return 0
+    }
+    if cmd == "mcp" || cmd == "--mcp" { return scalpta.mcp.companion_main("fem",args.slice(2,args.len())) }
+    if cmd != "check" || args.len() < 9 || args.len() > 10 {
+        let _ = try std.sys.Stdio.write_out("scalpta fem materials | check <mesh> <material> <fixed> <load> <fx> <fy> <fz> [displacement_limit_mm] | mcp [--root DIR]\nUnits: mm, N, MPa. Planes: min_x, max_x, min_y, max_y, min_z, max_z.\n")
+        if cmd == "help" || cmd == "--help" || cmd == "-h" { return 0 }
+        return 2
+    }
+    let force: [f64;3] = [0.0;3]
+    let limit: Option<f64> = .None
+    for i in 6..args.len() {
+        let v = std.num.parse_f64(args[i]) catch { _ => { std.sys.Stdio.eprintln("invalid number '${args[i]}'"); return 2 } }
+        if i == 9 { limit = .Some(v) } else { force[i-6] = v }
+    }
+    let options = Options { material: args[3].clone(), fixed: args[4].clone(), load_face: args[5].clone(), force_n: force, displacement_limit_mm: limit }
+    let report = analyze(args[2],options) catch { e => { std.sys.Stdio.eprintln("FEM error: ${e.message}"); return 1 } }
+    let _ = try std.sys.Stdio.write_out("$report\n")
+    0
+}

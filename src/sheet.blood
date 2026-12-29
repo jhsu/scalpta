@@ -1,0 +1,1689 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scalpta contributors, 2026-12-25: Blood rewrite of Sculta by wrong-nebula
+// and the Sculta contributors (https://github.com/wrong-nebula/sculta).
+
+namespace scalpta.sheet
+
+// Pure-Blood sheet metal bend math, layered R12 DXF flat-pattern unfold,
+// and folded 3D solid builder with R12 DXF / STEP / GLB output and stdio MCP.
+
+pub struct SheetError {
+    pub message: str
+}
+
+priv fn sheet_err(message: str) -> SheetError {
+    SheetError { message: message.clone() }
+}
+
+pub struct SheetMaterial {
+    pub id: str
+    pub name: str
+    pub default_k_factor: f64
+    pub min_bend_radius_ratio: f64
+    pub density_g_cm3: f64
+}
+
+pub fn list_materials() -> Vec<SheetMaterial> {
+    let out: Vec<SheetMaterial> = []
+    out.push(SheetMaterial {
+        id: "alu5052"
+        name: "Aluminum 5052-H32"
+        default_k_factor: 0.40
+        min_bend_radius_ratio: 1.0
+        density_g_cm3: 2.68
+    })
+    out.push(SheetMaterial {
+        id: "alu6061"
+        name: "Aluminum 6061-T6"
+        default_k_factor: 0.42
+        min_bend_radius_ratio: 1.5
+        density_g_cm3: 2.70
+    })
+    out.push(SheetMaterial {
+        id: "mild_steel"
+        name: "Cold-Rolled Mild Steel (1018)"
+        default_k_factor: 0.44
+        min_bend_radius_ratio: 1.0
+        density_g_cm3: 7.87
+    })
+    out.push(SheetMaterial {
+        id: "stainless304"
+        name: "Stainless Steel 304"
+        default_k_factor: 0.45
+        min_bend_radius_ratio: 1.5
+        density_g_cm3: 8.00
+    })
+    out.push(SheetMaterial {
+        id: "copper"
+        name: "Copper C110"
+        default_k_factor: 0.38
+        min_bend_radius_ratio: 0.8
+        density_g_cm3: 8.96
+    })
+    out.push(SheetMaterial {
+        id: "brass"
+        name: "Brass C260"
+        default_k_factor: 0.40
+        min_bend_radius_ratio: 1.0
+        density_g_cm3: 8.53
+    })
+    out
+}
+
+pub fn lookup_material(id: str) -> SheetMaterial fails { SheetError } {
+    let key = scalpta.units.to_ascii_lower(id.trim())
+    let materials = list_materials()
+    for m in materials {
+        if m.id == key {
+            return m.clone()
+        }
+    }
+    fail sheet_err("unknown sheet material '$id'")
+}
+
+pub struct BendCalc {
+    pub thickness: f64
+    pub inside_radius: f64
+    pub angle_deg: f64
+    pub k_factor: f64
+    pub neutral_radius: f64
+    pub bend_allowance: f64
+    pub outside_setback: f64
+    pub bend_deduction: f64
+}
+
+pub fn compute_bend(
+    thickness: f64
+    inside_radius: f64
+    angle_deg: f64
+    k_factor: f64
+) -> BendCalc fails { SheetError } {
+    if !std.f64.is_finite(thickness) || thickness <= 1e-6 {
+        fail sheet_err("invalid sheet parameter: thickness must be > 0 (got ${scalpta.math.fmt_f64_trim(thickness, 12)})")
+    }
+    if !std.f64.is_finite(inside_radius) || inside_radius <= 1e-6 {
+        fail sheet_err("invalid sheet parameter: inside_radius must be > 0 (got ${scalpta.math.fmt_f64_trim(inside_radius, 12)})")
+    }
+    let abs_ang = std.f64.abs(angle_deg)
+    if !std.f64.is_finite(abs_ang) || abs_ang <= 1e-3 || abs_ang >= 179.5 {
+        fail sheet_err("invalid sheet parameter: angle_deg magnitude must be in (0, 179.5) (got ${scalpta.math.fmt_f64_trim(angle_deg, 12)})")
+    }
+    if !std.f64.is_finite(k_factor) || !(k_factor >= 0.05 && k_factor <= 0.95) {
+        fail sheet_err("invalid sheet parameter: k_factor must be in [0.05, 0.95] (got ${scalpta.math.fmt_f64_trim(k_factor, 12)})")
+    }
+    let neutral_radius = inside_radius + k_factor * thickness
+    let rad = scalpta.math.deg_to_rad(abs_ang)
+    let bend_allowance = rad * neutral_radius
+    let outside_setback = (inside_radius + thickness) * std.f64.tan(0.5 * rad)
+    let bend_deduction = 2.0 * outside_setback - bend_allowance
+    BendCalc {
+        thickness
+        inside_radius
+        angle_deg: abs_ang
+        k_factor
+        neutral_radius
+        bend_allowance
+        outside_setback
+        bend_deduction
+    }
+}
+
+@derive(Copy, Eq)
+pub enum FlangeEdge {
+    East
+    West
+    North
+    South
+}
+
+pub struct BendFlange {
+    pub edge: FlangeEdge
+    pub length: f64
+    pub angle_deg: f64
+    pub bend_radius: Option<f64>
+}
+
+pub struct SheetHole {
+    pub x: f64
+    pub y: f64
+    pub diameter: f64
+}
+
+pub struct SheetPart {
+    pub name: str
+    pub width: f64
+    pub depth: f64
+    pub thickness: f64
+    pub bend_radius: f64
+    pub material: Option<str>
+    pub k_factor: Option<f64>
+    pub flanges: Vec<BendFlange>
+    pub holes: Vec<SheetHole>
+}
+
+pub fn SheetPart.effective_k_factor(part: SheetPart) -> f64 fails { SheetError } {
+    if part.k_factor is .Some(k) {
+        if !std.f64.is_finite(k) || !(k >= 0.05 && k <= 0.95) {
+            fail sheet_err("invalid sheet parameter: k_factor must be in [0.05, 0.95] (got ${scalpta.math.fmt_f64_trim(k, 12)})")
+        }
+        return k
+    }
+    if part.material is .Some(mat_id) {
+        let mat = lookup_material(mat_id)?
+        return mat.default_k_factor
+    }
+    0.42
+}
+
+priv fn edge_debug(edge: FlangeEdge) -> str {
+    match edge {
+        .East => "East"
+        .West => "West"
+        .North => "North"
+        .South => "South"
+    }
+}
+
+priv fn edge_snake(edge: FlangeEdge) -> str {
+    match edge {
+        .East => "east"
+        .West => "west"
+        .North => "north"
+        .South => "south"
+    }
+}
+
+priv fn validate_part(part: SheetPart) -> f64 fails { SheetError } {
+    if !std.f64.is_finite(part.width) || part.width <= 1e-3 || !std.f64.is_finite(part.depth) || part.depth <= 1e-3 {
+        fail sheet_err("invalid sheet parameter: width and depth must be > 0")
+    }
+    if !std.f64.is_finite(part.thickness) || part.thickness <= 1e-3 {
+        fail sheet_err("invalid sheet parameter: thickness must be > 0")
+    }
+    if !std.f64.is_finite(part.bend_radius) || part.bend_radius <= 1e-3 {
+        fail sheet_err("invalid sheet parameter: bend_radius must be > 0")
+    }
+    let k = part.effective_k_factor()?
+    for f in part.flanges {
+        let r = f.bend_radius ?? part.bend_radius
+        let calc = compute_bend(part.thickness, r, f.angle_deg, k)?
+        if !std.f64.is_finite(f.length) || f.length <= calc.outside_setback + 1e-3 {
+            fail sheet_err("invalid sheet parameter: flange on ${edge_debug(f.edge)} length ${scalpta.math.fmt_f64(f.length, 3)} must exceed outside setback ${scalpta.math.fmt_f64(calc.outside_setback, 3)}")
+        }
+    }
+    for h in part.holes {
+        if !std.f64.is_finite(h.diameter) || h.diameter <= 1e-3 {
+            fail sheet_err("invalid sheet parameter: hole diameter must be > 0")
+        }
+    }
+    k
+}
+
+@derive(Copy, Eq)
+pub enum BendDirection {
+    Up
+    Down
+}
+
+pub fn BendDirection.to_snake(d: BendDirection) -> str {
+    match d {
+        .Up => "up"
+        .Down => "down"
+    }
+}
+
+pub struct FlatBendLine {
+    pub edge: FlangeEdge
+    pub direction: BendDirection
+    pub angle_deg: f64
+    pub radius: f64
+    pub bend_allowance: f64
+    pub start: [f64; 2]
+    pub end: [f64; 2]
+}
+
+pub struct FlatPattern {
+    pub name: str
+    pub thickness: f64
+    pub k_factor: f64
+    pub flat_width: f64
+    pub flat_depth: f64
+    pub cut_perimeter: f64
+    pub outer_contour: Vec<[f64; 2]>
+    pub bend_lines: Vec<FlatBendLine>
+    pub holes: Vec<SheetHole>
+}
+
+priv fn push_contour_pt(mut c: Vec<[f64; 2]>, p: [f64; 2]) {
+    if c.len() > 0 {
+        let last = c[c.len() - 1]
+        if std.f64.hypot(last[0] - p[0], last[1] - p[1]) < 1e-9 {
+            return
+        }
+    }
+    c.push(p)
+}
+
+pub fn unfold(part: SheetPart) -> FlatPattern fails { SheetError } {
+    let k = validate_part(part)?
+    let hw = part.width * 0.5
+    let hd = part.depth * 0.5
+    let ext_e: f64 = 0.0
+    let ext_w: f64 = 0.0
+    let ext_n: f64 = 0.0
+    let ext_s: f64 = 0.0
+    let bend_lines: Vec<FlatBendLine> = []
+
+    for f in part.flanges {
+        let r = f.bend_radius ?? part.bend_radius
+        let calc = compute_bend(part.thickness, r, f.angle_deg, k)?
+        let straight_leg = f.length - calc.outside_setback
+        let flat_add = f.length - calc.bend_deduction
+        let dir: BendDirection = if f.angle_deg >= 0.0 { .Up } else { .Down }
+        let bend_center_offset = calc.outside_setback - 0.5 * calc.bend_allowance
+        let ext = scalpta.math.max_f64(flat_add, straight_leg)
+        match f.edge {
+            .East => {
+                ext_e = ext
+                let bx = hw - bend_center_offset
+                bend_lines.push(FlatBendLine {
+                    edge: f.edge
+                    direction: dir
+                    angle_deg: std.f64.abs(f.angle_deg)
+                    radius: r
+                    bend_allowance: calc.bend_allowance
+                    start: [bx, -hd]
+                    end: [bx, hd]
+                })
+            }
+            .West => {
+                ext_w = ext
+                let bx = -hw + bend_center_offset
+                bend_lines.push(FlatBendLine {
+                    edge: f.edge
+                    direction: dir
+                    angle_deg: std.f64.abs(f.angle_deg)
+                    radius: r
+                    bend_allowance: calc.bend_allowance
+                    start: [bx, -hd]
+                    end: [bx, hd]
+                })
+            }
+            .North => {
+                ext_n = ext
+                let by = hd - bend_center_offset
+                bend_lines.push(FlatBendLine {
+                    edge: f.edge
+                    direction: dir
+                    angle_deg: std.f64.abs(f.angle_deg)
+                    radius: r
+                    bend_allowance: calc.bend_allowance
+                    start: [-hw, by]
+                    end: [hw, by]
+                })
+            }
+            .South => {
+                ext_s = ext
+                let by = -hd + bend_center_offset
+                bend_lines.push(FlatBendLine {
+                    edge: f.edge
+                    direction: dir
+                    angle_deg: std.f64.abs(f.angle_deg)
+                    radius: r
+                    bend_allowance: calc.bend_allowance
+                    start: [-hw, by]
+                    end: [hw, by]
+                })
+            }
+        }
+    }
+
+    let contour: Vec<[f64; 2]> = []
+    push_contour_pt(mut contour, [-hw, -hd - ext_s])
+    push_contour_pt(mut contour, [hw, -hd - ext_s])
+    if ext_s > 0.0 && ext_e > 0.0 {
+        push_contour_pt(mut contour, [hw, -hd])
+    }
+    push_contour_pt(mut contour, [hw + ext_e, -hd])
+    push_contour_pt(mut contour, [hw + ext_e, hd])
+    if ext_e > 0.0 && ext_n > 0.0 {
+        push_contour_pt(mut contour, [hw, hd])
+    }
+    push_contour_pt(mut contour, [hw, hd + ext_n])
+    push_contour_pt(mut contour, [-hw, hd + ext_n])
+    if ext_n > 0.0 && ext_w > 0.0 {
+        push_contour_pt(mut contour, [-hw, hd])
+    }
+    push_contour_pt(mut contour, [-hw - ext_w, hd])
+    push_contour_pt(mut contour, [-hw - ext_w, -hd])
+    if ext_w > 0.0 && ext_s > 0.0 {
+        push_contour_pt(mut contour, [-hw, -hd])
+    }
+
+    let cut_perimeter: f64 = 0.0
+    for i in 0..contour.len() {
+        let a = contour[i]
+        let b = contour[(i + 1) % contour.len()]
+        cut_perimeter += std.f64.hypot(b[0] - a[0], b[1] - a[1])
+    }
+    for h in part.holes {
+        cut_perimeter += scalpta.math.PI * h.diameter
+    }
+
+    FlatPattern {
+        name: part.name.clone()
+        thickness: part.thickness
+        k_factor: k
+        flat_width: part.width + ext_e + ext_w
+        flat_depth: part.depth + ext_n + ext_s
+        cut_perimeter
+        outer_contour: contour
+        bend_lines
+        holes: part.holes.clone()
+    }
+}
+
+priv fn push_f64_6(mut b: std.bytes.Bytes, v: f64) {
+    scalpta.math.push_f64_fixed(mut b, v, 6)
+}
+
+pub fn FlatPattern.to_r12_dxf(fp: FlatPattern) -> str {
+    let s = std.bytes.Bytes.new()
+    s.push_str("0\nSECTION\n2\nHEADER\n9\n$$ACADVER\n1\nAC1009\n9\n$$INSUNITS\n70\n4\n0\nENDSEC\n")
+    s.push_str("0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n4\n")
+    s.push_str("0\nLAYER\n2\nCUT\n70\n0\n62\n7\n6\nCONTINUOUS\n")
+    s.push_str("0\nLAYER\n2\nHOLE\n70\n0\n62\n3\n6\nCONTINUOUS\n")
+    s.push_str("0\nLAYER\n2\nBEND_UP\n70\n0\n62\n1\n6\nCONTINUOUS\n")
+    s.push_str("0\nLAYER\n2\nBEND_DOWN\n70\n0\n62\n5\n6\nCONTINUOUS\n")
+    s.push_str("0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n")
+
+    let n = fp.outer_contour.len()
+    for i in 0..n {
+        let a = fp.outer_contour[i]
+        let b = fp.outer_contour[(i + 1) % n]
+        s.push_str("0\nLINE\n8\nCUT\n10\n")
+        push_f64_6(mut s, a[0])
+        s.push_str("\n20\n")
+        push_f64_6(mut s, a[1])
+        s.push_str("\n30\n0.0\n11\n")
+        push_f64_6(mut s, b[0])
+        s.push_str("\n21\n")
+        push_f64_6(mut s, b[1])
+        s.push_str("\n31\n0.0\n")
+    }
+
+    for h in fp.holes {
+        s.push_str("0\nCIRCLE\n8\nHOLE\n10\n")
+        push_f64_6(mut s, h.x)
+        s.push_str("\n20\n")
+        push_f64_6(mut s, h.y)
+        s.push_str("\n30\n0.0\n40\n")
+        push_f64_6(mut s, h.diameter * 0.5)
+        s.push_str("\n")
+    }
+
+    for bl in fp.bend_lines {
+        let layer = match bl.direction {
+            .Up => "BEND_UP"
+            .Down => "BEND_DOWN"
+        }
+        s.push_str("0\nLINE\n8\n$layer\n10\n")
+        push_f64_6(mut s, bl.start[0])
+        s.push_str("\n20\n")
+        push_f64_6(mut s, bl.start[1])
+        s.push_str("\n30\n0.0\n11\n")
+        push_f64_6(mut s, bl.end[0])
+        s.push_str("\n21\n")
+        push_f64_6(mut s, bl.end[1])
+        s.push_str("\n31\n0.0\n")
+    }
+
+    s.push_str("0\nENDSEC\n0\nEOF\n")
+    s.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// JSON output helpers
+// ---------------------------------------------------------------------------
+
+priv fn json_decimals(av: f64) -> u64 {
+    if av < 10.0 { 14 }
+    else if av < 100.0 { 13 }
+    else if av < 1000.0 { 12 }
+    else if av < 10000.0 { 11 }
+    else if av < 100000.0 { 10 }
+    else if av < 1000000.0 { 9 }
+    else if av < 10000000.0 { 8 }
+    else if av < 100000000.0 { 7 }
+    else if av < 1000000000.0 { 6 }
+    else if av < 10000000000.0 { 5 }
+    else if av < 100000000000.0 { 4 }
+    else if av < 1000000000000.0 { 3 }
+    else if av < 10000000000000.0 { 2 }
+    else if av < 100000000000000.0 { 1 }
+    else { 0 }
+}
+
+priv fn push_json_num(mut b: std.bytes.Bytes, v: f64) {
+    if !std.f64.is_finite(v) {
+        b.push_str("0.0")
+        return
+    }
+    let av = std.f64.abs(v)
+    let dec = json_decimals(av)
+    let s = scalpta.math.fmt_f64_trim(v, dec)
+    b.push_str(s)
+    if !s.contains(".") && !s.contains("e") && !s.contains("E") {
+        b.push_str(".0")
+    }
+}
+
+priv fn push_json_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_str(scalpta.scene.json_escape(s))
+}
+
+pub fn BendCalc.to_json(c: BendCalc) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"thickness\":")
+    push_json_num(mut b, c.thickness)
+    b.push_str(",\"inside_radius\":")
+    push_json_num(mut b, c.inside_radius)
+    b.push_str(",\"angle_deg\":")
+    push_json_num(mut b, c.angle_deg)
+    b.push_str(",\"k_factor\":")
+    push_json_num(mut b, c.k_factor)
+    b.push_str(",\"neutral_radius\":")
+    push_json_num(mut b, c.neutral_radius)
+    b.push_str(",\"bend_allowance\":")
+    push_json_num(mut b, c.bend_allowance)
+    b.push_str(",\"outside_setback\":")
+    push_json_num(mut b, c.outside_setback)
+    b.push_str(",\"bend_deduction\":")
+    push_json_num(mut b, c.bend_deduction)
+    b.push_byte('}')
+    b.to_str() ?? "{}"
+}
+
+pub fn SheetMaterial.to_json(m: SheetMaterial) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"id\":")
+    push_json_str(mut b, m.id)
+    b.push_str(",\"name\":")
+    push_json_str(mut b, m.name)
+    b.push_str(",\"default_k_factor\":")
+    push_json_num(mut b, m.default_k_factor)
+    b.push_str(",\"min_bend_radius_ratio\":")
+    push_json_num(mut b, m.min_bend_radius_ratio)
+    b.push_str(",\"density_g_cm3\":")
+    push_json_num(mut b, m.density_g_cm3)
+    b.push_byte('}')
+    b.to_str() ?? "{}"
+}
+
+pub fn materials_to_json() -> str {
+    let b = std.bytes.Bytes.new()
+    let mats = list_materials()
+    b.push_byte('[')
+    for i in 0..mats.len() {
+        if i > 0 { b.push_byte(',') }
+        b.push_str(mats[i].to_json())
+    }
+    b.push_byte(']')
+    b.to_str() ?? "[]"
+}
+
+pub fn SheetHole.to_json(h: SheetHole) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"x\":")
+    push_json_num(mut b, h.x)
+    b.push_str(",\"y\":")
+    push_json_num(mut b, h.y)
+    b.push_str(",\"diameter\":")
+    push_json_num(mut b, h.diameter)
+    b.push_byte('}')
+    b.to_str() ?? "{}"
+}
+
+pub fn FlatBendLine.to_json(bl: FlatBendLine) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"edge\":")
+    push_json_str(mut b, edge_snake(bl.edge))
+    b.push_str(",\"direction\":")
+    push_json_str(mut b, bl.direction.to_snake())
+    b.push_str(",\"angle_deg\":")
+    push_json_num(mut b, bl.angle_deg)
+    b.push_str(",\"radius\":")
+    push_json_num(mut b, bl.radius)
+    b.push_str(",\"bend_allowance\":")
+    push_json_num(mut b, bl.bend_allowance)
+    b.push_str(",\"start\":[")
+    push_json_num(mut b, bl.start[0])
+    b.push_byte(',')
+    push_json_num(mut b, bl.start[1])
+    b.push_str("],\"end\":[")
+    push_json_num(mut b, bl.end[0])
+    b.push_byte(',')
+    push_json_num(mut b, bl.end[1])
+    b.push_str("]}")
+    b.to_str() ?? "{}"
+}
+
+pub fn FlatPattern.to_json(fp: FlatPattern) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"name\":")
+    push_json_str(mut b, fp.name)
+    b.push_str(",\"thickness\":")
+    push_json_num(mut b, fp.thickness)
+    b.push_str(",\"k_factor\":")
+    push_json_num(mut b, fp.k_factor)
+    b.push_str(",\"flat_width\":")
+    push_json_num(mut b, fp.flat_width)
+    b.push_str(",\"flat_depth\":")
+    push_json_num(mut b, fp.flat_depth)
+    b.push_str(",\"cut_perimeter\":")
+    push_json_num(mut b, fp.cut_perimeter)
+    b.push_str(",\"outer_contour\":[")
+    for i in 0..fp.outer_contour.len() {
+        if i > 0 { b.push_byte(',') }
+        let p = fp.outer_contour[i]
+        b.push_byte('[')
+        push_json_num(mut b, p[0])
+        b.push_byte(',')
+        push_json_num(mut b, p[1])
+        b.push_byte(']')
+    }
+    b.push_str("],\"bend_lines\":[")
+    for i in 0..fp.bend_lines.len() {
+        if i > 0 { b.push_byte(',') }
+        b.push_str(fp.bend_lines[i].to_json())
+    }
+    b.push_str("],\"holes\":[")
+    for i in 0..fp.holes.len() {
+        if i > 0 { b.push_byte(',') }
+        b.push_str(fp.holes[i].to_json())
+    }
+    b.push_str("]}")
+    b.to_str() ?? "{}"
+}
+
+// ---------------------------------------------------------------------------
+// SheetPart JSON parser
+// ---------------------------------------------------------------------------
+
+priv fn json_required_f64(root: std.json.DocNode, key: str) -> f64 fails { SheetError } {
+    let .Some(n) = root.get(key) else {
+        fail sheet_err("missing field `$key`")
+    }
+    if n.as_f64() is .Some(v) {
+        return v
+    }
+    fail sheet_err("invalid number for field `$key`")
+}
+
+priv fn json_required_str(root: std.json.DocNode, key: str) -> str fails { SheetError } {
+    let .Some(n) = root.get(key) else {
+        fail sheet_err("missing field `$key`")
+    }
+    if n.as_str() is .Some(v) {
+        return v
+    }
+    fail sheet_err("invalid string for field `$key`")
+}
+
+priv fn json_opt_f64(root: std.json.DocNode, key: str) -> Option<f64> fails { SheetError } {
+    if root.get(key) is .Some(n) {
+        if n.is_null() { return .None }
+        if n.as_f64() is .Some(v) { return .Some(v) }
+        fail sheet_err("invalid number for field `$key`")
+    }
+    .None
+}
+
+priv fn json_opt_str(root: std.json.DocNode, key: str) -> Option<str> fails { SheetError } {
+    if root.get(key) is .Some(n) {
+        if n.is_null() { return .None }
+        if n.as_str() is .Some(v) { return .Some(v) }
+        fail sheet_err("invalid string for field `$key`")
+    }
+    .None
+}
+
+pub fn parse_sheet_part(raw: str) -> SheetPart fails { SheetError } {
+    let doc = std.json.Doc.parse(raw) catch {
+        _ => fail sheet_err("invalid JSON")
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail sheet_err("expected a SheetPart JSON object")
+    }
+    let name = json_required_str(root, "name")?
+    let width = json_required_f64(root, "width")?
+    let depth = json_required_f64(root, "depth")?
+    let thickness = json_required_f64(root, "thickness")?
+    let bend_radius = json_required_f64(root, "bend_radius")?
+    let material = json_opt_str(root, "material")?
+    let k_factor = json_opt_f64(root, "k_factor")?
+
+    let flanges: Vec<BendFlange> = []
+    if root.get("flanges") is .Some(fv) {
+        if !fv.is_array() {
+            fail sheet_err("invalid array for field `flanges`")
+        }
+        for i in 0..fv.len() {
+            let .Some(fnode) = fv.at(i) else {
+                fail sheet_err("invalid flange entry $i")
+            }
+            if !fnode.is_object() {
+                fail sheet_err("invalid flange entry $i")
+            }
+            let edge_s = json_required_str(fnode, "edge")?
+            let edge: FlangeEdge = match edge_s {
+                "east" => .East
+                "west" => .West
+                "north" => .North
+                "south" => .South
+                _ => fail sheet_err("unknown flange edge '$edge_s'")
+            }
+            let length = json_required_f64(fnode, "length")?
+            let angle_deg = if fnode.get("angle_deg") is .Some(an) {
+                if an.as_f64() is .Some(v) { v } else { fail sheet_err("invalid number for field `angle_deg`") }
+            } else { 90.0 }
+            let bend_radius = json_opt_f64(fnode, "bend_radius")?
+            flanges.push(BendFlange { edge, length, angle_deg, bend_radius })
+        }
+    }
+
+    let holes: Vec<SheetHole> = []
+    if root.get("holes") is .Some(hv) {
+        if !hv.is_array() {
+            fail sheet_err("invalid array for field `holes`")
+        }
+        for i in 0..hv.len() {
+            let .Some(hnode) = hv.at(i) else {
+                fail sheet_err("invalid hole entry $i")
+            }
+            if !hnode.is_object() {
+                fail sheet_err("invalid hole entry $i")
+            }
+            let x = json_required_f64(hnode, "x")?
+            let y = json_required_f64(hnode, "y")?
+            let diameter = json_required_f64(hnode, "diameter")?
+            holes.push(SheetHole { x, y, diameter })
+        }
+    }
+
+    SheetPart {
+        name
+        width
+        depth
+        thickness
+        bend_radius
+        material
+        k_factor
+        flanges
+        holes
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Folded solid construction
+// ---------------------------------------------------------------------------
+
+pub struct SheetCylinder {
+    pub origin: scalpta.math.Vec3
+    pub axis: scalpta.math.Vec3
+    pub radius: f64
+}
+
+pub struct FoldedSheet {
+    pub mesh: scalpta.mesh.PolyMesh
+    pub cylinders: Vec<SheetCylinder>
+    pub analytic_cylinders: u64
+    pub analytic_planes: u64
+    pub watertight: bool
+    pub volume_mm3: f64
+}
+
+pub fn FoldedSheet.to_json(f: FoldedSheet) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"analytic_cylinders\":")
+    b.push_u64(f.analytic_cylinders)
+    b.push_str(",\"analytic_planes\":")
+    b.push_u64(f.analytic_planes)
+    b.push_str(",\"volume_mm3\":")
+    push_json_num(mut b, f.volume_mm3)
+    b.push_str(",\"watertight\":")
+    b.push_str(if f.watertight { "true" } else { "false" })
+    b.push_byte('}')
+    b.to_str() ?? "{}"
+}
+
+priv struct FlangeGeom {
+    edge_pos: f64
+    sign_x: f64
+    span_min: f64
+    span_max: f64
+    thickness: f64
+    r_in: f64
+    length: f64
+    angle_deg: f64
+    swap_xy: bool
+}
+
+priv fn bent_to_3d(u: f64, v: f64, z: f64, swap_xy: bool) -> scalpta.math.Vec3 {
+    if swap_xy {
+        scalpta.math.Vec3.new(v, u, z)
+    } else {
+        scalpta.math.Vec3.new(u, v, z)
+    }
+}
+
+priv fn make_bent_flange_solid(g: FlangeGeom) -> scalpta.mesh.PolyMesh {
+    let segs: u64 = 16
+    let abs_rad = scalpta.math.deg_to_rad(std.f64.abs(g.angle_deg))
+    let up = g.angle_deg >= 0.0
+    let r_out = g.r_in + g.thickness
+    let ossb = r_out * std.f64.tan(0.5 * abs_rad)
+    let straight_len = scalpta.math.max_f64(g.length - ossb, 0.05)
+
+    let u_tan = g.edge_pos - g.sign_x * ossb
+    let cz = if up { g.thickness + g.r_in } else { -g.r_in }
+    let z_inner_base = if up { g.thickness } else { 0.0 }
+    let cu = u_tan
+
+    let inner_pts: Vec<(f64, f64)> = Vec.with_capacity(segs + 2)
+    let outer_pts: Vec<(f64, f64)> = Vec.with_capacity(segs + 2)
+    for i in 0..=segs {
+        let th = abs_rad * i.to_f64() / segs.to_f64()
+        let (sn, cs) = std.f64.sin_cos(th)
+        let (iu, iz, ou, oz) = if up {
+            (
+                cu + g.sign_x * g.r_in * sn,
+                cz - g.r_in * cs,
+                cu + g.sign_x * r_out * sn,
+                cz - r_out * cs
+            )
+        } else {
+            (
+                cu + g.sign_x * g.r_in * sn,
+                cz + g.r_in * cs,
+                cu + g.sign_x * r_out * sn,
+                cz + r_out * cs
+            )
+        }
+        inner_pts.push((iu, iz))
+        outer_pts.push((ou, oz))
+    }
+    let (s_end, c_end) = std.f64.sin_cos(abs_rad)
+    let (tu, tz) = if up {
+        (g.sign_x * c_end, s_end)
+    } else {
+        (g.sign_x * c_end, -s_end)
+    }
+    let last_in = inner_pts[segs]
+    let last_out = outer_pts[segs]
+    inner_pts.push((last_in.0 + tu * straight_len, last_in.1 + tz * straight_len))
+    outer_pts.push((last_out.0 + tu * straight_len, last_out.1 + tz * straight_len))
+
+    let overlap = scalpta.math.max_f64(scalpta.math.min_f64(g.thickness * 0.5, ossb * 0.5), 0.2)
+    let anchor_u = u_tan - g.sign_x * overlap
+    let z_outer_base = if up { 0.0 } else { g.thickness }
+
+    let profile: Vec<(f64, f64)> = Vec.with_capacity(2 * segs + 6)
+    profile.push((anchor_u, z_inner_base))
+    for p in inner_pts {
+        profile.push(p)
+    }
+    let outer_rev = outer_pts.clone()
+    outer_rev.reverse()
+    for p in outer_rev {
+        profile.push(p)
+    }
+    profile.push((anchor_u, z_outer_base))
+
+    let n = profile.len()
+    let m = scalpta.mesh.PolyMesh.new()
+    let bot_idx: Vec<u64> = Vec.with_capacity(n)
+    let top_idx: Vec<u64> = Vec.with_capacity(n)
+    for p in profile {
+        let (u, z) = p
+        bot_idx.push(m.add_vert(bent_to_3d(u, g.span_min, z, g.swap_xy)))
+        top_idx.push(m.add_vert(bent_to_3d(u, g.span_max, z, g.swap_xy)))
+    }
+
+    for i in 0..n {
+        let j = (i + 1) % n
+        m.add_face(scalpta.mesh.Face.quad(bot_idx[i], bot_idx[j], top_idx[j], top_idx[i], "bend"))
+    }
+
+    let n_strip = inner_pts.len()
+    for k in 0..n_strip {
+        let i0 = k
+        let i1 = k + 1
+        let o0 = n - 1 - k
+        let o1 = n - 1 - (k + 1)
+        m.add_face(scalpta.mesh.Face.quad(bot_idx[i0], bot_idx[o0], bot_idx[o1], bot_idx[i1], "side"))
+        m.add_face(scalpta.mesh.Face.quad(top_idx[i0], top_idx[i1], top_idx[o1], top_idx[o0], "side"))
+    }
+
+    let inv = scalpta.invariants.compute(m)
+    if inv.signed_volume < 0.0 {
+        m.flip_winding()
+    }
+    m
+}
+
+priv fn flange_geom_for(
+    part: SheetPart
+    f: BendFlange
+    has_e: bool
+    has_w: bool
+    has_n: bool
+    has_s: bool
+    corner_relief: f64
+) -> FlangeGeom {
+    let hw = part.width * 0.5
+    let hd = part.depth * 0.5
+    let r = f.bend_radius ?? part.bend_radius
+    match f.edge {
+        .East => {
+            let s0 = if has_s { -hd + corner_relief } else { -hd }
+            let s1 = if has_n { hd - corner_relief } else { hd }
+            FlangeGeom {
+                edge_pos: hw
+                sign_x: 1.0
+                span_min: s0
+                span_max: s1
+                thickness: part.thickness
+                r_in: r
+                length: f.length
+                angle_deg: f.angle_deg
+                swap_xy: false
+            }
+        }
+        .West => {
+            let s0 = if has_s { -hd + corner_relief } else { -hd }
+            let s1 = if has_n { hd - corner_relief } else { hd }
+            FlangeGeom {
+                edge_pos: -hw
+                sign_x: -1.0
+                span_min: s0
+                span_max: s1
+                thickness: part.thickness
+                r_in: r
+                length: f.length
+                angle_deg: f.angle_deg
+                swap_xy: false
+            }
+        }
+        .North => {
+            let s0 = if has_w { -hw + corner_relief } else { -hw }
+            let s1 = if has_e { hw - corner_relief } else { hw }
+            FlangeGeom {
+                edge_pos: hd
+                sign_x: 1.0
+                span_min: s0
+                span_max: s1
+                thickness: part.thickness
+                r_in: r
+                length: f.length
+                angle_deg: f.angle_deg
+                swap_xy: true
+            }
+        }
+        .South => {
+            let s0 = if has_w { -hw + corner_relief } else { -hw }
+            let s1 = if has_e { hw - corner_relief } else { hw }
+            FlangeGeom {
+                edge_pos: -hd
+                sign_x: -1.0
+                span_min: s0
+                span_max: s1
+                thickness: part.thickness
+                r_in: r
+                length: f.length
+                angle_deg: f.angle_deg
+                swap_xy: true
+            }
+        }
+    }
+}
+
+priv fn geom_cylinders(g: FlangeGeom) -> Vec<SheetCylinder> {
+    let out: Vec<SheetCylinder> = []
+    let abs_rad = scalpta.math.deg_to_rad(std.f64.abs(g.angle_deg))
+    let up = g.angle_deg >= 0.0
+    let r_out = g.r_in + g.thickness
+    let ossb = r_out * std.f64.tan(0.5 * abs_rad)
+    let u_tan = g.edge_pos - g.sign_x * ossb
+    let cz = if up { g.thickness + g.r_in } else { -g.r_in }
+    let cu = u_tan
+    let mid = 0.5 * (g.span_min + g.span_max)
+    let origin = bent_to_3d(cu, mid, cz, g.swap_xy)
+    let axis = if g.swap_xy { scalpta.math.Vec3.unit_x() } else { scalpta.math.Vec3.unit_y() }
+    out.push(SheetCylinder { origin, axis, radius: g.r_in })
+    out.push(SheetCylinder { origin, axis, radius: r_out })
+    out
+}
+
+priv fn face_matches_cylinder(m: scalpta.mesh.PolyMesh, fi: u64, cyl: SheetCylinder) -> Option<bool> {
+    let f = m.faces[fi]
+    if !f.has_tag("bend") && !f.has_tag("cut") {
+        return .None
+    }
+    let normal = m.face_normal(fi)
+    if normal.len_sq() < 1e-12 { return .None }
+    let centroid = m.face_centroid(fi)
+    let axis = cyl.axis.normalized()
+    let rel = centroid.sub(cyl.origin)
+    let radial = rel.sub(axis.scale(rel.dot(axis)))
+    let rlen = radial.len()
+    if rlen < 1e-9 { return .None }
+    let tol = scalpta.math.max_f64(0.05 * cyl.radius, 0.01)
+    if std.f64.abs(rlen - cyl.radius) > tol { return .None }
+    let radial_unit = radial.normalized()
+    let align = normal.dot(radial_unit)
+    if std.f64.abs(align) < 0.98 { return .None }
+    .Some(align >= 0.0)
+}
+
+priv fn find_face_cylinder(
+    m: scalpta.mesh.PolyMesh
+    fi: u64
+    cylinders: Vec<SheetCylinder>
+) -> Option<(u64, bool)> {
+    for i in 0..cylinders.len() {
+        if face_matches_cylinder(m, fi, cylinders[i]) is .Some(same) {
+            return .Some((i, same))
+        }
+    }
+    .None
+}
+
+pub fn fold(part: SheetPart) -> FoldedSheet fails { SheetError } {
+    let k = validate_part(part)?
+    let hw = part.width * 0.5
+    let hd = part.depth * 0.5
+    let x_min: f64 = -hw
+    let x_max: f64 = hw
+    let y_min: f64 = -hd
+    let y_max: f64 = hd
+    let has_e = false
+    let has_w = false
+    let has_n = false
+    let has_s = false
+    for f in part.flanges {
+        let r = f.bend_radius ?? part.bend_radius
+        let calc = compute_bend(part.thickness, r, f.angle_deg, k)?
+        match f.edge {
+            .East => { x_max = hw - calc.outside_setback; has_e = true }
+            .West => { x_min = -hw + calc.outside_setback; has_w = true }
+            .North => { y_max = hd - calc.outside_setback; has_n = true }
+            .South => { y_min = -hd + calc.outside_setback; has_s = true }
+        }
+    }
+    if x_max <= x_min + 0.1 || y_max <= y_min + 0.1 {
+        fail sheet_err("invalid sheet parameter: base plate is too narrow for the requested bend radii/setbacks")
+    }
+
+    let solid = scalpta.primitives.make_box(x_max - x_min, y_max - y_min, part.thickness)
+    solid.translate(0.5 * (x_min + x_max), 0.5 * (y_min + y_max), 0.5 * part.thickness)
+
+    let corner_relief = part.bend_radius + part.thickness + 0.25
+    let cylinders: Vec<SheetCylinder> = []
+    let op_id: u64 = 2
+    for f in part.flanges {
+        let g = flange_geom_for(part, f, has_e, has_w, has_n, has_s, corner_relief)
+        let flange_mesh = make_bent_flange_solid(g)
+        for c in geom_cylinders(g) {
+            cylinders.push(move c)
+        }
+        op_id += 1
+        let res = scalpta.boolean.boolean_op(solid, flange_mesh, .Union, op_id)
+        solid = res.mesh.clone()
+        op_id += 1
+    }
+
+    for h in part.holes {
+        let cyl = scalpta.primitives.make_cyl(h.diameter * 0.5, part.thickness * 4.0, 24, 'z')
+        cyl.translate(h.x, h.y, 0.5 * part.thickness)
+        cylinders.push(SheetCylinder {
+            origin: scalpta.math.Vec3.new(h.x, h.y, 0.5 * part.thickness)
+            axis: scalpta.math.Vec3.unit_z()
+            radius: h.diameter * 0.5
+        })
+        op_id += 1
+        let res = scalpta.boolean.boolean_op(solid, cyl, .Difference, op_id)
+        solid = res.mesh.clone()
+        op_id += 1
+    }
+
+    let active_cylinders: Vec<SheetCylinder> = []
+    for c in cylinders {
+        let seen = false
+        for fi in 0..solid.faces.len() {
+            if face_matches_cylinder(solid, fi, c).is_some() {
+                seen = true
+                break
+            }
+        }
+        if seen { active_cylinders.push(move c) }
+    }
+
+    // Count connected planar patches after cuts and unions. A bend's
+    // tessellated strips belong to its cylinder, not to separate planes.
+    let planes: u64 = 0
+    for patch in scalpta.features.all_patches(solid) {
+        for fi in patch.indices {
+            if find_face_cylinder(solid,fi,active_cylinders).is_none() {
+                planes += 1
+                break
+            }
+        }
+    }
+    let inv = scalpta.invariants.compute(solid)
+    FoldedSheet {
+        mesh: solid
+        analytic_cylinders: active_cylinders.len()
+        analytic_planes: planes
+        cylinders: active_cylinders
+        watertight: inv.watertight && inv.non_manifold_edges == 0
+        volume_mm3: inv.volume
+    }
+}
+
+// ---------------------------------------------------------------------------
+// STEP export with planar + cylindrical surfaces
+// ---------------------------------------------------------------------------
+
+priv fn step_num(mut out: std.bytes.Bytes, v: f64) {
+    scalpta.math.push_f64_trim(mut out, v, 6)
+}
+
+priv fn step_direction(mut out: std.bytes.Bytes, id: u64, d: scalpta.math.Vec3) {
+    let u = if d.len_sq() > 1e-24 { d.normalized() } else { scalpta.math.Vec3.unit_x() }
+    out.push_str("#$id=DIRECTION('',(")
+    step_num(mut out, u.x)
+    out.push_byte(',')
+    step_num(mut out, u.y)
+    out.push_byte(',')
+    step_num(mut out, u.z)
+    out.push_str("));\n")
+}
+
+priv fn step_axis2(
+    mut out: std.bytes.Bytes
+    id_pt: u64
+    id_axis: u64
+    id_ref: u64
+    id_ax: u64
+    origin: scalpta.math.Vec3
+    axis: scalpta.math.Vec3
+    ref_v: scalpta.math.Vec3
+) {
+    out.push_str("#$id_pt=CARTESIAN_POINT('',(")
+    step_num(mut out, origin.x)
+    out.push_byte(',')
+    step_num(mut out, origin.y)
+    out.push_byte(',')
+    step_num(mut out, origin.z)
+    out.push_str("));\n")
+    step_direction(mut out, id_axis, axis)
+    step_direction(mut out, id_ref, ref_v)
+    out.push_str("#$id_ax=AXIS2_PLACEMENT_3D('',#$id_pt,#$id_axis,#$id_ref);\n")
+}
+
+priv fn ortho_ref(axis: scalpta.math.Vec3) -> scalpta.math.Vec3 {
+    let a = if axis.len_sq() > 1e-24 { axis.normalized() } else { scalpta.math.Vec3.unit_z() }
+    let preferred = scalpta.math.Vec3.unit_x()
+    let proj = preferred.sub(a.scale(preferred.dot(a)))
+    if proj.len_sq() > 1e-18 {
+        return proj.normalized()
+    }
+    let fallback = if std.f64.abs(a.x) < 0.9 { scalpta.math.Vec3.unit_x() } else { scalpta.math.Vec3.unit_y() }
+    fallback.cross(a).normalized()
+}
+
+pub fn FoldedSheet.to_step_bytes(f: FoldedSheet) -> Vec<u8> fails { SheetError } {
+    let m = f.mesh
+    if m.faces.is_empty() || m.verts.is_empty() {
+        fail sheet_err("geometry error: cannot export empty mesh to STEP")
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("ISO-10303-21;\nHEADER;\n")
+    out.push_str("FILE_DESCRIPTION(('Scalpta B-Rep export'),'2;1');\n")
+    out.push_str("FILE_NAME('scalpta.step','2026-01-01T00:00:00',('scalpta'),('scalpta'),'scalpta 0.2.0','scalpta','');\n")
+    out.push_str("FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n")
+    out.push_str("#1=APPLICATION_CONTEXT('automotive design');\n")
+    out.push_str("#2=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#1);\n")
+    out.push_str("#3=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));\n")
+    out.push_str("#4=(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.));\n")
+    out.push_str("#5=(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT());\n")
+    out.push_str("#6=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-6),#3,'distance_accuracy_value','confusion accuracy');\n")
+    out.push_str("#7=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#6)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#3,#4,#5)) REPRESENTATION_CONTEXT('Context #1','3D Context'));\n")
+    let id: u64 = 8
+
+    let cp_ids: Vec<u64> = Vec.with_capacity(m.verts.len())
+    let vp_ids: Vec<u64> = Vec.with_capacity(m.verts.len())
+    for v in m.verts {
+        let cid = id
+        id += 1
+        out.push_str("#$cid=CARTESIAN_POINT('',(")
+        step_num(mut out, v.x)
+        out.push_byte(',')
+        step_num(mut out, v.y)
+        out.push_byte(',')
+        step_num(mut out, v.z)
+        out.push_str("));\n")
+        cp_ids.push(cid)
+        let vid = id
+        id += 1
+        out.push_str("#$vid=VERTEX_POINT('',#$cid);\n")
+        vp_ids.push(vid)
+    }
+
+    let cyl_surf_ids: Vec<Option<u64>> = Vec.with_capacity(f.cylinders.len())
+    for _ in 0..f.cylinders.len() { cyl_surf_ids.push(.None) }
+
+    let face_ids: Vec<u64> = []
+    for fi in 0..m.faces.len() {
+        let face = m.faces[fi]
+        let n = face.verts.len()
+        if n < 3 { continue }
+        let fn_v = m.face_normal(fi)
+        if fn_v.len_sq() < 1e-12 { continue }
+        let p0 = m.verts[face.verts[0]]
+        let p1 = m.verts[face.verts[1]]
+        let ref_d = p1.sub(p0).normalized()
+
+        let o_edges: Vec<u64> = []
+        for k in 0..n {
+            let u = face.verts[k]
+            let v = face.verts[(k + 1) % n]
+            let dv = m.verts[v].sub(m.verts[u])
+            let dl = dv.len()
+            if dl < 1e-12 { continue }
+            let du = dv.div(dl)
+            let did = id
+            id += 1
+            step_direction(mut out, did, du)
+            let vec_id = id
+            id += 1
+            out.push_str("#$vec_id=VECTOR('',#$did,1.);\n")
+            let ln_id = id
+            id += 1
+            out.push_str("#$ln_id=LINE('',#${cp_ids[u]},#$vec_id);\n")
+            let ec_id = id
+            id += 1
+            out.push_str("#$ec_id=EDGE_CURVE('',#${vp_ids[u]},#${vp_ids[v]},#$ln_id,.T.);\n")
+            let oe_id = id
+            id += 1
+            out.push_str("#$oe_id=ORIENTED_EDGE('',*,*,#$ec_id,.T.);\n")
+            o_edges.push(oe_id)
+        }
+        if o_edges.len() < 3 { continue }
+        let el_id = id
+        id += 1
+        out.push_str("#$el_id=EDGE_LOOP('',(")
+        for k in 0..o_edges.len() {
+            if k > 0 { out.push_byte(',') }
+            out.push_str("#${o_edges[k]}")
+        }
+        out.push_str("));\n")
+        let fb_id = id
+        id += 1
+        out.push_str("#$fb_id=FACE_OUTER_BOUND('',#$el_id,.T.);\n")
+
+        let same_sense = true
+        let surf_id: u64 = 0
+        if find_face_cylinder(m, fi, f.cylinders) is .Some(pair) {
+            let (ci, same) = pair
+            same_sense = same
+            if cyl_surf_ids[ci] is .Some(existing) {
+                surf_id = existing
+            } else {
+                let cyl = f.cylinders[ci]
+                let axis = if cyl.axis.len_sq() > 1e-24 { cyl.axis.normalized() } else { scalpta.math.Vec3.unit_z() }
+                let ax_id = id
+                id += 1
+                let pt_id = id
+                id += 1
+                let axis_dir_id = id
+                id += 1
+                let ref_dir_id = id
+                id += 1
+                step_axis2(mut out, pt_id, axis_dir_id, ref_dir_id, ax_id, cyl.origin, axis, ortho_ref(axis))
+                surf_id = id
+                id += 1
+                out.push_str("#$surf_id=CYLINDRICAL_SURFACE('',#$ax_id,")
+                scalpta.math.push_f64_fixed(mut out, cyl.radius, 10)
+                out.push_str(");\n")
+                cyl_surf_ids[ci] = .Some(surf_id)
+            }
+        } else {
+            let nd_id = id
+            id += 1
+            step_direction(mut out, nd_id, fn_v)
+            let rd_id = id
+            id += 1
+            step_direction(mut out, rd_id, ref_d)
+            let ax_id = id
+            id += 1
+            out.push_str("#$ax_id=AXIS2_PLACEMENT_3D('',#${cp_ids[face.verts[0]]},#$nd_id,#$rd_id);\n")
+            surf_id = id
+            id += 1
+            out.push_str("#$surf_id=PLANE('',#$ax_id);\n")
+        }
+        let af_id = id
+        id += 1
+        let sense = if same_sense { ".T." } else { ".F." }
+        out.push_str("#$af_id=ADVANCED_FACE('',(#$fb_id),#$surf_id,$sense);\n")
+        face_ids.push(af_id)
+    }
+
+    let sh_id = id
+    id += 1
+    out.push_str("#$sh_id=CLOSED_SHELL('',(")
+    for k in 0..face_ids.len() {
+        if k > 0 { out.push_byte(',') }
+        out.push_str("#${face_ids[k]}")
+    }
+    out.push_str("));\n")
+    let sol_id = id
+    id += 1
+    out.push_str("#$sol_id=MANIFOLD_SOLID_BREP('sculta_sheet',#$sh_id);\n")
+    let rep_id = id
+    out.push_str("#$rep_id=ADVANCED_BREP_SHAPE_REPRESENTATION('scalpta',(#$sol_id),#7);\nENDSEC;\nEND-ISO-10303-21;\n")
+    out.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Stdio MCP server for sheet tools
+// ---------------------------------------------------------------------------
+
+priv fn json_rpc_ok(id_raw: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result_json}\n"
+}
+
+priv fn json_rpc_err(id_raw: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":$code,\"message\":${scalpta.scene.json_escape(message)}}}\n"
+}
+
+priv fn sheet_tools_list_json() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"tools\":[")
+    b.push_str("{\"name\":\"sheet_bend_calc\",\"description\":\"Compute bend allowance (BA), outside setback (OSSB), and bend deduction (BD).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"thickness\":{\"type\":\"number\"},\"inside_radius\":{\"type\":\"number\"},\"angle_deg\":{\"type\":\"number\"},\"k_factor\":{\"type\":\"number\"}},\"required\":[\"thickness\",\"inside_radius\",\"angle_deg\"]}},")
+    b.push_str("{\"name\":\"sheet_unfold\",\"description\":\"Unfold a SheetPart JSON spec into a flat pattern and R12 DXF (CUT/HOLE/BEND_UP/BEND_DOWN layers).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"part\":{\"type\":\"object\"}},\"required\":[\"part\"]}},")
+    b.push_str("{\"name\":\"sheet_fold\",\"description\":\"Fold a SheetPart JSON spec into an analytic watertight 3D solid (optionally exporting STEP/GLB).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"part\":{\"type\":\"object\"},\"out\":{\"type\":\"string\"}},\"required\":[\"part\"]}}")
+    b.push_str("]}")
+    b.to_str() ?? "{}"
+}
+
+priv fn tool_result_json(is_error: bool, payload_text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    push_json_str(mut b, payload_text)
+    b.push_str("}],\"isError\":")
+    b.push_str(if is_error { "true" } else { "false" })
+    b.push_str("}")
+    b.to_str() ?? "{}"
+}
+
+priv fn tool_error_payload(message: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"error\":")
+    push_json_str(mut b, message)
+    b.push_byte('}')
+    b.to_str() ?? "{\"error\":\"error\"}"
+}
+
+pub fn handle_mcp_request(line: str) -> Option<str> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+    let doc = std.json.Doc.parse(trimmed) catch {
+        _ => return .None
+    }
+    let root = doc.root()
+    let id_node = root.get("id")
+    if id_node.is_none() { return .None }
+    let id_raw = if id_node is .Some(n) { n.encode() } else { "" }
+    let method = if root.get("method") is .Some(m) { m.as_str() ?? "" } else { "" }
+    match method {
+        "initialize" => {
+            let res = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"scalpta-sheet\",\"version\":\"0.2.0\"}}"
+            .Some(json_rpc_ok(id_raw, res))
+        }
+        "tools/list" => .Some(json_rpc_ok(id_raw, sheet_tools_list_json()))
+        "tools/call" => {
+            let params_opt = root.get("params")
+            let name = if params_opt is .Some(p) && p.get("name") is .Some(n) { n.as_str() ?? "" } else { "" }
+            let args_opt: Option<std.json.DocNode> = if params_opt is .Some(p) && p.get("arguments") is .Some(a) { .Some(a) } else { .None }
+            let payload: str = match name {
+                "sheet_bend_calc" => {
+                    let t = if args_opt is .Some(a) && a.get("thickness") is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+                    let r = if args_opt is .Some(a) && a.get("inside_radius") is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+                    let ang = if args_opt is .Some(a) && a.get("angle_deg") is .Some(v) { v.as_f64() ?? 90.0 } else { 90.0 }
+                    let k = if args_opt is .Some(a) && a.get("k_factor") is .Some(v) { v.as_f64() ?? 0.42 } else { 0.42 }
+                    let calc = compute_bend(t, r, ang, k) catch {
+                        e => {
+                            let payload = tool_error_payload(e.message)
+                            return .Some(json_rpc_ok(id_raw, "{\"content\":[{\"type\":\"text\",\"text\":${scalpta.scene.json_escape(payload)}}],\"isError\":true}"))
+                        }
+                    }
+                    calc.to_json()
+                }
+                "sheet_unfold" => {
+                    let part_res: Result<SheetPart, SheetError> = if args_opt is .Some(a) && a.get("part") is .Some(pnode) && pnode.is_object() {
+                        try parse_sheet_part(pnode.encode())
+                    } else {
+                        .Err(sheet_err("missing field `part`"))
+                    }
+                    match part_res {
+                        .Err(e) => {
+                            let payload = tool_error_payload(e.message)
+                            return .Some(json_rpc_ok(id_raw, "{\"content\":[{\"type\":\"text\",\"text\":${scalpta.scene.json_escape(payload)}}],\"isError\":true}"))
+                        }
+                        .Ok(part) => {
+                            let fp = unfold(part) catch {
+                                e => {
+                                    let payload = tool_error_payload(e.message)
+                                    return .Some(json_rpc_ok(id_raw, "{\"content\":[{\"type\":\"text\",\"text\":${scalpta.scene.json_escape(payload)}}],\"isError\":true}"))
+                                }
+                            }
+                            let dxf = fp.to_r12_dxf()
+                            let b = std.bytes.Bytes.new()
+                            b.push_str("{\"dxf\":")
+                            push_json_str(mut b, dxf)
+                            b.push_str(",\"pattern\":")
+                            b.push_str(fp.to_json())
+                            b.push_byte('}')
+                            b.to_str() ?? "{}"
+                        }
+                    }
+                }
+                "sheet_fold" => {
+                    let part_res: Result<SheetPart, SheetError> = if args_opt is .Some(a) && a.get("part") is .Some(pnode) && pnode.is_object() {
+                        try parse_sheet_part(pnode.encode())
+                    } else {
+                        .Err(sheet_err("missing field `part`"))
+                    }
+                    match part_res {
+                        .Err(e) => {
+                            let payload = tool_error_payload(e.message)
+                            return .Some(json_rpc_ok(id_raw, "{\"content\":[{\"type\":\"text\",\"text\":${scalpta.scene.json_escape(payload)}}],\"isError\":true}"))
+                        }
+                        .Ok(part) => {
+                            let folded = fold(part) catch {
+                                e => {
+                                    let payload = tool_error_payload(e.message)
+                                    return .Some(json_rpc_ok(id_raw, "{\"content\":[{\"type\":\"text\",\"text\":${scalpta.scene.json_escape(payload)}}],\"isError\":true}"))
+                                }
+                            }
+                            folded.to_json()
+                        }
+                    }
+                }
+                other => {
+                    let payload = tool_error_payload("unknown tool '$other'")
+                    return .Some(json_rpc_ok(id_raw, "{\"content\":[{\"type\":\"text\",\"text\":${scalpta.scene.json_escape(payload)}}],\"isError\":true}"))
+                }
+            }
+            let result = tool_result_json(false, payload)
+            .Some(json_rpc_ok(id_raw, result))
+        }
+        _ => .Some(json_rpc_err(id_raw, -32601, "Method not found"))
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+priv fn print_usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("scalpta-sheet: bend | materials | unfold <spec.json> [out.dxf] | fold <spec.json> [out.step] | mcp\n") catch { _ => return 1 }
+    0
+}
+
+priv fn parse_f64_or(s: str, fallback: f64) -> f64 {
+    std.num.parse_f64(s) catch { _ => fallback }
+}
+
+priv fn pretty_or_compact(s: str) -> str {
+    std.json.format_pretty(s) catch { _ => s }
+}
+
+priv fn run_bend(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if args.len() < 5 {
+        std.sys.Stdio.eprintln("usage: sculta-sheet bend <thickness> <inside_radius> <angle_deg> [k_factor]")
+        return 2
+    }
+    let t = parse_f64_or(args[2], 0.0)
+    let r = parse_f64_or(args[3], 0.0)
+    let a = parse_f64_or(args[4], 90.0)
+    let k = if args.len() >= 6 { parse_f64_or(args[5], 0.42) } else { 0.42 }
+    let calc = compute_bend(t, r, a, k) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+    }
+    let txt = pretty_or_compact(calc.to_json())
+    std.sys.Stdio.write_out("$txt\n") catch { _ => return 1 }
+    0
+}
+
+priv fn run_materials() -> u8 needs { std.sys.Stdio } {
+    let txt = pretty_or_compact(materials_to_json())
+    std.sys.Stdio.write_out("$txt\n") catch { _ => return 1 }
+    0
+}
+
+priv fn run_unfold(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("usage: sculta-sheet unfold <spec.json> [out.dxf]")
+        return 2
+    }
+    let spec_path = args[2]
+    let raw = std.sys.Fs.read_text(spec_path) catch {
+        _ => { std.sys.Stdio.eprintln("error reading $spec_path: failed to read"); return 1 }
+    }
+    let part = parse_sheet_part(raw) catch {
+        e => { std.sys.Stdio.eprintln("invalid spec JSON: ${e.message}"); return 1 }
+    }
+    let fp = unfold(part) catch {
+        e => { std.sys.Stdio.eprintln("unfold failed: ${e.message}"); return 1 }
+    }
+    if args.len() >= 4 {
+        let out_path = args[3]
+        let dxf = fp.to_r12_dxf()
+        std.sys.Fs.write(out_path, std.bytes.of_str(dxf)) catch {
+            _ => { std.sys.Stdio.eprintln("write failed: $out_path"); return 1 }
+        }
+    }
+    let txt = pretty_or_compact(fp.to_json())
+    std.sys.Stdio.write_out("$txt\n") catch { _ => return 1 }
+    0
+}
+
+priv fn path_ext_lower(path: str) -> str {
+    let last_sep: i64 = -1
+    let last_dot: i64 = -1
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '/' || c == '\\' { last_sep = i.to_i64() }
+        else if c == '.' { last_dot = i.to_i64() }
+    }
+    if last_dot > last_sep + 1 {
+        let d = (last_dot + 1).to_u64()
+        scalpta.units.to_ascii_lower(path[d..].clone())
+    } else {
+        "step"
+    }
+}
+
+priv fn run_fold(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("usage: sculta-sheet fold <spec.json> [out.step|out.glb]")
+        return 2
+    }
+    let spec_path = args[2]
+    let raw = std.sys.Fs.read_text(spec_path) catch {
+        _ => { std.sys.Stdio.eprintln("error reading $spec_path: failed to read"); return 1 }
+    }
+    let part = parse_sheet_part(raw) catch {
+        e => { std.sys.Stdio.eprintln("invalid spec JSON: ${e.message}"); return 1 }
+    }
+    let folded = fold(part) catch {
+        e => { std.sys.Stdio.eprintln("fold failed: ${e.message}"); return 1 }
+    }
+    if args.len() >= 4 {
+        let out_path = args[3]
+        let ext = path_ext_lower(out_path)
+        let bytes: Vec<u8> = if ext == "step" || ext == "stp" {
+            folded.to_step_bytes() catch {
+                e => { std.sys.Stdio.eprintln("export failed: ${e.message}"); return 1 }
+            }
+        } else {
+            let opts = scalpta.convert.ConvertOptions {}
+            scalpta.convert.export_by_format(ext, ["sculta_solid"], [folded.mesh.clone()], .Millimeter, opts) catch {
+                e => { std.sys.Stdio.eprintln("export failed: ${e.message}"); return 1 }
+            }
+        }
+        std.sys.Fs.write(out_path, bytes) catch {
+            _ => { std.sys.Stdio.eprintln("write failed: $out_path"); return 1 }
+        }
+    }
+    let txt = folded.to_json()
+    std.sys.Stdio.write_out("$txt\n") catch { _ => return 1 }
+    0
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cmd = if args.len() >= 2 { args[1] } else { "help" }
+    match cmd {
+        "bend" => run_bend(args)
+        "materials" => run_materials()
+        "unfold" => run_unfold(args)
+        "fold" => run_fold(args)
+        "mcp" | "--mcp" => scalpta.mcp.companion_main("sheet",args.slice(2,args.len()))
+        _ => print_usage()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "sheet bend math and materials match standard formulas" {
+    let mat = lookup_material("alu5052")?
+    assert std.f64.abs(mat.default_k_factor - 0.40) < 1e-9
+    assert list_materials().len() >= 6
+    let c = compute_bend(2.0, 2.0, 90.0, 0.40)?
+    let expected_ba = scalpta.math.PI * 0.5 * 2.8
+    assert std.f64.abs(c.bend_allowance - expected_ba) < 1e-6
+    assert std.f64.abs(c.outside_setback - 4.0) < 1e-6
+    assert std.f64.abs(c.bend_deduction - (8.0 - expected_ba)) < 1e-6
+}
+
+priv fn sheet_test_part() -> SheetPart {
+    let flanges: Vec<BendFlange> = []
+    flanges.push(BendFlange { edge: .East, length: 20.0, angle_deg: 90.0, bend_radius: .None })
+    flanges.push(BendFlange { edge: .West, length: 20.0, angle_deg: -90.0, bend_radius: .None })
+    let holes: Vec<SheetHole> = []
+    holes.push(SheetHole { x: -10.0, y: 0.0, diameter: 5.0 })
+    holes.push(SheetHole { x: 10.0, y: 0.0, diameter: 5.0 })
+    SheetPart {
+        name: "u_bracket"
+        width: 60.0
+        depth: 30.0
+        thickness: 2.0
+        bend_radius: 2.0
+        material: .Some("alu5052")
+        k_factor: .None
+        flanges
+        holes
+    }
+}
+
+test "folded flat blank counts planar patches separately from bore strips" {
+    let blank = sheet_test_part()
+    blank.flanges.clear()
+    blank.holes.clear()
+    let plain = fold(blank)?
+    assert plain.analytic_planes == 6 && plain.analytic_cylinders == 0
+    blank.holes = sheet_test_part().holes
+    let drilled = fold(blank)?
+    assert drilled.analytic_planes == 6 && drilled.analytic_cylinders == blank.holes.len()
+    assert drilled.analytic_cylinders > 0
+}
+
+test "sheet unfold emits layered r12 dxf and fold builds watertight step" {
+    let bracket = sheet_test_part()
+    let fp = unfold(bracket)?
+    let bd = (compute_bend(2.0, 2.0, 90.0, 0.40)?).bend_deduction
+    let expected_flat_w = 60.0 + 2.0 * (20.0 - bd)
+    assert std.f64.abs(fp.flat_width - expected_flat_w) < 1e-6
+    assert fp.bend_lines.len() == 2
+    let has_up = false
+    let has_down = false
+    for b in fp.bend_lines {
+        if b.direction is .Up { has_up = true }
+        if b.direction is .Down { has_down = true }
+    }
+    assert has_up && has_down
+
+    let dxf = fp.to_r12_dxf()
+    assert dxf.contains("AC1009")
+    assert dxf.contains("\nCUT\n")
+    assert dxf.contains("\nHOLE\n")
+    assert dxf.contains("\nBEND_UP\n")
+    assert dxf.contains("\nBEND_DOWN\n")
+
+    let folded = fold(bracket)?
+    assert folded.watertight
+    assert folded.volume_mm3 > 1000.0
+    assert folded.analytic_cylinders >= 6
+    let step = folded.to_step_bytes()?
+    let step_txt = std.text.from_utf8_slice(step.view_of())?
+    assert step_txt.contains("MANIFOLD_SOLID_BREP")
+    assert step_txt.contains("CYLINDRICAL_SURFACE")
+}
+
+test "sheet parser, cli run, and stdio mcp round trip" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let spec = "{\"name\":\"bracket\",\"width\":60.0,\"depth\":30.0,\"thickness\":2.0,\"bend_radius\":2.0,\"material\":\"alu5052\",\"flanges\":[{\"edge\":\"east\",\"length\":20.0,\"angle_deg\":90.0}],\"holes\":[{\"x\":0.0,\"y\":0.0,\"diameter\":5.0}]}"
+        let part = parse_sheet_part(spec)?
+        assert part.flanges.len() == 1
+        let fp = unfold(part)?
+        assert fp.bend_lines.len() == 1
+
+        let rc = run(["sheet", "bend", "2", "2", "90", "0.4"])
+        assert rc == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("bend_allowance")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["sheet", "materials"]) == 0
+        let mats = std.sys.Stdio.Capture.stdout_text()?
+        assert mats.contains("alu5052") && mats.contains("stainless304")
+
+        std.sys.Fs.write("/spec.json", std.bytes.of_str(spec)) catch { _ => fail sheet_err("write failed") }
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["sheet", "unfold", "/spec.json", "/out.dxf"]) == 0
+        let dxf = std.sys.Fs.read_text("/out.dxf") catch { _ => "" }
+        assert dxf.contains("BEND_UP")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["sheet", "fold", "/spec.json", "/out.step"]) == 0
+        let step = std.sys.Fs.read_text("/out.step") catch { _ => "" }
+        assert step.contains("MANIFOLD_SOLID_BREP")
+        let fold_out = std.sys.Stdio.Capture.stdout_text()?
+        assert fold_out.contains("watertight")
+
+        let init = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}") ?? ""
+        assert init.contains("scalpta-sheet")
+        let list = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") ?? ""
+        assert list.contains("sheet_bend_calc") && list.contains("sheet_unfold") && list.contains("sheet_fold")
+        let call = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"sheet_bend_calc\",\"arguments\":{\"thickness\":2.0,\"inside_radius\":2.0,\"angle_deg\":90.0,\"k_factor\":0.4}}}") ?? ""
+        assert call.contains("bend_deduction") && call.contains("\"isError\":false")
+        let call_bad = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"sheet_bend_calc\",\"arguments\":{\"thickness\":0.0,\"inside_radius\":2.0,\"angle_deg\":90.0}}}") ?? ""
+        assert call_bad.contains("\"isError\":true")
+    }
+}

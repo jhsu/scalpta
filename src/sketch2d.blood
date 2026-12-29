@@ -35,6 +35,9 @@ pub fn signed_area_2d(pts: Vec<scalpta.math.Vec2>) -> f64 {
 pub fn clean_loop(pts: Vec<scalpta.math.Vec2>) -> Vec<scalpta.math.Vec2> {
     let out: Vec<scalpta.math.Vec2> = []
     for p in pts {
+        if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) {
+            continue
+        }
         if out.is_empty() || out[out.len() - 1].sub(p).len() > 1e-9 {
             out.push(p)
         }
@@ -172,8 +175,8 @@ pub fn chamfer2d(reg: Region2d, d: f64) -> Region2d {
             let e2 = next.sub(curr)
             let l1 = e1.len()
             let l2 = e2.len()
-            let c1 = scalpta.math.min_f64(dist, l1 * 0.45)
-            let c2 = scalpta.math.min_f64(dist, l2 * 0.45)
+            let c1 = scalpta.math.min_f64(dist, l1 * 0.48)
+            let c2 = scalpta.math.min_f64(dist, l2 * 0.48)
             if l1 > 1e-9 && l2 > 1e-9 {
                 out.push(curr.add(e1.scale(c1 / l1)))
                 out.push(curr.add(e2.scale(c2 / l2)))
@@ -187,9 +190,9 @@ pub fn chamfer2d(reg: Region2d, d: f64) -> Region2d {
 }
 
 pub fn fillet2d(reg: Region2d, r: f64, segs: u64) -> Region2d {
-    let rad = scalpta.math.abs_f64(r)
+    let rad = if std.f64.is_finite(r) { scalpta.math.abs_f64(r) } else { return reg.clone() }
     if rad <= 1e-9 { return reg.clone() }
-    let steps = if segs < 2 { 6 } else { segs }
+    let steps = scalpta.math.clamp_f64(segs.to_f64(), 2.0, 256.0).to_u64()
     let new_loops: Vec<Vec<scalpta.math.Vec2>> = []
     for lp in reg.loops {
         let n = lp.len()
@@ -204,24 +207,40 @@ pub fn fillet2d(reg: Region2d, r: f64, segs: u64) -> Region2d {
             let l1 = e1.len()
             let l2 = e2.len()
             if l1 <= 1e-9 || l2 <= 1e-9 {
-                out.push(curr)
+                push_unique_2d(mut out, curr)
                 continue
             }
             let u1 = e1.scale(1.0 / l1)
             let u2 = e2.scale(1.0 / l2)
-            let cos_th = scalpta.math.clamp_f64(u1.dot(u2), -0.999999, 0.999999)
-            let half_th = 0.5 * std.f64.acos(cos_th)
-            let tan_h = std.f64.tan(half_th)
-            if scalpta.math.abs_f64(tan_h) < 1e-6 {
-                out.push(curr)
+            let dot = scalpta.math.clamp_f64(u1.dot(u2), -1.0, 1.0)
+            let cross = u1.cross(u2)
+            let angle = std.f64.acos(dot)
+            if angle < 1e-3 || (scalpta.math.PI - angle) < 1e-3 || scalpta.math.abs_f64(cross) < 1e-9 {
+                push_unique_2d(mut out, curr)
                 continue
             }
-            let max_t = scalpta.math.min_f64(l1, l2) * 0.45
+            let half_th = 0.5 * angle
+            let tan_h = std.f64.tan(half_th)
+            if tan_h <= 1e-9 || std.f64.sin(half_th) <= 1e-9 {
+                push_unique_2d(mut out, curr)
+                continue
+            }
+            let max_t = scalpta.math.min_f64(l1, l2) * 0.48
             let t = scalpta.math.min_f64(rad / tan_h, max_t)
             let eff_r = t * tan_h
+            if eff_r <= 1e-9 {
+                push_unique_2d(mut out, curr)
+                continue
+            }
             let p_start = curr.add(u1.scale(t))
             let p_end = curr.add(u2.scale(t))
-            let bis = u1.add(u2).normalized()
+            let bis_raw = u1.add(u2)
+            let bl = bis_raw.len()
+            if bl <= 1e-12 {
+                push_unique_2d(mut out, curr)
+                continue
+            }
+            let bis = bis_raw.scale(1.0 / bl)
             let center_dist = eff_r / std.f64.sin(half_th)
             let center = curr.add(bis.scale(center_dist))
             let a0 = std.f64.atan2(p_start.y - center.y, p_start.x - center.x)
@@ -232,12 +251,196 @@ pub fn fillet2d(reg: Region2d, r: f64, segs: u64) -> Region2d {
             for k in 0..=steps {
                 let ang = a0 + da * (k.to_f64() / steps.to_f64())
                 let (sn, cs) = std.f64.sin_cos(ang)
-                out.push(scalpta.math.Vec2.new(center.x + eff_r * cs, center.y + eff_r * sn))
+                push_unique_2d(mut out, scalpta.math.Vec2.new(center.x + eff_r * cs, center.y + eff_r * sn))
             }
         }
         new_loops.push(clean_loop(out))
     }
     Region2d { loops: new_loops }
+}
+
+priv fn push_unique_2d(mut out: Vec<scalpta.math.Vec2>, p: scalpta.math.Vec2) {
+    if out.len() > 0 {
+        let last = out[out.len() - 1]
+        if std.f64.hypot(p.x - last.x, p.y - last.y) <= 1e-9 {
+            return
+        }
+    }
+    out.push(p)
+}
+
+priv fn clean_fillet2d_points(
+    pts_in: Vec<(f64, f64, f64)>
+    closed: bool
+) -> (Vec<(f64, f64, f64)>, Option<str>) {
+    if pts_in.len() > 512 {
+        return ([], .Some("fillet2d input length (${pts_in.len()}) exceeds limit (512)"))
+    }
+    let pts: Vec<(f64, f64, f64)> = []
+    for (x, y, r) in pts_in {
+        if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(r) {
+            return ([], .Some("fillet2d requires finite coordinates and radii"))
+        }
+        if r < 0.0 {
+            let rs = scalpta.math.fmt_f64_trim(r, 6)
+            return ([], .Some("fillet2d radius must be >= 0 (got $rs)"))
+        }
+        if pts.len() > 0 {
+            let last = pts[pts.len() - 1]
+            if std.f64.hypot(x - last.0, y - last.1) <= 1e-9 {
+                continue
+            }
+        }
+        pts.push((x, y, r))
+    }
+    if closed && pts.len() > 1 {
+        let first = pts[0]
+        let last = pts[pts.len() - 1]
+        if std.f64.hypot(first.0 - last.0, first.1 - last.1) <= 1e-9 {
+            let _ = try pts.pop()
+        }
+    }
+    let min_pts = if closed { 3 } else { 2 }
+    if pts.len() < min_pts {
+        return ([], .Some("fillet2d requires at least $min_pts distinct 2D points (got ${pts.len()})"))
+    }
+    (pts, .None)
+}
+
+priv fn fillet2d_per_corner_valid(
+    pts: Vec<(f64, f64, f64)>
+    segs_in: u64
+    closed: bool
+) -> Vec<scalpta.math.Vec2> {
+    let n = pts.len()
+    if n == 0 { return [] }
+    if !closed && n == 2 {
+        return [scalpta.math.Vec2.new(pts[0].0, pts[0].1), scalpta.math.Vec2.new(pts[1].0, pts[1].1)]
+    }
+    let segs = scalpta.math.clamp_f64(segs_in.to_f64(), 1.0, 64.0).to_u64()
+    let d_req: Vec<f64> = Vec.filled(n, 0.0)
+    let half_thetas: Vec<f64> = Vec.filled(n, 0.0)
+    let u1s: Vec<scalpta.math.Vec2> = Vec.filled(n, scalpta.math.Vec2.zero())
+    let u2s: Vec<scalpta.math.Vec2> = Vec.filled(n, scalpta.math.Vec2.zero())
+
+    for i in 0..n {
+        if !closed && (i == 0 || i == n - 1) {
+            continue
+        }
+        let r = pts[i].2
+        if r <= 1e-9 { continue }
+        let prev = pts[(i + n - 1) % n]
+        let curr = pts[i]
+        let next = pts[(i + 1) % n]
+        let v1 = scalpta.math.Vec2.new(prev.0 - curr.0, prev.1 - curr.1)
+        let v2 = scalpta.math.Vec2.new(next.0 - curr.0, next.1 - curr.1)
+        let l1 = v1.len()
+        let l2 = v2.len()
+        if l1 <= 1e-9 || l2 <= 1e-9 { continue }
+        let u1 = v1.scale(1.0 / l1)
+        let u2 = v2.scale(1.0 / l2)
+        let cross = u1.cross(u2)
+        if scalpta.math.abs_f64(cross) <= 1e-9 { continue }
+        let dot = scalpta.math.clamp_f64(u1.dot(u2), -1.0, 1.0)
+        let half_theta = 0.5 * std.f64.acos(dot)
+        let tan_half = std.f64.tan(half_theta)
+        if tan_half <= 1e-9 { continue }
+        d_req[i] = r / tan_half
+        half_thetas[i] = half_theta
+        u1s[i] = u1
+        u2s[i] = u2
+    }
+
+    let d_eff = d_req.clone()
+    let edge_count = if closed { n } else { n - 1 }
+    for e in 0..edge_count {
+        let i = e
+        let j = (e + 1) % n
+        let edge_len = std.f64.hypot(pts[j].0 - pts[i].0, pts[j].1 - pts[i].1)
+        let sum = d_req[i] + d_req[j]
+        let budget = edge_len * (1.0 - 1e-4)
+        if sum > budget && sum > 1e-12 {
+            let scale = budget / sum
+            let ci = d_req[i] * scale
+            let cj = d_req[j] * scale
+            if ci < d_eff[i] { d_eff[i] = ci }
+            if cj < d_eff[j] { d_eff[j] = cj }
+        }
+    }
+
+    let out: Vec<scalpta.math.Vec2> = Vec.with_capacity(n * (segs + 1))
+    for i in 0..n {
+        let curr = scalpta.math.Vec2.new(pts[i].0, pts[i].1)
+        let d = d_eff[i]
+        if d <= 1e-9 {
+            push_unique_2d(mut out, curr)
+            continue
+        }
+        let u1 = u1s[i]
+        let u2 = u2s[i]
+        let r_eff = d * std.f64.tan(half_thetas[i])
+        let bis_raw = u1.add(u2)
+        let bis_len = bis_raw.len()
+        if r_eff <= 1e-9 || bis_len <= 1e-12 {
+            push_unique_2d(mut out, curr)
+            continue
+        }
+        let t1 = scalpta.math.Vec2.new(curr.x + u1.x * d, curr.y + u1.y * d)
+        let t2 = scalpta.math.Vec2.new(curr.x + u2.x * d, curr.y + u2.y * d)
+        let bis = bis_raw.scale(1.0 / bis_len)
+        let dist_c = std.f64.hypot(d, r_eff)
+        let cx = curr.x + bis.x * dist_c
+        let cy = curr.y + bis.y * dist_c
+        let a1 = std.f64.atan2(t1.y - cy, t1.x - cx)
+        let a2 = std.f64.atan2(t2.y - cy, t2.x - cx)
+        let da = a2 - a1
+        while da <= -scalpta.math.PI { da += scalpta.math.TAU }
+        while da > scalpta.math.PI { da -= scalpta.math.TAU }
+        for k in 0..=segs {
+            let p = if k == 0 {
+                t1
+            } else if k == segs {
+                t2
+            } else {
+                let a = a1 + da * (k.to_f64() / segs.to_f64())
+                let (sn, cs) = std.f64.sin_cos(a)
+                scalpta.math.Vec2.new(cx + r_eff * cs, cy + r_eff * sn)
+            }
+            push_unique_2d(mut out, p)
+        }
+    }
+    if closed && out.len() > 1 {
+        let first = out[0]
+        let last = out[out.len() - 1]
+        if std.f64.hypot(first.x - last.x, first.y - last.y) <= 1e-9 {
+            let _ = try out.pop()
+        }
+    }
+    out
+}
+
+pub fn fillet2d_per_corner(
+    pts_in: Vec<(f64, f64, f64)>
+    segs_in: u64
+    closed: bool
+) -> Vec<scalpta.math.Vec2> {
+    let (pts, err) = clean_fillet2d_points(pts_in, closed)
+    if err is .Some(_) { return [] }
+    fillet2d_per_corner_valid(pts, segs_in, closed)
+}
+
+pub fn fillet2d_per_corner_checked(
+    pts_in: Vec<(f64, f64, f64)>
+    segs_in: u64
+    closed: bool
+) -> (Vec<scalpta.math.Vec2>, Option<str>) {
+    let (pts, err) = clean_fillet2d_points(pts_in, closed)
+    if err is .Some(msg) { return ([], .Some(msg)) }
+    let out = fillet2d_per_corner_valid(pts, segs_in, closed)
+    if out.len() > 4096 {
+        return ([], .Some("fillet2d output length (${out.len()}) exceeds limit (4096)"))
+    }
+    (out, .None)
 }
 
 pub fn offset2d(reg: Region2d, d: f64, round_join: bool, segs: u64) -> Region2d {
@@ -583,6 +786,25 @@ priv fn merge_hole_into_outer(
         let d = op.sub(hp).len()
         let penalty = if op.x >= hp.x - 1e-9 { 0.0 } else { 1e6 }
         if d + penalty < best_d {
+            // At a duplicated bridge vertex only one occurrence may have
+            // the new bridge inside its local interior angle.
+            let n = outer_pts.len()
+            let incoming = op.sub(outer_pts[(i+n-1)%n])
+            let outgoing = outer_pts[(i+1)%n].sub(op)
+            let ray = hp.sub(op)
+            let left = incoming.cross(ray) > 1e-12
+            let right = outgoing.cross(ray) > 1e-12
+            if incoming.cross(outgoing) >= 0.0 {
+                if !left || !right { continue }
+            } else if !left && !right { continue }
+            let clear = true
+            for j in 0..n {
+                if seg_intersect_2d(hp,op,outer_pts[j],outer_pts[(j+1)%n]) is .Some((t,_)) && t > 1e-9 && t < 1.0-1e-9 {
+                    clear = false
+                    break
+                }
+            }
+            if !clear { continue }
             best_d = d + penalty
             best_oi = i
         }
@@ -604,6 +826,179 @@ priv fn merge_hole_into_outer(
         out_i.push(outer_ids[i])
     }
     (out_p, out_i)
+}
+
+/// Coordinate plane for 2D profile extrusion.
+@derive(Copy, Eq)
+pub enum SketchPlane {
+    Xy
+    Xz
+    Yz
+}
+
+pub fn parse_sketch_plane(s: str) -> Option<SketchPlane> {
+    let t = scalpta.units.to_ascii_lower(s.trim())
+    match t {
+        "xy" => .Some(.Xy)
+        "xz" => .Some(.Xz)
+        "yz" => .Some(.Yz)
+        _ => .None
+    }
+}
+
+/// Reorient an XY-extruded mesh onto `plane` without flipping the extrusion axis sign,
+/// preserving outward face winding and updating cap tags to match the new orientation.
+pub fn orient_extrude_2d_plane(move m: scalpta.mesh.PolyMesh, plane: SketchPlane) -> scalpta.mesh.PolyMesh {
+    if plane is .Xy {
+        return m
+    }
+    match plane {
+        .Xz => {
+            for i in 0..m.verts.len() {
+                let v = m.verts[i]
+                m.verts[i] = scalpta.math.Vec3.new(v.x, v.z, v.y)
+            }
+            for fi in 0..m.faces.len() {
+                m.faces[fi].verts.reverse()
+                if !m.faces[fi].uvs.is_empty() {
+                    m.faces[fi].uvs.reverse()
+                }
+            }
+        }
+        .Yz => {
+            for i in 0..m.verts.len() {
+                let v = m.verts[i]
+                m.verts[i] = scalpta.math.Vec3.new(v.z, v.x, v.y)
+            }
+        }
+        .Xy => {}
+    }
+    for fi in 0..m.faces.len() {
+        let is_cap = m.faces[fi].has_tag("top") || m.faces[fi].has_tag("bottom")
+        if is_cap {
+            let n = m.face_normal(fi)
+            let new_tag = match plane {
+                .Xz => if n.y < 0.0 { "front" } else { "back" }
+                .Yz => if n.x < 0.0 { "left" } else { "right" }
+                .Xy => "top"
+            }
+            m.faces[fi].tags.clear()
+            m.faces[fi].tags.push(new_tag.clone())
+        }
+    }
+    m
+}
+
+priv fn dist_point_segment_2d(
+    p: scalpta.math.Vec2
+    a: scalpta.math.Vec2
+    b: scalpta.math.Vec2
+) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let l2 = dx * dx + dy * dy
+    if l2 < 1e-24 {
+        return std.f64.hypot(p.x - a.x, p.y - a.y)
+    }
+    let t = scalpta.math.clamp_f64(((p.x - a.x) * dx + (p.y - a.y) * dy) / l2, 0.0, 1.0)
+    let qx = a.x + dx * t
+    let qy = a.y + dy * t
+    std.f64.hypot(p.x - qx, p.y - qy)
+}
+
+priv fn side_2d(p: scalpta.math.Vec2, q: scalpta.math.Vec2, r: scalpta.math.Vec2) -> bool {
+    (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x) > 0.0
+}
+
+priv fn seg_gap_2d(
+    a: scalpta.math.Vec2
+    b: scalpta.math.Vec2
+    c: scalpta.math.Vec2
+    d: scalpta.math.Vec2
+) -> f64 {
+    if side_2d(a, b, c) != side_2d(a, b, d) && side_2d(c, d, a) != side_2d(c, d, b) {
+        return 0.0
+    }
+    let g1 = dist_point_segment_2d(a, c, d)
+    let g2 = dist_point_segment_2d(b, c, d)
+    let g3 = dist_point_segment_2d(c, a, b)
+    let g4 = dist_point_segment_2d(d, a, b)
+    scalpta.math.min_f64(scalpta.math.min_f64(g1, g2), scalpta.math.min_f64(g3, g4))
+}
+
+priv fn outlines_touch_2d(
+    p: Vec<scalpta.math.Vec2>
+    q: Vec<scalpta.math.Vec2>
+    tol: f64
+) -> bool {
+    let pn = p.len()
+    let qn = q.len()
+    if pn < 2 || qn < 2 { return false }
+    for i in 0..pn {
+        let a = p[i]
+        let b = p[(i + 1) % pn]
+        let ax0 = scalpta.math.min_f64(a.x, b.x)
+        let ax1 = scalpta.math.max_f64(a.x, b.x)
+        let ay0 = scalpta.math.min_f64(a.y, b.y)
+        let ay1 = scalpta.math.max_f64(a.y, b.y)
+        for j in 0..qn {
+            let c = q[j]
+            let d = q[(j + 1) % qn]
+            let cx0 = scalpta.math.min_f64(c.x, d.x)
+            let cx1 = scalpta.math.max_f64(c.x, d.x)
+            let cy0 = scalpta.math.min_f64(c.y, d.y)
+            let cy1 = scalpta.math.max_f64(c.y, d.y)
+            if ax1 + tol < cx0 || cx1 + tol < ax0 || ay1 + tol < cy0 || cy1 + tol < ay0 {
+                continue
+            }
+            if seg_gap_2d(a, b, c, d) <= tol {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Validate explicit extrusion holes against an outer contour. Returns an actionable error string
+/// when a hole leaves the outer outline, touches it, or holes overlap/touch/nest each other.
+pub fn validate_extrude_holes_2d(
+    outer: Vec<scalpta.math.Vec2>
+    holes: Vec<Vec<scalpta.math.Vec2>>
+) -> Option<str> {
+    if outer.len() < 3 { return .None }
+    let min_x = std.f64.INFINITY
+    let max_x = std.f64.NEG_INFINITY
+    let min_y = std.f64.INFINITY
+    let max_y = std.f64.NEG_INFINITY
+    for p in outer {
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+    }
+    let size = std.f64.hypot(max_x - min_x, max_y - min_y)
+    let tol = 1e-9 * size
+    for hi in 0..holes.len() {
+        let h = holes[hi]
+        if h.len() < 3 { continue }
+        let inside = point_in_loop_2d(h[0], outer)
+        if !inside || outlines_touch_2d(h, outer, tol) {
+            return .Some("extrude2d: hole $hi must lie strictly inside the outer outline; move it, make it smaller, or subtract it as a separate cut")
+        }
+    }
+    for j in 0..holes.len() {
+        let b = holes[j]
+        if b.len() < 3 { continue }
+        for i in 0..j {
+            let a = holes[i]
+            if a.len() < 3 { continue }
+            let overlap = point_in_loop_2d(a[0], b) || point_in_loop_2d(b[0], a) || outlines_touch_2d(a, b, tol)
+            if overlap {
+                return .Some("extrude2d: holes $i and $j overlap or touch; move them apart or merge them into one hole")
+            }
+        }
+    }
+    .None
 }
 
 /// Extrude a 2D Region (outer CCW loops + CW hole loops) from `z0` to `z1` into a watertight PolyMesh.
@@ -740,4 +1135,151 @@ test "2d sketch boolean and extrude with hole is watertight" {
     assert inv.boundary_edges == 0
     assert inv.genus == 1
     assert inv.volume > 3.5 && inv.volume < 4.0
+}
+
+test "per-corner fillet2d handles mixed radii, clamping, and open polylines" {
+    let pts: Vec<(f64, f64, f64)> = [
+        (0.0, 0.0, 0.0),
+        (16.0, 0.0, 2.0),
+        (16.0, 10.0, 1.5),
+        (0.0, 10.0, 0.0)
+    ]
+    let (corners, err) = fillet2d_per_corner_checked(pts, 4, true)
+    assert err.is_none()
+    assert corners.len() > 4
+    let area = signed_area_2d(clean_loop(corners.clone()))
+    assert area > 150.0 && area < 160.0
+
+    let outer = Region2d.from_loop(corners.clone())
+    let mesh = extrude_region_2d(outer, 0.0, 2.0)
+    let inv = scalpta.invariants.compute(mesh)
+    assert inv.watertight && inv.consistent_winding && inv.non_manifold_edges == 0
+    assert inv.volume > 300.0 && inv.volume < 320.0
+
+    let open_pts: Vec<(f64, f64, f64)> = [
+        (0.0, 0.0, 0.0),
+        (10.0, 0.0, 2.0),
+        (10.0, 10.0, 0.0)
+    ]
+    let (open, open_err) = fillet2d_per_corner_checked(open_pts, 4, false)
+    assert open_err.is_none()
+    assert open.len() >= 5
+    assert open[0].sub(scalpta.math.Vec2.new(0.0, 0.0)).len() < 1e-9
+    assert open[open.len() - 1].sub(scalpta.math.Vec2.new(10.0, 10.0)).len() < 1e-9
+
+    let tiny: Vec<(f64, f64, f64)> = [(0.0, 0.0, 100.0), (1.0, 0.0, 100.0), (1.0, 1.0, 100.0)]
+    let (clamped, clamp_err) = fillet2d_per_corner_checked(tiny, 2, true)
+    assert clamp_err.is_none()
+    assert clamped.len() >= 3
+
+    let bad_r: Vec<(f64, f64, f64)> = [(0.0, 0.0, -1.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)]
+    let (_, r_err) = fillet2d_per_corner_checked(bad_r, 4, true)
+    assert r_err.is_some()
+    let short: Vec<(f64, f64, f64)> = [(0.0, 0.0, 1.0), (1.0, 0.0, 1.0)]
+    let (_, short_err) = fillet2d_per_corner_checked(short, 4, true)
+    assert short_err.is_some()
+}
+
+test "extrude2d plane orientation preserves volume and retags caps" {
+    let reg = rect2d(16.0, 10.0, 0.0, 0.0, 0.0, 4)
+    let m_xz = orient_extrude_2d_plane(extrude_region_2d(reg.clone(), -3.0, 3.0), .Xz)
+    let inv_xz = scalpta.invariants.compute(m_xz)
+    assert inv_xz.watertight && inv_xz.consistent_winding && inv_xz.non_manifold_edges == 0
+    assert scalpta.math.abs_f64(inv_xz.volume - 960.0) < 1e-6
+    let s_xz = m_xz.aabb().size()
+    assert scalpta.math.abs_f64(s_xz.x - 16.0) < 1e-9
+    assert scalpta.math.abs_f64(s_xz.y - 6.0) < 1e-9
+    assert scalpta.math.abs_f64(s_xz.z - 10.0) < 1e-9
+    assert inv_xz.tags.lookup("front") is .Some(_)
+    assert inv_xz.tags.lookup("back") is .Some(_)
+    assert inv_xz.tags.lookup("top") is .None
+
+    let m_yz = orient_extrude_2d_plane(extrude_region_2d(reg.clone(), -3.0, 3.0), .Yz)
+    let inv_yz = scalpta.invariants.compute(m_yz)
+    assert inv_yz.watertight && inv_yz.consistent_winding && inv_yz.non_manifold_edges == 0
+    assert scalpta.math.abs_f64(inv_yz.volume - 960.0) < 1e-6
+    let s_yz = m_yz.aabb().size()
+    assert scalpta.math.abs_f64(s_yz.x - 6.0) < 1e-9
+    assert scalpta.math.abs_f64(s_yz.y - 16.0) < 1e-9
+    assert scalpta.math.abs_f64(s_yz.z - 10.0) < 1e-9
+    assert inv_yz.tags.lookup("left") is .Some(_)
+    assert inv_yz.tags.lookup("right") is .Some(_)
+
+    let m_xy = orient_extrude_2d_plane(extrude_region_2d(reg, -3.0, 3.0), .Xy)
+    let inv_xy = scalpta.invariants.compute(m_xy)
+    assert inv_xy.watertight && inv_xy.tags.lookup("top") is .Some(_) && inv_xy.tags.lookup("bottom") is .Some(_)
+    assert parse_sketch_plane("XZ") is .Some(.Xz)
+    assert parse_sketch_plane("bad") is .None
+}
+
+test "extrude hole validation rejects outside, touching, and overlapping holes" {
+    let outer: Vec<scalpta.math.Vec2> = [
+        scalpta.math.Vec2.new(0.0, 0.0),
+        scalpta.math.Vec2.new(6.0, 0.0),
+        scalpta.math.Vec2.new(1.5, 4.0)
+    ]
+    let outside: Vec<Vec<scalpta.math.Vec2>> = [[
+        scalpta.math.Vec2.new(5.0, 3.0),
+        scalpta.math.Vec2.new(6.0, 3.0),
+        scalpta.math.Vec2.new(6.0, 3.5),
+        scalpta.math.Vec2.new(5.0, 3.5)
+    ]]
+    match validate_extrude_holes_2d(outer.clone(), outside) {
+        .Some(msg) => assert msg.contains("hole 0 must lie strictly inside"),
+        .None => assert false
+    }
+    let touching: Vec<Vec<scalpta.math.Vec2>> = [[
+        scalpta.math.Vec2.new(1.5, 0.0),
+        scalpta.math.Vec2.new(3.0, 0.0),
+        scalpta.math.Vec2.new(2.0, 1.0)
+    ]]
+    match validate_extrude_holes_2d(outer.clone(), touching) {
+        .Some(msg) => assert msg.contains("hole 0 must lie strictly inside"),
+        .None => assert false
+    }
+    let overlapping: Vec<Vec<scalpta.math.Vec2>> = [
+        [
+            scalpta.math.Vec2.new(1.2, 0.6),
+            scalpta.math.Vec2.new(2.4, 0.6),
+            scalpta.math.Vec2.new(1.8, 1.8)
+        ],
+        [
+            scalpta.math.Vec2.new(1.8, 0.5),
+            scalpta.math.Vec2.new(3.4, 0.5),
+            scalpta.math.Vec2.new(3.4, 1.4),
+            scalpta.math.Vec2.new(1.8, 1.4)
+        ]
+    ]
+    match validate_extrude_holes_2d(outer.clone(), overlapping) {
+        .Some(msg) => assert msg.contains("holes 0 and 1 overlap"),
+        .None => assert false
+    }
+    let valid: Vec<Vec<scalpta.math.Vec2>> = [[
+        scalpta.math.Vec2.new(1.0, 0.5),
+        scalpta.math.Vec2.new(2.0, 0.5),
+        scalpta.math.Vec2.new(1.5, 1.5)
+    ]]
+    assert validate_extrude_holes_2d(outer, valid).is_none()
+}
+
+test "uniform fillet2d skips collinear points and extrudes watertight" {
+    let reg = Region2d.from_loop([
+        scalpta.math.Vec2.new(0.0, 0.0),
+        scalpta.math.Vec2.new(2.0, 0.0),
+        scalpta.math.Vec2.new(4.0, 0.0),
+        scalpta.math.Vec2.new(4.0, 4.0),
+        scalpta.math.Vec2.new(0.0, 4.0)
+    ])
+    let rounded = fillet2d(reg, 1.0, 4)
+    let area = signed_area_2d(clean_loop(rounded.loops[0].clone()))
+    assert area > 13.0 && area < 16.0
+    let mesh = extrude_region_2d(rounded, 0.0, 1.0)
+    let inv = scalpta.invariants.compute(mesh)
+    assert inv.watertight && inv.consistent_winding && inv.non_manifold_edges == 0
+    assert inv.volume > 13.0 && inv.volume < 16.0
+
+    let star = fillet2d(rect2d(10.0, 8.0, 0.0, 0.0, 0.0, 4), 8.0, 4)
+    let star_mesh = extrude_region_2d(star, 0.0, 1.0)
+    let star_inv = scalpta.invariants.compute(star_mesh)
+    assert star_inv.watertight && star_inv.consistent_winding && star_inv.volume > 0.0
 }

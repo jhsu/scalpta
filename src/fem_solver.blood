@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace scalpta.fem
+
+pub struct FemError { pub message: str }
+
+@derive(std.Json)
+pub struct Material {
+    pub id: str
+    pub name: str
+    pub youngs_modulus_mpa: f64
+    pub poissons_ratio: f64
+    pub yield_strength_mpa: f64
+    pub density_kg_m3: f64
+}
+
+pub fn materials() -> Vec<Material> {
+    [
+        Material { id: "alu6061", name: "Aluminum 6061-T6", youngs_modulus_mpa: 68900.0, poissons_ratio: 0.33, yield_strength_mpa: 276.0, density_kg_m3: 2700.0 },
+        Material { id: "steel1018", name: "Mild Steel 1018", youngs_modulus_mpa: 205000.0, poissons_ratio: 0.29, yield_strength_mpa: 370.0, density_kg_m3: 7870.0 },
+        Material { id: "steel304", name: "Stainless Steel 304", youngs_modulus_mpa: 193000.0, poissons_ratio: 0.29, yield_strength_mpa: 215.0, density_kg_m3: 8000.0 },
+        Material { id: "ti6al4v", name: "Titanium Ti-6Al-4V", youngs_modulus_mpa: 113800.0, poissons_ratio: 0.342, yield_strength_mpa: 880.0, density_kg_m3: 4430.0 },
+        Material { id: "pla", name: "PLA (3D Printed)", youngs_modulus_mpa: 3500.0, poissons_ratio: 0.36, yield_strength_mpa: 50.0, density_kg_m3: 1240.0 },
+        Material { id: "petg", name: "PETG (3D Printed)", youngs_modulus_mpa: 2100.0, poissons_ratio: 0.38, yield_strength_mpa: 45.0, density_kg_m3: 1270.0 },
+        Material { id: "abs", name: "ABS", youngs_modulus_mpa: 2300.0, poissons_ratio: 0.35, yield_strength_mpa: 40.0, density_kg_m3: 1040.0 },
+        Material { id: "nylon", name: "Nylon PA12", youngs_modulus_mpa: 2700.0, poissons_ratio: 0.39, yield_strength_mpa: 60.0, density_kg_m3: 1140.0 },
+        Material { id: "delrin", name: "Acetal (Delrin / POM)", youngs_modulus_mpa: 3100.0, poissons_ratio: 0.35, yield_strength_mpa: 68.0, density_kg_m3: 1410.0 }
+    ]
+}
+
+priv fn plane(name: str) -> u64 fails { FemError } {
+    match scalpta.units.to_ascii_lower(name.trim()) {
+        "min_x" | "-x" | "left" => 0
+        "max_x" | "+x" | "right" | "x" => 1
+        "min_y" | "-y" | "front" => 2
+        "max_y" | "+y" | "back" | "y" => 3
+        "min_z" | "-z" | "bottom" => 4
+        "max_z" | "+z" | "top" | "z" => 5
+        _ => fail FemError { message: "unknown boundary plane '$name'" }
+    }
+}
+
+pub struct Options {
+    pub material: str
+    pub fixed: str
+    pub load_face: str
+    pub force_n: [f64;3]
+    pub max_grid_cells: u64 = 32
+    pub min_grid_cells: u64 = 2
+    pub scale_to_mm: f64 = 1.0
+    pub target_safety_factor: f64 = 2.0
+    pub displacement_limit_mm: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct Report {
+    pub material: str
+    pub grid_dims: Vec<u64>
+    pub active_elements: u64
+    pub active_nodes: u64
+    pub dof_count: u64
+    pub pcg_iterations: u64
+    pub relative_residual: f64
+    pub converged: bool
+    pub max_displacement_mm: f64
+    pub max_displacement_xyz_mm: Vec<f64>
+    pub displacement_limit_mm: f64
+    pub max_von_mises_mpa: f64
+    pub yield_strength_mpa: f64
+    pub safety_factor: f64
+    pub target_safety_factor: f64
+    pub pass: bool
+    pub summary: str
+}
+
+priv fn max_stress(els: Vec<[u64;24]>, stress: Vec<f64>, u: Vec<f64>) -> f64 {
+    let sum: Vec<f64> = Vec.filled(2*u.len(),0.0)
+    let count: Vec<f64> = Vec.filled(u.len()/3,0.0)
+    for e in els {
+        for i in 0..8 {
+            let node = e[3*i]/3
+            count[node] += 1.0
+            for j in 0..6 {
+                let s = 0.0
+                for k in 0..24 { s += stress[(6*i+j)*24+k]*u[e[k]] }
+                sum[6*node+j] += s
+            }
+        }
+    }
+    let peak = 0.0
+    for n in 0..count.len() {
+        let i = n*6
+        let a = sum[i]-sum[i+1]
+        let b = sum[i+1]-sum[i+2]
+        let c = sum[i+2]-sum[i]
+        let vm2 = 0.5*(a*a+b*b+c*c)
+        for j in 3..6 { vm2 += 3.0*sum[i+j]*sum[i+j] }
+        peak = std.f64.max(peak,std.f64.sqrt(vm2)/count[n])
+    }
+    peak
+}
+
+pub fn solve(mesh: scalpta.mesh.PolyMesh, opts: Options) -> Report fails { FemError } {
+    let fixed = plane(opts.fixed)?
+    let loaded = plane(opts.load_face)?
+    if fixed == loaded { fail FemError { message: "fixed and loaded planes must differ" } }
+    let id = scalpta.units.to_ascii_lower(opts.material.trim())
+    let found: Option<Material> = .None
+    for m in materials() { if m.id == id { found = .Some(m.clone()); break } }
+    let .Some(mat) = found else { fail FemError { message: "unknown material '$id'" } }
+    let bb = mesh.aabb()
+    let sz = bb.size()
+    let longest = std.f64.max(sz.x,std.f64.max(sz.y,sz.z))
+    let lim = opts.displacement_limit_mm ?? (longest*opts.scale_to_mm*0.01)
+    for v in [sz.x,sz.y,sz.z,opts.scale_to_mm,opts.target_safety_factor,lim] {
+        if !v.is_finite() || v <= 0.0 { fail FemError { message: "dimensions, scale and limits must be finite and positive" } }
+    }
+    let spans = [sz.x,sz.y,sz.z]
+    let dims: [u64;3] = [0,0,0]
+    let step: [f64;3] = [0.0,0.0,0.0]
+    let h: [f64;3] = [0.0,0.0,0.0]
+    for i in 0..3 {
+        let res = std.f64.round(spans[i]/longest*std.num.clamp(opts.max_grid_cells,4,48).to_f64())
+        dims[i] = std.num.max(res.to_u64(),std.num.clamp(opts.min_grid_cells,2,8))
+        step[i] = spans[i]/dims[i].to_f64()
+        h[i] = step[i]*opts.scale_to_mm
+    }
+    let tri = mesh.triangulated()
+    let nodes: Map<(u64,u64,u64),u64> = Map.new()
+    let locked: Vec<bool> = []
+    let share: Vec<f64> = []
+    let els: Vec<[u64;24]> = []
+    let total: f64 = 0.0
+    for z in 0..dims[2] {
+        for y in 0..dims[1] {
+            for x in 0..dims[0] {
+                let center = scalpta.math.Vec3.new((x.to_f64()+0.5)*step[0],(y.to_f64()+0.5)*step[1],(z.to_f64()+0.5)*step[2])
+                if !scalpta.spatial.point_inside_mesh(bb.min.add(center),tri) { continue }
+                let e: [u64;24] = [0;24]
+                for j in 0..8 {
+                    let pos = [x+(j&1),y+((j>>1)&1),z+(j>>2)]
+                    let key = (pos[0],pos[1],pos[2])
+                    let n = nodes.lookup(key) ?? nodes.len()
+                    if n == nodes.len() {
+                        nodes.insert(key,n)
+                        locked.push(pos[fixed/2] == dims[fixed/2]*(fixed%2))
+                        share.push(0.0)
+                    }
+                    if pos[loaded/2] == dims[loaded/2]*(loaded%2) {
+                        share[n] += 1.0
+                        total += 1.0
+                    }
+                    for k in 0..3 { e[3*j+k] = 3*n+k }
+                }
+                els.push(e)
+            }
+        }
+    }
+    if total == 0.0 || !locked.contains(true) { fail FemError { message: "no solid elements on support or load plane" } }
+    let elem = element(h,mat.youngs_modulus_mpa,mat.poissons_ratio)
+    let dofs = 3*nodes.len()
+    let inv: Vec<f64> = Vec.filled(dofs,0.0)
+    let f = inv.clone()
+    for e in els { for i in 0..24 { inv[e[i]] += elem.stiffness[i*25] } }
+    for i in 0..dofs {
+        if locked[i/3] { inv[i] = 0.0; continue }
+        inv[i] = 1.0/inv[i]
+        f[i] = opts.force_n[i%3]*share[i/3]/total
+    }
+    if !dot(f,f).is_finite() || dot(f,f) <= 0.0 { fail FemError { message: "load must be finite and nonzero on free nodes" } }
+    let (u,iters,res) = pcg(els,elem.stiffness,inv,f)
+    if !res.is_finite() { fail FemError { message: "solver diverged; check support and connectivity" } }
+    let disp = 0.0
+    let xyz: Vec<f64> = [0.0,0.0,0.0]
+    for i in 0..nodes.len() {
+        let p = scalpta.math.Vec3.new(u[3*i],u[3*i+1],u[3*i+2])
+        if p.len() > disp { disp = p.len(); xyz = [p.x,p.y,p.z] }
+    }
+    let vm = max_stress(els,elem.stress,u)
+    let sf = mat.yield_strength_mpa/std.f64.max(1e-15,vm)
+    let converged = res < 1e-6
+    let ok = converged && disp <= lim && sf >= opts.target_safety_factor
+    let verdict = if !converged { "FAIL (not converged)" } else if ok { "PASS" } else { "FAIL" }
+    Report {
+        material: id, grid_dims: [dims[0],dims[1],dims[2]], active_elements: els.len(), active_nodes: nodes.len(), dof_count: dofs
+        pcg_iterations: iters, relative_residual: res, converged, max_displacement_mm: disp
+        max_displacement_xyz_mm: xyz, displacement_limit_mm: lim, max_von_mises_mpa: vm
+        yield_strength_mpa: mat.yield_strength_mpa, safety_factor: sf, target_safety_factor: opts.target_safety_factor
+        pass: ok, summary: "${mat.name}: max disp=$disp mm, max von Mises=$vm MPa, SF=$sf -> $verdict"
+    }
+}
+
+test "axial load scales linearly and displacement limit controls pass" {
+    let mesh = scalpta.primitives.make_box(40.0,10.0,10.0)
+    let opts = Options { material: "alu6061", fixed: "left", load_face: "right", force_n: [100.0,0.0,0.0], max_grid_cells: 8 }
+    let rep = solve(mesh,opts)?
+    assert rep.converged && rep.pass && rep.active_elements == 32
+    assert std.f64.abs(rep.max_displacement_mm - 40.0/68900.0) < 0.00004
+    let doubled = solve(mesh,Options { force_n: [200.0,0.0,0.0], displacement_limit_mm: .Some(0.001), ..opts })?
+    assert doubled.converged && !doubled.pass
+    assert std.f64.abs(doubled.max_displacement_mm/rep.max_displacement_mm - 2.0) < 1e-6
+}

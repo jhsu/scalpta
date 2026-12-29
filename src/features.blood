@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace scalpta.features
+
+pub struct Plane {
+    pub normal: scalpta.math.Vec3
+    pub center: scalpta.math.Vec3
+    pub area: f64
+    pub bounds: scalpta.math.Aabb
+    pub indices: Vec<u64>
+    pub count: u64
+}
+
+pub struct Report {
+    pub planes: Vec<Plane>
+    pub cylinders: Vec<scalpta.cad.CylinderFeature>
+}
+
+priv fn orientation(n: scalpta.math.Vec3) -> str {
+    if n.z >= 0.996 { return "+z" }
+    if n.z <= -0.996 { return "-z" }
+    if n.x >= 0.996 { return "+x" }
+    if n.x <= -0.996 { return "-x" }
+    if n.y >= 0.996 { return "+y" }
+    if n.y <= -0.996 { return "-y" }
+    "oblique"
+}
+
+// A connected component of gently turning faces is a cylinder candidate.
+// The CAD fitter verifies the axis and radial residuals before accepting it.
+pub fn extract(m: scalpta.mesh.PolyMesh, inv: scalpta.invariants.MeshInvariants) -> Report {
+    collect(m,inv,false)
+}
+
+pub fn all_patches(m: scalpta.mesh.PolyMesh) -> Vec<Plane> {
+    collect(m,scalpta.invariants.compute(m),true).planes
+}
+
+priv fn collect(m: scalpta.mesh.PolyMesh, inv: scalpta.invariants.MeshInvariants, all: bool) -> Report {
+    let n = m.faces.len()
+    let edges: Map<(u64,u64),u64> = Map.new()
+    let adj: Vec<Vec<u64>> = Vec.filled(n,[])
+    let normals: Vec<scalpta.math.Vec3> = []
+    for i in 0..n {
+        normals.push(m.face_normal(i))
+        let ring = m.faces[i].verts
+        for j in 0..ring.len() {
+            let a = ring[j]
+            let b = ring[(j+1)%ring.len()]
+            let key = if a < b { (a,b) } else { (b,a) }
+            if edges.lookup(key) is .Some(k) {
+                adj[i].push(k)
+                adj[k].push(i)
+            } else { edges.insert(key,i) }
+        }
+    }
+    let used: Vec<bool> = Vec.filled(n,false)
+    let claimed: Vec<bool> = Vec.filled(n,false)
+    let cylinders: Vec<scalpta.cad.CylinderFeature> = []
+    for seed in 0..n {
+        if all { break }
+        if used[seed] { continue }
+        let group: Vec<u64> = [seed]
+        used[seed] = true
+        let i: u64 = 0
+        while i < group.len() {
+            let current = group[i]
+            i += 1
+            for k in adj[current] {
+                if !used[k] && normals[k].dot(normals[current]) > 0.70 {
+                    used[k] = true
+                    group.push(k)
+                }
+            }
+        }
+        if group.len() >= 6 && scalpta.cad.cylinder_from_faces(m,group,.None) is .Some(cylinder) {
+            for j in group { claimed[j] = true }
+            cylinders.push(cylinder.clone())
+        }
+    }
+    let tol = std.f64.max(1e-6,inv.size.len()*1e-4)
+    let planes: Vec<Plane> = []
+    for seed in 0..n {
+        if claimed[seed] || normals[seed].len_sq() < 0.5 { continue }
+        let group: Vec<u64> = [seed]
+        claimed[seed] = true
+        let normal = normals[seed]
+        let base = m.face_centroid(seed)
+        let bounds = scalpta.math.Aabb.empty()
+        let area = 0.0
+        let sum = scalpta.math.Vec3.zero()
+        let i: u64 = 0
+        while i < group.len() {
+            let j = group[i]
+            i += 1
+            let weight = m.face_area(j)
+            area += weight
+            sum = sum.add(m.face_centroid(j).scale(weight))
+            for vi in m.faces[j].verts { bounds.include(m.verts[vi]) }
+            for k in adj[j] {
+                if claimed[k] || normals[k].dot(normal) < 0.99965732 { continue }
+                let flat = true
+                for vi in m.faces[k].verts {
+                    if std.f64.abs(m.verts[vi].sub(base).dot(normal)) > tol { flat = false; break }
+                }
+                if flat { claimed[k] = true; group.push(k) }
+            }
+        }
+        if (all && area > 1e-12) || area >= std.f64.max(1e-10,inv.surface_area*1e-5) {
+            planes.push(Plane { normal, center: sum.div(area), area, bounds, count: group.len(), indices: group })
+        }
+    }
+    if all { return Report { planes, cylinders } }
+    planes.sort_by { a,b => if a.area > b.area { .Less } else if a.area < b.area { .Greater } else { .Equal } }
+    Report { planes: planes.slice(0, if planes.len() > 16 { 16 } else { planes.len() }), cylinders }
+}
+
+priv fn wall_json(m: scalpta.mesh.PolyMesh, diag: f64) -> str {
+    let mesh = m.triangulated()
+    let samples: Vec<f64> = []
+    let n = mesh.faces.len()
+    let stride = 1 + n/256 + n*n/16000000
+    let i: u64 = 0
+    while i < n {
+        let origin = mesh.face_centroid(i)
+        let dir = mesh.face_normal(i).scale(-1.0)
+        let best = std.f64.INFINITY
+        for j in 0..n {
+            if j == i { continue }
+            let f = mesh.faces[j].verts
+            if scalpta.spatial.ray_tri_hit(origin,dir,mesh.verts[f[0]],mesh.verts[f[1]],mesh.verts[f[2]]) is .Some(t) && t > diag*1e-9 && t < best {
+                best = t
+            }
+        }
+        if best.is_finite() { samples.push(best) }
+        i += stride
+    }
+    if samples.is_empty() { return "null" }
+    samples.sort_by { a,b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let count = samples.len()
+    "{\"min\":${samples[0]},\"median\":${samples[count/2]},\"p01\":${samples[count/100]},\"samples\":$count}"
+}
+
+priv fn xyz(p: scalpta.math.Vec3) -> str { "[${p.x},${p.y},${p.z}]" }
+
+pub fn Report.json(rep: Report, m: scalpta.mesh.PolyMesh, inv: scalpta.invariants.MeshInvariants) -> str {
+    let planes: Vec<str> = []
+    for p in rep.planes {
+        let shape = "\"orientation\":\"${orientation(p.normal)}\",\"normal\":${xyz(p.normal)},\"offset\":${p.normal.dot(p.center)},\"area\":${p.area},\"centroid\":${xyz(p.center)}"
+        planes.push("{$shape,\"bbox_min\":${xyz(p.bounds.min)},\"bbox_max\":${xyz(p.bounds.max)},\"span\":${xyz(p.bounds.size())},\"face_count\":${p.count}}")
+    }
+    let cylinders: Vec<str> = []
+    for c in rep.cylinders {
+        let shape = "\"kind\":\"${c.kind}\",\"axis_label\":\"${c.axis_label}\",\"axis\":${xyz(c.axis)},\"center\":${xyz(c.center)}"
+        cylinders.push("{$shape,\"radius\":${c.radius},\"diameter\":${c.diameter},\"height\":${c.height},\"arc_deg\":${c.arc_deg},\"face_count\":${c.face_count}}")
+    }
+    let sym = scalpta.mcp.symmetry_label(m, inv)
+    let flags = [sym.contains("X"),sym.contains("Y"),sym.contains("Z")]
+    let bounds = "\"bbox_min\":${xyz(inv.bbox_min)},\"bbox_max\":${xyz(inv.bbox_max)},\"size\":${xyz(inv.size)},\"center\":${xyz(m.aabb().center())}"
+    "{$bounds,\"surface_area\":${inv.surface_area},\"symmetry\":[${flags[0]},${flags[1]},${flags[2]}],\"wall_thickness\":${wall_json(m,inv.size.len())},\"planes\":[${std.text.join(planes,",")}],\"cylinders\":[${std.text.join(cylinders,",")}]}"
+}
+
+test "untagged triangulated shaft has two planes and one cylindrical wall" {
+    let m = scalpta.primitives.make_cyl(2.0,4.0,32,'z').triangulated()
+    for f in mut m.faces { f.tags.clear() }
+    let inv = scalpta.invariants.compute(m)
+    let report = extract(m,inv)
+    assert report.planes.len() == 2
+    assert report.cylinders.len() == 1
+    let _ = std.json.Doc.parse(report.json(m,inv))?
+}

@@ -851,6 +851,9 @@ pub fn boolean_op(
         }
     }
 
+    if stepped_boolean(a_mesh, b_mesh, op, op_id) is .Some(result) {
+        return BooleanResult { mesh: result, approximate: false, max_shift: 0.0 }
+    }
     let exact = boolean_attempt(a_mesh, b_mesh, op, op_id)
     if scalpta.invariants.compute(exact).is_strict_ok() {
         return BooleanResult { mesh: exact, approximate: false, max_shift: 0.0 }
@@ -1120,30 +1123,42 @@ pub fn smooth_boolean(
 }
 
 /// SDF voxel remesh of a single mesh (`voxel_size <= 0` uses auto `diag / 24`).
+priv fn remesh_axis(center: f64, span: f64, step: f64) -> (f64,u64) {
+    // Shift by half a cell when either extreme would land near a sample.
+    let half = span / (2.0 * step)
+    let shift = if span < step || std.f64.abs(half - std.f64.round(half)) > 0.25 { 0.0 } else { 0.5 }
+    let count = std.f64.ceil(half).to_u64() + 3
+    (center - (count.to_f64() + shift) * step, 2 * count + 2)
+}
+
 pub fn sdf_remesh(m: scalpta.mesh.PolyMesh, voxel_size: f64) -> scalpta.mesh.PolyMesh {
     let tris = mesh_to_tris(m, 0)
     let bbs: Vec<scalpta.math.Aabb> = Vec.with_capacity(tris.len())
     for t in tris { bbs.push(tri_aabb(t)) }
     let bb = m.aabb()
     let diag = bb.diag()
-    let step = if voxel_size > 1e-9 { voxel_size } else { diag / 24.0 }
-    let ex = bb.expanded(step * 2.0)
-    let sz = ex.size()
-    let nx = std.f64.ceil(sz.x / step).to_u64() + 2
-    let ny = std.f64.ceil(sz.y / step).to_u64() + 2
-    let nz = std.f64.ceil(sz.z / step).to_u64() + 2
+    if !diag.is_finite() || diag <= 1e-12 { return scalpta.mesh.PolyMesh.new() }
+    let sz = bb.size()
+    let largest = std.f64.max(sz.x, std.f64.max(sz.y, sz.z))
+    let requested = if voxel_size > 1e-5 { voxel_size } else { diag / 28.0 }
+    let step = scalpta.math.clamp_f64(requested, largest / 128.0, diag * 2.0)
+    let center = bb.center()
+    let (x,nx) = remesh_axis(center.x, sz.x, step)
+    let (y,ny) = remesh_axis(center.y, sz.y, step)
+    let (z,nz) = remesh_axis(center.z, sz.z, step)
+    let origin = scalpta.math.Vec3.new(x,y,z)
     let grid: Vec<f64> = Vec.with_capacity(nx * ny * nz)
     for iz in 0..nz {
-        let pz = ex.min.z + iz.to_f64() * step
+        let pz = origin.z + iz.to_f64() * step
         for iy in 0..ny {
-            let py = ex.min.y + iy.to_f64() * step
+            let py = origin.y + iy.to_f64() * step
             for ix in 0..nx {
-                let px = ex.min.x + ix.to_f64() * step
+                let px = origin.x + ix.to_f64() * step
                 grid.push(mesh_sdf(scalpta.math.Vec3.new(px, py, pz), tris, bbs))
             }
         }
     }
-    let out = march_grid_to_mesh(grid, nx, ny, nz, ex.min, step)
+    let out = march_grid_to_mesh(grid, nx, ny, nz, origin, step)
     out.materials = m.materials.clone()
     out
 }

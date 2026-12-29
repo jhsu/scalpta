@@ -32,6 +32,7 @@ pub struct SectionObs {
 pub struct SceneSnapshot {
     pub parts: std.OrderedMap<str, scalpta.mesh.PolyMesh>
     pub scalars: Map<str, f64>
+    pub chord_tol: Option<f64> = .None
     pub unit: scalpta.units.Unit
     pub op_counter: u64
     pub last_modified: Option<str>
@@ -39,25 +40,38 @@ pub struct SceneSnapshot {
     pub smooth_default: f64
     pub boolean_approximate: bool
     pub max_boolean_shift: f64
+    pub group_pivots: Map<str, scalpta.mesh.Pivot> = Map.new()
+    pub instances: std.OrderedMap<str, scalpta.assemblies.InstanceSet> = std.OrderedMap.new()
 }
 
 pub struct Scene {
     pub parts: std.OrderedMap<str, scalpta.mesh.PolyMesh>
     pub scalars: Map<str, f64>
+    pub chord_tol: Option<f64> = .None
     pub unit: scalpta.units.Unit
     pub op_counter: u64
     pub last_modified: Option<str>
     pub strict: bool
     pub allow_fs_import: bool
+    pub script_dir: str = "."
+    pub import_roots: Vec<str> = []
+    pub max_import_bytes: u64 = 33554432
+    pub max_import_faces: u64 = 200000
     pub pivot_default: scalpta.mesh.Pivot
     pub smooth_default: f64
     pub boolean_approximate: bool
     pub max_boolean_shift: f64
+    pub evaluating: bool = false
+    pub parts_edited: bool = false
+    pub pending_undos: u64 = 0
+    pub pending_checkpoints: Map<str, SceneSnapshot> = Map.new()
     pub undo_stack: Vec<SceneSnapshot>
     pub checkpoints: Map<str, SceneSnapshot>
     pub warnings: Vec<str>
     pub notes: Vec<str>
     pub sections: Vec<SectionObs>
+    pub group_pivots: Map<str, scalpta.mesh.Pivot> = Map.new()
+    pub instances: std.OrderedMap<str, scalpta.assemblies.InstanceSet> = std.OrderedMap.new()
 }
 
 pub fn Scene.new() -> Scene {
@@ -85,6 +99,7 @@ pub fn Scene.snapshot(sc: Scene) -> SceneSnapshot {
     SceneSnapshot {
         parts: sc.parts.clone()
         scalars: sc.scalars.clone()
+        chord_tol: sc.chord_tol
         unit: sc.unit
         op_counter: sc.op_counter
         last_modified: sc.last_modified.clone()
@@ -92,6 +107,8 @@ pub fn Scene.snapshot(sc: Scene) -> SceneSnapshot {
         smooth_default: sc.smooth_default
         boolean_approximate: sc.boolean_approximate
         max_boolean_shift: sc.max_boolean_shift
+        group_pivots: sc.group_pivots.clone()
+        instances: sc.instances.clone()
     }
 }
 
@@ -99,12 +116,15 @@ pub fn Scene.restore_snapshot(mut sc: Scene, snap: SceneSnapshot) {
     sc.parts = snap.parts.clone()
     sc.scalars = snap.scalars.clone()
     sc.unit = snap.unit
+    sc.chord_tol = snap.chord_tol
     sc.op_counter = snap.op_counter
     sc.last_modified = snap.last_modified.clone()
     sc.pivot_default = snap.pivot_default
     sc.smooth_default = snap.smooth_default
     sc.boolean_approximate = snap.boolean_approximate
     sc.max_boolean_shift = snap.max_boolean_shift
+    sc.group_pivots = snap.group_pivots.clone()
+    sc.instances = snap.instances.clone()
 }
 
 pub fn Scene.push_undo(mut sc: Scene) {
@@ -113,43 +133,85 @@ pub fn Scene.push_undo(mut sc: Scene) {
 }
 
 pub fn Scene.undo(mut sc: Scene) fails { SceneError } {
-    if sc.undo_stack.is_empty() {
+    if sc.undo_stack.len() <= sc.pending_undos {
         fail SceneError.msg("nothing to undo")
     }
-    let snap = sc.undo_stack.pop() catch {
-        _ => fail SceneError.msg("nothing to undo")
+    if sc.evaluating {
+        // Keep consumed frames until commit: a failed script or a subsequent edit
+        // must leave the entire pre-evaluation history reachable.
+        sc.pending_undos += 1
+        let snap = sc.undo_stack[sc.undo_stack.len() - sc.pending_undos].clone()
+        sc.restore_snapshot(snap)
+        sc.parts_edited = false
+    } else {
+        let snap = sc.undo_stack.pop() catch { _ => fail SceneError.msg("nothing to undo") }
+        sc.restore_snapshot(snap)
     }
-    sc.restore_snapshot(snap)
 }
 
 pub fn Scene.checkpoint(mut sc: Scene, tag: str) {
     let snap = sc.snapshot()
-    sc.checkpoints.insert(tag.clone(), move snap)
+    if sc.evaluating {
+        sc.pending_checkpoints.insert(tag.clone(), move snap)
+    } else {
+        sc.checkpoints.insert(tag.clone(), move snap)
+    }
 }
 
 pub fn Scene.rollback(mut sc: Scene, tag: str) fails { SceneError } {
-    if sc.checkpoints.get_view(tag) is .Some(snap) {
-        let copy = SceneSnapshot {
-            parts: snap.parts.clone()
-            scalars: snap.scalars.clone()
-            unit: snap.unit
-            op_counter: snap.op_counter
-            last_modified: snap.last_modified.clone()
-            pivot_default: snap.pivot_default
-            smooth_default: snap.smooth_default
-            boolean_approximate: snap.boolean_approximate
-            max_boolean_shift: snap.max_boolean_shift
-        }
+    let snap = if sc.pending_checkpoints.contains(tag) { sc.pending_checkpoints.lookup(tag) } else { sc.checkpoints.lookup(tag) }
+    if snap is .Some(copy) {
         sc.restore_snapshot(copy)
+        sc.parts_edited = true
     } else {
         fail SceneError.msg("unknown checkpoint '$tag'")
     }
+}
+
+priv fn changed(sc: Scene, before: SceneSnapshot) -> bool {
+    if sc.parts_edited || sc.unit != before.unit || sc.pivot_default != before.pivot_default ||
+        sc.smooth_default != before.smooth_default || (sc.chord_tol ?? 0.0) != (before.chord_tol ?? 0.0) ||
+        sc.scalars.len() != before.scalars.len() { return true }
+    for key in sc.scalars.keys_view() {
+        let .Some(old) = before.scalars.lookup(key) else { return true }
+        if old != (sc.scalars.lookup(key) ?? 0.0) { return true }
+    }
+    false
+}
+
+pub fn Scene.begin_eval(mut sc: Scene) {
+    sc.evaluating = true
+    sc.parts_edited = false
+}
+
+pub fn Scene.finish_eval(mut sc: Scene, move before: SceneSnapshot, success: bool) {
+    sc.evaluating = false
+    if success {
+        let edited = if sc.pending_undos == 0 {
+            changed(sc, before)
+        } else {
+            changed(sc, sc.undo_stack[sc.undo_stack.len() - sc.pending_undos])
+        }
+        if edited {
+            sc.undo_stack.push(move before)
+        } else {
+            for _i in 0..sc.pending_undos { let _ = try sc.undo_stack.pop() }
+        }
+        let pending = std.mem.replace(mut sc.pending_checkpoints, Map.new())
+        pending.for_each { tag, snap => sc.checkpoints.insert(tag.clone(), snap.clone()) }
+    } else {
+        sc.restore_snapshot(before)
+        sc.pending_checkpoints = Map.new()
+    }
+    sc.pending_undos = 0
+    sc.parts_edited = false
 }
 
 pub fn Scene.reset(mut sc: Scene) {
     sc.parts = std.OrderedMap.new()
     sc.scalars = Map.new()
     sc.unit = .Meter
+    sc.chord_tol = .None
     sc.op_counter = 0
     sc.last_modified = .None
     sc.boolean_approximate = false
@@ -159,6 +221,8 @@ pub fn Scene.reset(mut sc: Scene) {
     sc.warnings = []
     sc.notes = []
     sc.sections = []
+    sc.group_pivots = Map.new()
+    sc.instances = std.OrderedMap.new()
 }
 
 pub fn Scene.next_op(mut sc: Scene) -> u64 {
@@ -167,6 +231,7 @@ pub fn Scene.next_op(mut sc: Scene) -> u64 {
 }
 
 pub fn Scene.set_part(mut sc: Scene, name: str, move mesh: scalpta.mesh.PolyMesh) {
+    sc.parts_edited = true
     sc.parts.insert(name.clone(), move mesh)
     sc.last_modified = .Some(name.clone())
 }
@@ -180,7 +245,7 @@ pub fn Scene.get_part(sc: Scene, name: str) -> scalpta.mesh.PolyMesh fails { Sce
 }
 
 pub fn Scene.delete_part(mut sc: Scene, name: str) {
-    let _ = sc.parts.remove(name)
+    if sc.parts.remove(name).is_some() { sc.parts_edited = true }
     if sc.last_modified is .Some(lm) && lm == name {
         sc.last_modified = .None
     }
@@ -242,6 +307,9 @@ pub struct PartObservation {
 }
 
 pub struct Observation {
+    pub diff: str = ""
+    pub instance_count: u64 = 0
+    pub prototypes: Vec<str> = []
     pub ok: bool
     pub unit: scalpta.units.Unit
     pub op_counter: u64
@@ -264,7 +332,14 @@ pub fn Scene.observe(sc: Scene) -> Observation {
     if sc.boolean_approximate && sc.strict {
         all_ok = false
     }
+    let prototypes: Vec<str> = []
+    sc.instances.for_each { name,set =>
+        let group = if set.group is .Some(path) { " [$path]" } else { "" }
+        prototypes.push("$name x${set.members.len()}$group")
+    }
     Observation {
+        prototypes
+        instance_count: sc.total_instance_count()
         ok: all_ok
         unit: sc.unit
         op_counter: sc.op_counter
@@ -277,10 +352,46 @@ pub fn Scene.observe(sc: Scene) -> Observation {
     }
 }
 
+pub fn Observation.describe_changes(mut obs: Observation, previous: SceneSnapshot) {
+    if previous.parts.len() == 0 && obs.parts.len() > 6 {
+        obs.diff = "+${obs.parts.len()} parts"
+        return
+    }
+    let changes: Vec<str> = []
+    let names: Set<str> = Set.new()
+    for p in obs.parts {
+        let _ = names.insert(p.name.clone())
+        let inv = p.inv
+        let vol = scalpta.math.fmt_volume(inv.volume)
+        if previous.parts.get_view(p.name) is .Some(mesh) {
+            let old = scalpta.invariants.compute(mesh)
+            let dv = inv.volume - old.volume
+            let df = inv.faces.to_i64() - old.faces.to_i64()
+            if dv != 0.0 || df != 0 {
+                let sign = if df >= 0 { "+" } else { "" }
+                changes.push("${p.name}: vol ${scalpta.math.fmt_volume_signed(dv)} -> $vol | F $sign$df")
+            } else if inv.bbox_min.sub(old.bbox_min).len_sq() > 1e-18 || inv.bbox_max.sub(old.bbox_max).len_sq() > 1e-18 {
+                changes.push("${p.name}: bbox=${diff_point(inv.bbox_min)}..${diff_point(inv.bbox_max)}")
+            }
+        } else {
+            changes.push("+${p.name} (vol=$vol)")
+        }
+    }
+    previous.parts.for_each { name, _mesh =>
+        if !names.contains(name) { changes.push("-$name") }
+    }
+    obs.diff = std.text.join(changes, "; ")
+}
+
+priv fn diff_point(p: scalpta.math.Vec3) -> str {
+    "[${scalpta.math.fmt_f64(p.x, 2)},${scalpta.math.fmt_f64(p.y, 2)},${scalpta.math.fmt_f64(p.z, 2)}]"
+}
+
 pub fn Observation.to_text(obs: Observation) -> str {
     let b = std.bytes.Bytes.new()
     let status = if obs.ok { "OK" } else { "WARN" }
     b.push_str("$status parts=${obs.parts.len()} unit=${obs.unit.symbol()} op=${obs.op_counter}")
+    if obs.instance_count > 0 { b.push_str(" insts=${obs.instance_count}") }
     if obs.boolean_approximate {
         b.push_str(" boolean_approximate=true")
     }
@@ -289,6 +400,11 @@ pub fn Observation.to_text(obs: Observation) -> str {
         b.push_str(p.inv.summary_line(p.name))
         b.push_byte('\n')
     }
+    if !obs.prototypes.is_empty() {
+        let label = if obs.prototypes.len() == 1 { "proto" } else { "protos" }
+        b.push_str("instances: ${obs.instance_count} (${obs.prototypes.len()} $label: ${std.text.join(obs.prototypes,", ")})\n")
+    }
+    if !obs.diff.is_empty() { b.push_str("diff: ${obs.diff}\n") }
     for s in obs.sections {
         b.push_str("  section(${s.part}, z=${scalpta.math.fmt_f64_trim(s.z, 3)}): loops=${s.loops} area=${scalpta.math.fmt_f64_trim(s.area, 4)} perim=${scalpta.math.fmt_f64_trim(s.perimeter, 4)}\n")
     }
@@ -319,13 +435,24 @@ pub fn json_escape(s: str) -> str {
 }
 
 pub fn Observation.to_json(obs: Observation) -> str {
+    obs.to_json_with_lint("")
+}
+
+pub fn Observation.to_json_with_lint(obs: Observation, lint: str) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("{\"ok\":")
     b.push_str(if obs.ok { "true" } else { "false" })
+    if !lint.is_empty() {
+        b.push_str(",\"lint\":")
+        b.push_str(lint)
+    }
+    b.push_str(",\"diff\":")
+    b.push_str(json_escape(obs.diff))
     b.push_str(",\"unit\":")
     b.push_str(json_escape(obs.unit.symbol()))
     b.push_str(",\"op\":")
     b.push_u64(obs.op_counter)
+    b.push_str(",\"instance_count\":${obs.instance_count}")
     b.push_str(",\"boolean_approximate\":")
     b.push_str(if obs.boolean_approximate { "true" } else { "false" })
     b.push_str(",\"parts\":[")
@@ -335,47 +462,9 @@ pub fn Observation.to_json(obs: Observation) -> str {
         let inv = p.inv
         b.push_str("{\"name\":")
         b.push_str(json_escape(p.name))
-        b.push_str(",\"verts\":")
-        b.push_u64(inv.verts)
-        b.push_str(",\"edges\":")
-        b.push_u64(inv.edges)
-        b.push_str(",\"faces\":")
-        b.push_u64(inv.faces)
-        b.push_str(",\"tris\":")
-        b.push_u64(inv.tris)
-        b.push_str(",\"genus\":")
-        b.push_i64(inv.genus)
-        b.push_str(",\"watertight\":")
-        b.push_str(if inv.watertight { "true" } else { "false" })
-        b.push_str(",\"non_manifold_edges\":")
-        b.push_u64(inv.non_manifold_edges)
-        b.push_str(",\"boundary_edges\":")
-        b.push_u64(inv.boundary_edges)
-        b.push_str(",\"components\":")
-        b.push_u64(inv.components)
-        b.push_str(",\"volume\":")
-        scalpta.math.push_f64_trim(mut b, inv.volume, 6)
-        b.push_str(",\"surface_area\":")
-        scalpta.math.push_f64_trim(mut b, inv.surface_area, 6)
-        b.push_str(",\"bbox_min\":[")
-        scalpta.math.push_f64_trim(mut b, inv.bbox_min.x, 6)
         b.push_byte(',')
-        scalpta.math.push_f64_trim(mut b, inv.bbox_min.y, 6)
-        b.push_byte(',')
-        scalpta.math.push_f64_trim(mut b, inv.bbox_min.z, 6)
-        b.push_str("],\"bbox_max\":[")
-        scalpta.math.push_f64_trim(mut b, inv.bbox_max.x, 6)
-        b.push_byte(',')
-        scalpta.math.push_f64_trim(mut b, inv.bbox_max.y, 6)
-        b.push_byte(',')
-        scalpta.math.push_f64_trim(mut b, inv.bbox_max.z, 6)
-        b.push_str("],\"size\":[")
-        scalpta.math.push_f64_trim(mut b, inv.size.x, 6)
-        b.push_byte(',')
-        scalpta.math.push_f64_trim(mut b, inv.size.y, 6)
-        b.push_byte(',')
-        scalpta.math.push_f64_trim(mut b, inv.size.z, 6)
-        b.push_str("]}")
+        append_invariants(mut b,inv)
+        b.push_byte('}')
     }
     b.push_str("],\"sections\":[")
     for i in 0..obs.sections.len() {
@@ -392,6 +481,11 @@ pub fn Observation.to_json(obs: Observation) -> str {
         b.push_str(",\"perimeter\":")
         scalpta.math.push_f64_trim(mut b, s.perimeter, 6)
         b.push_byte('}')
+    }
+    b.push_str("],\"notes\":[")
+    for i in 0..obs.notes.len() {
+        if i > 0 { b.push_byte(',') }
+        b.push_str(json_escape(obs.notes[i]))
     }
     b.push_str("],\"warnings\":[")
     for i in 0..obs.warnings.len() {
@@ -461,6 +555,340 @@ pub fn lint_report_to_json(rep: scalpta.spatial.LintReport) -> str {
     b.to_str() ?? "{}"
 }
 
+priv struct LintContactEntry {
+    name: str
+    mesh: scalpta.mesh.PolyMesh
+    inv: scalpta.invariants.MeshInvariants
+    bounds: scalpta.math.Aabb
+}
+
+/// Run deterministic Layer A geometric craftsmanship lint and pairwise assembly contact graph.
+pub fn Scene.lint(sc: Scene, opts: scalpta.invariants.LintOptions) -> scalpta.invariants.LintReport {
+    let findings: Vec<scalpta.invariants.LintFinding> = []
+    if sc.boolean_approximate {
+        findings.push(scalpta.invariants.LintFinding {
+            severity: .Warn
+            code: "SCULTA_BOOLEAN_APPROXIMATE"
+            part: "scene"
+            message: "A Boolean used a shifted tool. Its displacement does not bound the output error."
+        })
+    }
+    let (raw_names, raw_meshes) = sc.all_parts()
+    let order: Vec<u64> = Vec.with_capacity(raw_names.len())
+    for i in 0..raw_names.len() { order.push(i) }
+    order.sort_by { a, b => if raw_names[a] < raw_names[b] { .Less } else if raw_names[a] > raw_names[b] { .Greater } else { .Equal } }
+    let names: Vec<str> = []
+    let meshes: Vec<scalpta.mesh.PolyMesh> = []
+    let invs: Vec<scalpta.invariants.MeshInvariants> = []
+    for oi in order {
+        let idx = oi
+        names.push(raw_names[idx].clone())
+        let inv = scalpta.invariants.compute(raw_meshes[idx])
+        invs.push(inv)
+        meshes.push(raw_meshes[idx].clone())
+    }
+    let total = names.len()
+    let inst_names: Vec<str> = []
+    sc.instances.for_each { set_name, set =>
+        if !set.members.is_empty() { inst_names.push(set_name.clone()) }
+    }
+    inst_names.sort()
+    let total_objs = total + inst_names.len()
+    if total_objs == 0 {
+        findings.push(scalpta.invariants.LintFinding {
+            severity: .Warn
+            code: "EMPTY_SCENE"
+            part: "scene"
+            message: "no parts or instances to check"
+        })
+    }
+    for i in 0..total {
+        let name = names[i]
+        let mesh = meshes[i]
+        let inv = invs[i]
+        let sealed = if inv.is_valid_solid() && inv.components > 1 {
+            scalpta.invariants.count_sealed_cavities(mesh)
+        } else {
+            0
+        }
+        let intents: Set<str> = Set.new()
+        scalpta.invariants.lint_part(name, inv, mesh.expected_shells, intents, sealed, total_objs, opts, mut findings)
+        if inv.is_valid_solid() {
+            if inv.components > 1 && scalpta.invariants.has_overlapping_shells(mesh) {
+                findings.push(scalpta.invariants.LintFinding {
+                    severity: .Warn
+                    code: "OVERLAPPING_SHELLS"
+                    part: name.clone()
+                    message: "overlapping multi-shell mesh (${inv.components} components overlap; boolean-union or split)"
+                })
+            } else if scalpta.invariants.has_self_intersections(mesh) {
+                findings.push(scalpta.invariants.LintFinding {
+                    severity: .Warn
+                    code: "SELF_INTERSECTION"
+                    part: name.clone()
+                    message: "self-intersecting surface (faces of one shell pass through each other)"
+                })
+            }
+        }
+    }
+    for ii in 0..inst_names.len() {
+        let inst_name = inst_names[ii]
+        if sc.instances.get_view(inst_name) is .Some(set) {
+            let proto = set.proto.clone()
+            let inv = scalpta.invariants.compute(proto)
+            let sealed = if inv.is_valid_solid() && inv.components > 1 {
+                scalpta.invariants.count_sealed_cavities(proto)
+            } else {
+                0
+            }
+            let intents: Set<str> = Set.new()
+            scalpta.invariants.lint_part(inst_name, inv, proto.expected_shells, intents, sealed, total_objs, opts, mut findings)
+            if inv.is_valid_solid() {
+                if inv.components > 1 && scalpta.invariants.has_overlapping_shells(proto) {
+                    findings.push(scalpta.invariants.LintFinding {
+                        severity: .Warn
+                        code: "OVERLAPPING_SHELLS"
+                        part: inst_name.clone()
+                        message: "instance prototype has overlapping shells (${inv.components} components)"
+                    })
+                } else if scalpta.invariants.has_self_intersections(proto) {
+                    findings.push(scalpta.invariants.LintFinding {
+                        severity: .Warn
+                        code: "SELF_INTERSECTION"
+                        part: inst_name.clone()
+                        message: "self-intersecting instance prototype"
+                    })
+                }
+            }
+        }
+    }
+
+    let contacts: Vec<scalpta.spatial.PartContact> = []
+    if total_objs > 0 {
+        let entries: Vec<LintContactEntry> = []
+        for i in 0..total {
+            entries.push(LintContactEntry {
+                name: names[i].clone()
+                mesh: meshes[i].clone()
+                inv: invs[i].clone()
+                bounds: meshes[i].aabb()
+            })
+        }
+        for ii in 0..inst_names.len() {
+            let inst_name = inst_names[ii]
+            if sc.instances.get_view(inst_name) is .Some(set) {
+                for member in set.members {
+                    let moved = member.trs.transform_mesh(set.proto)
+                    let bounds = moved.aabb()
+                    let inv = scalpta.invariants.compute(moved)
+                    entries.push(LintContactEntry {
+                        name: member.name.clone()
+                        mesh: moved
+                        inv: inv
+                        bounds: bounds
+                    })
+                }
+            }
+        }
+        entries.sort_by { a, b =>
+            if a.bounds.min.x < b.bounds.min.x { .Less }
+            else if a.bounds.min.x > b.bounds.min.x { .Greater }
+            else if a.name < b.name { .Less }
+            else if a.name > b.name { .Greater }
+            else { .Equal }
+        }
+        let scene_bounds = scalpta.math.Aabb.empty()
+        for entry in entries {
+            scene_bounds.include(entry.bounds.min)
+            scene_bounds.include(entry.bounds.max)
+        }
+        let margin: f64 = if opts.report_disjoint {
+            std.f64.INFINITY
+        } else if opts.contact_tolerance is .Some(t) {
+            scalpta.math.max_f64(t, 1e-12)
+        } else {
+            opts.grazing_ratio * scalpta.math.max_f64(scene_bounds.size().len(), 1e-9)
+        }
+        let max_pairs: u64 = 4096
+        let skipped: u64 = 0
+        let counted_all = true
+        let comparisons_left: u64 = 65536
+        let pairs: Vec<(u64, u64)> = []
+        let stop = false
+        for i in 0..entries.len() {
+            if stop { break }
+            if i + 1 >= entries.len() { continue }
+            for off in 0..(entries.len() - i - 1) {
+                let j = i + 1 + off
+                if skipped > 0 {
+                    if comparisons_left == 0 {
+                        counted_all = false
+                        stop = true
+                        break
+                    }
+                    comparisons_left -= 1
+                }
+                let a = entries[i]
+                let b = entries[j]
+                if b.bounds.min.x > a.bounds.max.x + margin { break }
+                if !opts.report_disjoint && !a.bounds.overlaps(b.bounds, margin) { continue }
+                if pairs.len() == max_pairs {
+                    if opts.report_disjoint {
+                        let n = entries.len()
+                        skipped = n * (n - 1) / 2 - max_pairs
+                        stop = true
+                        break
+                    }
+                    skipped += 1
+                    continue
+                }
+                if a.name <= b.name {
+                    pairs.push((i, j))
+                } else {
+                    pairs.push((j, i))
+                }
+            }
+        }
+        pairs.sort_by { p, q =>
+            if entries[p.0].name < entries[q.0].name { .Less }
+            else if entries[p.0].name > entries[q.0].name { .Greater }
+            else if entries[p.1].name < entries[q.1].name { .Less }
+            else if entries[p.1].name > entries[q.1].name { .Greater }
+            else { .Equal }
+        }
+        for pair in pairs {
+            let ia = pair.0
+            let ib = pair.1
+            let a = entries[ia]
+            let b = entries[ib]
+            let bba = a.bounds
+            let bbb = b.bounds
+            let union_bb = bba
+            union_bb.include_aabb(bbb)
+            let scale = scalpta.math.max_f64(union_bb.size().len(), 1e-9)
+            let grazing_max = if opts.contact_tolerance is .Some(t) {
+                scalpta.math.max_f64(t, 1e-12)
+            } else {
+                opts.grazing_ratio * scale
+            }
+            let dx = scalpta.math.max_f64(scalpta.math.max_f64(bba.min.x - bbb.max.x, bbb.min.x - bba.max.x), 0.0)
+            let dy = scalpta.math.max_f64(scalpta.math.max_f64(bba.min.y - bbb.max.y, bbb.min.y - bba.max.y), 0.0)
+            let dz = scalpta.math.max_f64(scalpta.math.max_f64(bba.min.z - bbb.max.z, bbb.min.z - bba.max.z), 0.0)
+            let bb_d2 = dx * dx + dy * dy + dz * dz
+            let kind: scalpta.spatial.ContactKind = .Disjoint
+            let dist: f64 = 0.0
+            if bb_d2 > grazing_max * grazing_max {
+                kind = .Disjoint
+                dist = scalpta.math.sqrt_f64(bb_d2)
+            } else if !bba.is_valid() || !bbb.is_valid() {
+                kind = .Disjoint
+                dist = std.f64.INFINITY
+            } else {
+                let cl = scalpta.spatial.clearance(a.mesh, b.mesh)
+                let cscale = scalpta.math.max_f64(
+                    scalpta.math.max_f64(bba.size().len(), bbb.size().len()),
+                    1e-12
+                )
+                let contact_eps = scalpta.math.min_f64(1e-5 * cscale, 1e-5)
+                if cl.intersects {
+                    let ovx = scalpta.math.min_f64(bba.max.x, bbb.max.x) - scalpta.math.max_f64(bba.min.x, bbb.min.x)
+                    let ovy = scalpta.math.min_f64(bba.max.y, bbb.max.y) - scalpta.math.max_f64(bba.min.y, bbb.min.y)
+                    let ovz = scalpta.math.min_f64(bba.max.z, bbb.max.z) - scalpta.math.max_f64(bba.min.z, bbb.min.z)
+                    let flush_eps = 1e-4 * scale
+                    if ovx <= flush_eps || ovy <= flush_eps || ovz <= flush_eps {
+                        kind = .Contact
+                        dist = 0.0
+                    } else {
+                        kind = .Intersecting
+                        dist = 0.0
+                    }
+                } else {
+                    let d = cl.distance
+                    if d <= contact_eps {
+                        kind = .Contact
+                        dist = d
+                    } else if d > 0.0 && d < grazing_max {
+                        kind = .NearGap
+                        dist = d
+                    } else {
+                        kind = .Disjoint
+                        dist = d
+                    }
+                }
+            }
+            if kind != .Disjoint || opts.report_disjoint {
+                contacts.push(scalpta.spatial.PartContact {
+                    part_a: a.name.clone()
+                    part_b: b.name.clone()
+                    kind
+                    distance: dist
+                })
+            }
+            if kind == .Intersecting {
+                let va = scalpta.math.abs_f64(a.inv.signed_volume)
+                let vb = scalpta.math.abs_f64(b.inv.signed_volume)
+                let max_v = scalpta.math.max_f64(va, vb)
+                let min_v = scalpta.math.min_f64(va, vb)
+                let seated_hardware = opts.allow_seated_hardware_overlaps
+                    && max_v > 1e-12
+                    && min_v < 0.15 * max_v
+                if !seated_hardware {
+                    findings.push(scalpta.invariants.LintFinding {
+                        severity: .Warn
+                        code: "PART_INTERSECTION"
+                        part: "${a.name}<->${b.name}"
+                        message: "parts volumetrically interpenetrate (add clearance or boolean-union)"
+                    })
+                }
+            } else if kind == .NearGap {
+                findings.push(scalpta.invariants.LintFinding {
+                    severity: .Warn
+                    code: "GRAZING_GAP"
+                    part: "${a.name}<->${b.name}"
+                    message: "unintended micro-gap (min_dist=${scalpta.math.fmt_f64(dist, 5)}); seat flush with on()/align() or widen clearance"
+                })
+            }
+        }
+        if skipped > 0 {
+            let counts = if counted_all {
+                let total_pairs = max_pairs + skipped
+                "${max_pairs} of ${total_pairs} candidate pairs checked, ${skipped} skipped"
+            } else {
+                "${max_pairs} candidate pairs checked, at least ${skipped} skipped"
+            }
+            findings.push(scalpta.invariants.LintFinding {
+                severity: .Warn
+                code: "CONTACT_CHECK_INCOMPLETE"
+                part: "scene"
+                message: "${counts}. Contacts may be missing; lint fewer parts at a time"
+            })
+        }
+    }
+    let clean = true
+    for f in findings {
+        if f.severity == .Warn || !f.message.contains("intended:") {
+            clean = false
+            break
+        }
+    }
+    scalpta.invariants.LintReport { clean, findings, contacts }
+}
+
+/// Convenience formatter for the invariant lint report full text.
+pub fn format_lint_report_text(rep: scalpta.invariants.LintReport) -> str {
+    rep.full_text()
+}
+
+/// Convenience formatter for the invariant lint report critique text.
+pub fn format_lint_report_critique(rep: scalpta.invariants.LintReport) -> Option<str> {
+    rep.critique_text()
+}
+
+/// Convenience formatter for the invariant lint report JSON.
+pub fn format_lint_report_json(rep: scalpta.invariants.LintReport) -> str {
+    rep.to_json()
+}
+
 test "scene checkpoint, rollback, and undo" {
     let sc = Scene.new()
     sc.set_part("a", scalpta.primitives.make_box(1.0, 1.0, 1.0))
@@ -477,4 +905,78 @@ test "scene checkpoint, rollback, and undo" {
     let obs = sc.observe()
     assert obs.ok
     assert obs.to_text().contains("WT=ok")
+}
+
+pub fn within_root(root: str, path: str) -> bool {
+    let rel = std.path.relative(root, path).replace("\\", "/")
+    rel != ".." && !rel.starts_with("../") && !rel.starts_with("/") && !rel.contains(":")
+        && std.path.OsPath.from_str(root).is_absolute() == std.path.OsPath.from_str(path).is_absolute()
+}
+
+pub fn Scene.export_parts(sc: Scene) -> (Vec<str>, Vec<scalpta.mesh.PolyMesh>) {
+    let (names, meshes) = sc.all_parts()
+    sc.instances.for_each { _set_name, set =>
+        let j: u64 = 0
+        while j < set.members.len() {
+            let member = set.members[j]
+            names.push(member.name.clone())
+            let mesh = member.trs.transform_mesh(set.proto)
+            mesh.group = member.group.clone()
+            meshes.push(move mesh)
+            j += 1
+        }
+    }
+    (names, meshes)
+}
+
+pub fn invariant_json(inv: scalpta.invariants.MeshInvariants) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    append_invariants(mut b,inv)
+    b.push_byte('}')
+    b.to_str() ?? "{}"
+}
+
+priv fn append_invariants(mut b: std.bytes.Bytes, inv: scalpta.invariants.MeshInvariants) {
+    b.push_str("\"verts\":")
+    b.push_u64(inv.verts)
+    b.push_str(",\"edges\":")
+    b.push_u64(inv.edges)
+    b.push_str(",\"faces\":")
+    b.push_u64(inv.faces)
+    b.push_str(",\"tris\":")
+    b.push_u64(inv.tris)
+    b.push_str(",\"genus\":")
+    b.push_i64(inv.genus)
+    b.push_str(",\"watertight\":")
+    b.push_str(if inv.watertight { "true" } else { "false" })
+    b.push_str(",\"non_manifold_edges\":")
+    b.push_u64(inv.non_manifold_edges)
+    b.push_str(",\"boundary_edges\":")
+    b.push_u64(inv.boundary_edges)
+    b.push_str(",\"components\":")
+    b.push_u64(inv.components)
+    b.push_str(",\"volume\":")
+    scalpta.math.push_f64_trim(mut b, inv.volume, 6)
+    b.push_str(",\"surface_area\":")
+    scalpta.math.push_f64_trim(mut b, inv.surface_area, 6)
+    b.push_str(",\"bbox_min\":[")
+    scalpta.math.push_f64_trim(mut b, inv.bbox_min.x, 6)
+    b.push_byte(',')
+    scalpta.math.push_f64_trim(mut b, inv.bbox_min.y, 6)
+    b.push_byte(',')
+    scalpta.math.push_f64_trim(mut b, inv.bbox_min.z, 6)
+    b.push_str("],\"bbox_max\":[")
+    scalpta.math.push_f64_trim(mut b, inv.bbox_max.x, 6)
+    b.push_byte(',')
+    scalpta.math.push_f64_trim(mut b, inv.bbox_max.y, 6)
+    b.push_byte(',')
+    scalpta.math.push_f64_trim(mut b, inv.bbox_max.z, 6)
+    b.push_str("],\"size\":[")
+    scalpta.math.push_f64_trim(mut b, inv.size.x, 6)
+    b.push_byte(',')
+    scalpta.math.push_f64_trim(mut b, inv.size.y, 6)
+    b.push_byte(',')
+    scalpta.math.push_f64_trim(mut b, inv.size.z, 6)
+    b.push_byte(']')
 }

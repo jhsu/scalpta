@@ -1,0 +1,726 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scalpta contributors, 2026-12-28: CLI commands for STEP inspect/import, CNC DFM,
+// parametric evaluation, probing, and universal conversion for scalpta.cad.
+
+namespace scalpta.cad
+
+pub struct CadLoaded {
+    pub is_scene: bool
+    pub scene: scalpta.scene.Scene
+    pub metas: Vec<CadPartMeta>
+}
+
+pub fn load_step_file_bounded(path: str) -> Vec<u8> needs { std.sys.Fs } fails { CadError } {
+    let raw = std.sys.Fs.read(path) catch {
+        _ => fail CadError { message: "I/O error reading '$path'", usage: false }
+    }
+    if raw.len() > MAX_STEP_BYTES {
+        fail CadError { message: "STEP file '$path' exceeds max size (${MAX_STEP_BYTES} bytes)", usage: false }
+    }
+    raw
+}
+
+pub fn load_cad_input(path: str) -> CadLoaded needs { std.sys.Fs } fails { CadError } {
+    load_cad_rooted(path,[])?
+}
+
+priv fn load_cad_rooted(path: str, roots: Vec<str>) -> CadLoaded needs { std.sys.Fs } fails { CadError } {
+    let ext = scalpta.units.to_ascii_lower(scalpta.convert.infer_format(path))
+    if ext == "step" || ext == "stp" {
+        let raw = load_step_file_bounded(path)?
+        let imported = import_step_bytes(raw.view_of())?
+        return CadLoaded { is_scene: true, scene: imported.scene, metas: imported.metas }
+    }
+    if ext == "sculta" || ext == "scalpta" || ext == "" {
+        let src = std.sys.Fs.read_text(path) catch {
+            _ => fail CadError { message: "I/O error reading '$path'", usage: false }
+        }
+        let sc = scalpta.scene.Scene.new()
+        sc.strict = false
+        sc.import_roots = roots.clone()
+        sc.script_dir = std.path.parent(path) ?? "."
+        let _ = scalpta.lang.eval_script_fs(mut sc, .Pipe, src, .None) catch {
+            e => fail CadError { message: "sculta-lang evaluation error: ${e.message}", usage: false }
+        }
+        if sc.parts.len() == 0 {
+            fail CadError { message: "Sculta-Pipe script produced no parts", usage: false }
+        }
+        return CadLoaded { is_scene: true, scene: sc, metas: [] }
+    }
+    if ext == "glb" || ext == "gltf" || ext == "obj" || ext == "stl" || ext == "3mf" || ext == "ply" || ext == "off" || ext == "dxf" || ext == "svg" {
+        let raw = std.sys.Fs.read(path) catch {
+            _ => fail CadError { message: "I/O error reading '$path'", usage: false }
+        }
+        let parts = scalpta.convert.import_by_format(ext, raw.view_of(), .Meter, .None, 1.0) catch {
+            e => fail CadError { message: "unsupported input extension '.$ext': ${e.message}", usage: false }
+        }
+        let mesh = scalpta.mesh.PolyMesh.new()
+        for p in parts { mesh.merge_from(p.mesh) }
+        if mesh.faces.len() == 0 {
+            fail CadError { message: "imported file contained no faces", usage: false }
+        }
+        let sc = scalpta.scene.Scene.new()
+        sc.strict = false
+        sc.set_part("part", mesh)
+        return CadLoaded { is_scene: false, scene: sc, metas: [] }
+    }
+    fail CadError {
+        message: "unsupported input extension '.$ext' (supported: .sculta, .step, .stp, .glb, .gltf, .obj, .stl, .3mf, .ply, .off, .dxf, .svg)"
+        usage: false
+    }
+}
+
+priv fn pairs_join(pairs: Vec<(str, u64)>) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..pairs.len() {
+        if i > 0 { b.push_str(", ") }
+        b.push_str(pairs[i].0)
+        b.push_byte('=')
+        b.push_u64(pairs[i].1)
+    }
+    b.to_str() ?? ""
+}
+
+priv fn cmd_inspect_step(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let input: Option<str> = .None
+    let json_out = false
+    for a in args {
+        if a == "--json" { json_out = true }
+        else if a.starts_with("-") { std.sys.Stdio.eprintln("error: unknown flag '$a'"); return 2 }
+        else if input.is_none() { input = .Some(a.clone()) }
+        else { std.sys.Stdio.eprintln("error: unexpected argument '$a'"); return 2 }
+    }
+    let path = input ?? ""
+    if path.is_empty() { std.sys.Stdio.eprintln("error: missing <file.step>"); return 2 }
+    let bytes = load_step_file_bounded(path) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+    }
+    let summary = inspect_step_bytes(bytes.view_of()) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+    }
+    if json_out {
+        out_line(step_summary_json(summary.clone()))
+        return 0
+    }
+    out_line("STEP ${summary.schema}  unit=${summary.unit}  entities=${summary.entity_count}  solids=${summary.solids.len()}  assembly_links=${summary.assembly.len()}  colors=${summary.colors.len()}")
+    for s in summary.solids {
+        let surfs = pairs_join(s.surfaces)
+        let col = if s.color is .Some(c) {
+            let r = scalpta.math.fmt_f64(c.rgb[0], 2)
+            let g = scalpta.math.fmt_f64(c.rgb[1], 2)
+            let b = scalpta.math.fmt_f64(c.rgb[2], 2)
+            " color=($r,$g,$b)".clone()
+        } else { "" }
+        out_line("  - ${s.name} (faces=${s.face_count}${col}): ${surfs}")
+    }
+    0
+}
+
+priv fn cmd_import_step(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let input: Option<str> = .None
+    let out_path: Option<str> = .None
+    let view = "iso"
+    let size: u64 = 512
+    let json_out = false
+    let strict = true
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" { json_out = true; i += 1 }
+        else if a == "--strict" { strict = true; i += 1 }
+        else if a == "--no-strict" { strict = false; i += 1 }
+        else if a == "--out" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: --out requires a path"); return 2 }
+            out_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--view" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: --view requires a value"); return 2 }
+            view = args[i + 1].clone()
+            i += 2
+        } else if a == "--size" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: --size requires a pixel integer"); return 2 }
+            size = std.num.parse_u64(args[i + 1]) catch {
+                _ => { std.sys.Stdio.eprintln("error: invalid --size '${args[i + 1]}'"); return 2 }
+            }
+            i += 2
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("error: unknown flag '$a'")
+            return 2
+        } else if input.is_none() {
+            input = .Some(a.clone())
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("error: unexpected argument '$a'")
+            return 2
+        }
+    }
+    let path = input ?? ""
+    if path.is_empty() { std.sys.Stdio.eprintln("error: missing <file.step>"); return 2 }
+    let bytes = load_step_file_bounded(path) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+    }
+    let imported = import_step_bytes(bytes.view_of()) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+    }
+    let defects = imported.defect_summary()
+    let rejected = strict && defects.is_some()
+    let exported: Option<(str, u64)> = .None
+    if out_path is .Some(op) && !rejected {
+        let written = export_scene_to_path(imported.scene, op, view, size) catch {
+            e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+        }
+        exported = .Some((op.clone(), written))
+    }
+    if json_out {
+        let rep = imported.report_json(exported.clone())
+        out_line(rep)
+    } else if !rejected {
+        let (names, _) = imported.scene.all_parts()
+        let joined = std.text.join(names.clone(), ", ")
+        out_line("Imported ${names.len()} part(s) from '$path' (unit=${imported.summary.unit}): ${joined}")
+        if exported is .Some(ex) {
+            out_line("Wrote ${ex.0} (${ex.1} bytes)")
+        }
+    }
+    if defects is .None { return 0 }
+    let missing = defects ?? ""
+    if rejected {
+        let advice = if out_path.is_some() { ". Nothing written (pass --no-strict to export anyway)" } else { " (pass --no-strict to accept it anyway)" }
+        std.sys.Stdio.eprintln("error: incomplete STEP import: ${missing}${advice}")
+        return 3
+    }
+    std.sys.Stdio.eprintln("warning: incomplete STEP import: ${missing}")
+    0
+}
+
+priv fn cmd_probe(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let input: Option<str> = .None
+    let point: Option<[f64; 3]> = .None
+    let part: Option<str> = .None
+    let json_out = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" { json_out = true; i += 1 }
+        else if a == "--part" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: --part requires a part name"); return 2 }
+            part = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--point" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: --point requires x,y,z"); return 2 }
+            let s = args[i + 1]
+            let parts = s.split(",")
+            if parts.len() != 3 {
+                std.sys.Stdio.eprintln("error: invalid --point '$s' (use x,y,z)")
+                return 2
+            }
+            let x = std.num.parse_f64(parts[0].trim()) catch {
+                _ => { std.sys.Stdio.eprintln("error: invalid --point '$s' (use x,y,z)"); return 2 }
+            }
+            let y = std.num.parse_f64(parts[1].trim()) catch {
+                _ => { std.sys.Stdio.eprintln("error: invalid --point '$s' (use x,y,z)"); return 2 }
+            }
+            let z = std.num.parse_f64(parts[2].trim()) catch {
+                _ => { std.sys.Stdio.eprintln("error: invalid --point '$s' (use x,y,z)"); return 2 }
+            }
+            point = .Some([x, y, z])
+            i += 2
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("error: unknown flag '$a'")
+            return 2
+        } else if input.is_none() {
+            input = .Some(a.clone())
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("error: unexpected argument '$a'")
+            return 2
+        }
+    }
+    let path = input ?? ""
+    if path.is_empty() { std.sys.Stdio.eprintln("error: missing <file>"); return 2 }
+    if point is .None { std.sys.Stdio.eprintln("error: missing --point <x,y,z>"); return 2 }
+    let pt = point ?? [0.0, 0.0, 0.0]
+    let loaded = load_cad_input(path) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+    }
+    let hit = if loaded.is_scene {
+        probe_scene_surface_with_metas(loaded.scene, loaded.metas, pt, part) catch {
+            e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+        }
+    } else {
+        let pname = part ?? "part"
+        let mesh = loaded.scene.get_part("part") catch {
+            _ => { std.sys.Stdio.eprintln("error: mesh not found"); return 1 }
+        }
+        probe_mesh_surface_with_meta(pname, mesh, pt, CadPartMeta.empty()) catch {
+            e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+        }
+    }
+    if json_out {
+        out_line(probe_result_json(hit))
+        return 0
+    }
+    let surf_desc = surface_probe_text(hit.surface)
+    out_line("part=${hit.part} face=${hit.face_index} dist=${scalpta.math.fmt_f64(hit.distance, 4)} pt=(${scalpta.math.fmt_f64(hit.closest_point.x, 3)},${scalpta.math.fmt_f64(hit.closest_point.y, 3)},${scalpta.math.fmt_f64(hit.closest_point.z, 3)}) surface=${surf_desc}")
+    0
+}
+
+priv fn surface_probe_text(s: ProbedSurfaceKind) -> str {
+    match s {
+        .Plane { normal } => "Plane n=(${scalpta.math.fmt_f64(normal.x, 2)},${scalpta.math.fmt_f64(normal.y, 2)},${scalpta.math.fmt_f64(normal.z, 2)})".clone()
+        .Cylinder { diameter, concave_bore, .. } => {
+            let kind = if concave_bore { "bore" } else { "boss" }
+            "Cylinder ${kind} O${scalpta.math.fmt_f64(diameter, 3)}".clone()
+        }
+        .Cone { half_angle_deg, .. } => "Cone half_angle=${scalpta.math.fmt_f64(half_angle_deg, 2)} deg".clone()
+        .Sphere { diameter, .. } => "Sphere O${scalpta.math.fmt_f64(diameter, 3)}".clone()
+        .Torus { major_diameter, minor_diameter, .. } => "Torus O${scalpta.math.fmt_f64(major_diameter, 3)}/O${scalpta.math.fmt_f64(minor_diameter, 3)}".clone()
+        .Freeform { .. } => "Freeform"
+    }
+}
+
+priv fn cnc_status_debug(s: CncCheckStatus) -> str {
+    match s {
+        .Pass => "Pass"
+        .Warn => "Warn"
+        .Fail => "Fail"
+    }
+}
+
+priv fn cmd_cnc_check(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let input: Option<str> = .None
+    let opts = CncOptions {}
+    let json_out = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" { json_out = true; i += 1 }
+        else if a == "--machine" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: --machine requires a value"); return 2 }
+            opts.machine = CncMachine.parse(args[i + 1]) catch {
+                e => { std.sys.Stdio.eprintln("error: ${e.message}"); return if e.usage { 2 } else { 1 } }
+            }
+            i += 2
+        } else if a == "--material" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: --material requires a value"); return 2 }
+            opts.material = CncMaterial.parse(args[i + 1]) catch {
+                e => { std.sys.Stdio.eprintln("error: ${e.message}"); return if e.usage { 2 } else { 1 } }
+            }
+            i += 2
+        } else if a == "--min-endmill-r" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: --min-endmill-r requires mm"); return 2 }
+            opts.min_endmill_radius_mm = std.num.parse_f64(args[i + 1]) catch {
+                _ => { std.sys.Stdio.eprintln("error: invalid --min-endmill-r '${args[i + 1]}'"); return 2 }
+            }
+            i += 2
+        } else if a == "--scale" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: --scale requires a number"); return 2 }
+            opts.scale_to_mm = std.num.parse_f64(args[i + 1]) catch {
+                _ => { std.sys.Stdio.eprintln("error: invalid --scale '${args[i + 1]}'"); return 2 }
+            }
+            i += 2
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("error: unknown flag '$a'")
+            return 2
+        } else if input.is_none() {
+            input = .Some(a.clone())
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("error: unexpected argument '$a'")
+            return 2
+        }
+    }
+    let path = input ?? ""
+    if path.is_empty() { std.sys.Stdio.eprintln("error: missing <file>"); return 2 }
+    let loaded = load_cad_input(path) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+    }
+    let reports: Vec<CncReport> = []
+    if loaded.is_scene {
+        reports = audit_cnc_scene_with_metas(loaded.scene, loaded.metas, opts) catch {
+            e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+        }
+    } else {
+        let mesh = loaded.scene.get_part("part") catch {
+            _ => { std.sys.Stdio.eprintln("error: mesh not found"); return 1 }
+        }
+        let rep = audit_cnc_mesh("part", mesh, opts) catch {
+            e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+        }
+        reports.push(rep)
+    }
+    let all_machinable = true
+    for rep in reports.clone() {
+        if rep.overall == .Fail { all_machinable = false }
+    }
+    if json_out {
+        out_line(cnc_parts_json(reports))
+    } else {
+        for rep in reports {
+            let undercut_str = if rep.undercut_area_mm2 > 1e-4 {
+                "  undercut_area=${scalpta.math.fmt_f64(rep.undercut_area_mm2, 2)} mm²".clone()
+            } else { "" }
+            out_line("CNC DFM [${rep.part_name} | ${rep.machine.label()} / ${rep.material.debug_name()}]  overall=${cnc_status_debug(rep.overall)}  setups=${rep.estimated_setups}${undercut_str}  size=[${scalpta.math.fmt_f64(rep.size_mm[0], 1)} x ${scalpta.math.fmt_f64(rep.size_mm[1], 1)} x ${scalpta.math.fmt_f64(rep.size_mm[2], 1)} mm]")
+            if rep.accessibility is .Some(acc) {
+                let dirs_b = std.bytes.Bytes.new()
+                for j in 0..acc.setup_directions.len() {
+                    if j > 0 { dirs_b.push_str(", ") }
+                    dirs_b.push_str(approach_label(acc.setup_directions[j]))
+                }
+                out_line("  machined faces: ${acc.machined_faces} (excluded ${acc.stock_envelope_faces} stock-envelope; rule: ${acc.machined_face_rule})  dirs=[${dirs_b.to_str() ?? ""}]")
+            }
+            for c in rep.checks {
+                out_line("  [${c.status.badge()}] ${c.id}: ${c.summary}")
+                if c.hint is .Some(h) {
+                    out_line("         hint: ${h}")
+                }
+            }
+        }
+    }
+    if all_machinable { 0 } else { 3 }
+}
+
+pub struct ConvertReport {
+    pub input_format: str
+    pub output_format: str
+    pub source_unit: str
+    pub target_unit: str
+    pub source_up: str
+    pub target_up: str
+    pub parts: u64
+    pub part_names: Vec<str>
+    pub verts: u64
+    pub faces: u64
+    pub tris: u64
+    pub watertight: bool
+    pub non_manifold_edges: u64
+    pub boundary_edges: u64
+    pub size: [f64; 3]
+    pub bytes_written: u64
+    pub warnings: Vec<str>
+    pub output: str
+}
+
+priv fn color_convert_report_json(r: ConvertReport) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"input_format\": ")
+    b.push_str(jstr(r.input_format))
+    b.push_str(", \"output_format\": ")
+    b.push_str(jstr(r.output_format))
+    b.push_str(", \"source_unit\": ")
+    b.push_str(jstr(r.source_unit))
+    b.push_str(", \"target_unit\": ")
+    b.push_str(jstr(r.target_unit))
+    b.push_str(", \"source_up\": ")
+    b.push_str(jstr(r.source_up))
+    b.push_str(", \"target_up\": ")
+    b.push_str(jstr(r.target_up))
+    b.push_str(", \"parts\": ${r.parts}, \"part_names\": [")
+    for i in 0..r.part_names.len() {
+        if i > 0 { b.push_str(", ") }
+        b.push_str(jstr(r.part_names[i]))
+    }
+    b.push_str("], \"verts\": ${r.verts}, \"faces\": ${r.faces}, \"tris\": ${r.tris}")
+    b.push_str(", \"watertight\": ${if r.watertight { "true" } else { "false" }}")
+    b.push_str(", \"non_manifold_edges\": ${r.non_manifold_edges}, \"boundary_edges\": ${r.boundary_edges}")
+    b.push_str(", \"size\": [${jnum(r.size[0])}, ${jnum(r.size[1])}, ${jnum(r.size[2])}]")
+    b.push_str(", \"bytes_written\": ${r.bytes_written}, \"warnings\": [")
+    for i in 0..r.warnings.len() {
+        if i > 0 { b.push_str(", ") }
+        b.push_str(jstr(r.warnings[i]))
+    }
+    b.push_str("]}")
+    b.to_str() ?? "{}"
+}
+
+priv fn parse_up_axis_convert(s: str) -> str fails { CadError } {
+    let low = scalpta.units.to_ascii_lower(s)
+    if low == "auto" || low == "y" || low == "z" { low } else {
+        fail CadError { message: "invalid up axis '$s' (use auto|y|z)", usage: true }
+    }
+}
+
+priv fn cmd_convert(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let opts = scalpta.convert.ConvertOptions {}
+    let from_fmt: Option<str> = .None
+    let to_fmt: Option<str> = .None
+    let dialect: scalpta.lang.Dialect = .Pipe
+    let as_json = false
+    let out_paths: Vec<str> = []
+    let pos: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--from" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: --from requires a format"); return 2 }
+            from_fmt = .Some(args[i + 1].clone()); i += 2
+        } else if a == "--to" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: --to requires a format"); return 2 }
+            to_fmt = .Some(args[i + 1].clone()); i += 2
+        } else if a == "--dialect" || a == "-d" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: --dialect requires pipe|compact"); return 2 }
+            dialect = scalpta.lang.parse_dialect(args[i + 1]) catch {
+                e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 2 }
+            }
+            i += 2
+        } else if a == "--from-unit" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: --from-unit requires a unit"); return 2 }
+            let u = scalpta.units.Unit.parse(args[i + 1]) catch {
+                e => { std.sys.Stdio.eprintln("error: unknown unit '${e.raw}'"); return 2 }
+            }
+            opts.from_unit = .Some(u); i += 2
+        } else if a == "--to-unit" || a == "--unit" || a == "-u" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: --to-unit requires a unit"); return 2 }
+            let u = scalpta.units.Unit.parse(args[i + 1]) catch {
+                e => { std.sys.Stdio.eprintln("error: unknown unit '${e.raw}'"); return 2 }
+            }
+            opts.to_unit = .Some(u); i += 2
+        } else if a == "--from-up" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: --from-up requires auto|y|z"); return 2 }
+            opts.from_up = parse_up_axis_convert(args[i + 1]) catch {
+                e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 2 }
+            }
+            i += 2
+        } else if a == "--to-up" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: --to-up requires auto|y|z"); return 2 }
+            opts.to_up = parse_up_axis_convert(args[i + 1]) catch {
+                e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 2 }
+            }
+            i += 2
+        } else if a == "--merge" { opts.merge = true; i += 1 }
+        else if a == "--repair" { opts.repair = true; i += 1 }
+        else if a == "--ascii" { opts.ascii = true; i += 1 }
+        else if a == "--binary" { opts.ascii = false; i += 1 }
+        else if a == "--json" { as_json = true; i += 1 }
+        else if a == "--extrude" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: --extrude requires a non-zero finite thickness"); return 2 }
+            let d = std.num.parse_f64(args[i + 1]) catch {
+                _ => { std.sys.Stdio.eprintln("error: invalid --extrude '${args[i + 1]}'"); return 2 }
+            }
+            if !std.f64.is_finite(d) || std.f64.abs(d) <= 1e-9 {
+                std.sys.Stdio.eprintln("error: invalid --extrude '${args[i + 1]}'"); return 2
+            }
+            opts.extrude_depth = d; i += 2
+        } else if a == "--section" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: --section requires a finite Z elevation"); return 2 }
+            let z = std.num.parse_f64(args[i + 1]) catch {
+                _ => { std.sys.Stdio.eprintln("error: invalid --section '${args[i + 1]}'"); return 2 }
+            }
+            if !std.f64.is_finite(z) { std.sys.Stdio.eprintln("error: invalid --section '${args[i + 1]}'"); return 2 }
+            opts.section_z = .Some(z); i += 2
+        } else if a == "--voxel-res" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: --voxel-res requires an integer in 4..=128"); return 2 }
+            let res = std.num.parse_u64(args[i + 1]) catch {
+                _ => { std.sys.Stdio.eprintln("error: invalid --voxel-res '${args[i + 1]}' (expected 4..=128)"); return 2 }
+            }
+            if res < 4 || res > 128 { std.sys.Stdio.eprintln("error: invalid --voxel-res '${args[i + 1]}' (expected 4..=128)"); return 2 }
+            i += 2
+        } else if a == "--pivot" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: --pivot requires origin|center|base"); return 2 }
+            let low = scalpta.units.to_ascii_lower(args[i + 1])
+            opts.pivot = match low {
+                "origin" => .Origin
+                "center" => .Center
+                "base" => .Base
+                _ => { std.sys.Stdio.eprintln("error: unknown pivot '${args[i + 1]}'"); return 2 }
+            }
+            i += 2
+        } else if a == "--smooth" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: --smooth requires an angle in degrees"); return 2 }
+            let deg = std.num.parse_f64(args[i + 1]) catch {
+                _ => { std.sys.Stdio.eprintln("error: invalid --smooth '${args[i + 1]}'"); return 2 }
+            }
+            if !std.f64.is_finite(deg) || deg < 0.0 {
+                std.sys.Stdio.eprintln("error: invalid --smooth '${args[i + 1]}'"); return 2
+            }
+            opts.smooth_deg = std.f64.min(deg, 180.0); i += 2
+        } else if a == "--size" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: --size requires pixel integer"); return 2 }
+            let px = std.num.parse_u64(args[i + 1]) catch {
+                _ => { std.sys.Stdio.eprintln("error: invalid --size '${args[i + 1]}'"); return 2 }
+            }
+            if px == 0 { std.sys.Stdio.eprintln("error: invalid --size '${args[i + 1]}'"); return 2 }
+            opts.render_size = px; i += 2
+        } else if a == "--view" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: --view requires quad|front|back|right|left|top|iso"); return 2 }
+            opts.render_view = args[i + 1].clone(); i += 2
+        } else if a == "--out" || a == "-o" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: --out requires one or more comma-separated paths"); return 2 }
+            let val = args[i + 1]
+            for part in val.split(",") {
+                let p = part.trim()
+                if p.is_empty() { std.sys.Stdio.eprintln("error: --out list contains empty path ('$val')"); return 2 }
+                out_paths.push(p.clone())
+            }
+            i += 2
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("error: unknown flag '$a' for convert"); return 2
+        } else {
+            pos.push(a.clone()); i += 1
+        }
+    }
+    if pos.len() < 1 || pos.len() > 2 {
+        std.sys.Stdio.eprintln("error: usage: sculta-cad convert <input> [<output> | -o a,b,...] [options]")
+        return 2
+    }
+    let input_path = pos[0].clone()
+    if pos.len() == 2 { out_paths.push(pos[1].clone()) }
+    if out_paths.len() == 0 {
+        std.sys.Stdio.eprintln("error: sculta-cad convert requires an output path (positional or --out/-o)")
+        return 2
+    }
+
+    let in_ext = scalpta.units.to_ascii_lower(scalpta.convert.infer_format(input_path))
+    let from_format = from_fmt ?? (if in_ext.is_empty() { "sculta" } else { in_ext.clone() })
+    let is_step = from_format == "step" || from_format == "stp"
+    let is_script = from_format == "sculta" || from_format == "scalpta"
+    let scene_opt: Option<scalpta.scene.Scene> = .None
+    let mesh_names: Vec<str> = []
+    let mesh_list: Vec<scalpta.mesh.PolyMesh> = []
+    let source_unit: scalpta.units.Unit = .Meter
+    if is_step || is_script {
+        if is_step {
+            let raw = load_step_file_bounded(input_path) catch {
+                e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+            }
+            let imported = import_step_bytes(raw.view_of()) catch {
+                e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+            }
+            let imp_unit = imported.scene.unit
+            scene_opt = .Some(imported.scene)
+            source_unit = opts.from_unit ?? imp_unit
+        } else {
+            let src = std.sys.Fs.read_text(input_path) catch {
+                _ => { std.sys.Stdio.eprintln("error: failed reading '$input_path'"); return 1 }
+            }
+            let sc = scalpta.scene.Scene.new()
+            sc.strict = false
+            sc.script_dir = std.path.parent(input_path) ?? "."
+            let _ = scalpta.lang.eval_script_fs(mut sc, dialect, src, opts.from_unit) catch {
+                e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+            }
+            let sc_unit = sc.unit
+            scene_opt = .Some(sc)
+            source_unit = opts.from_unit ?? sc_unit
+        }
+    } else {
+        let raw = std.sys.Fs.read(input_path) catch {
+            _ => { std.sys.Stdio.eprintln("error: failed reading '$input_path'"); return 1 }
+        }
+        let in_unit = opts.from_unit ?? .Meter
+        let yup_ov: Option<bool> = match opts.from_up {
+            "y" => .Some(true)
+            "z" => .Some(false)
+            _ => .None
+        }
+        let parts = scalpta.convert.import_by_format(from_format, raw.view_of(), in_unit, yup_ov, opts.extrude_depth) catch {
+            e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+        }
+        for p in parts {
+            mesh_names.push(p.name.clone())
+            mesh_list.push(p.mesh.clone())
+        }
+        source_unit = in_unit
+    }
+    let (n1, m1) = if scene_opt is .Some(sc) { sc.all_parts() } else { (mesh_names, mesh_list) }
+    let target_unit = opts.to_unit ?? source_unit
+    let scale = source_unit.meters_per_unit() / target_unit.meters_per_unit()
+    let work: Vec<scalpta.mesh.PolyMesh> = []
+    for m0 in m1 {
+        let m = m0.clone()
+        if scalpta.math.abs_f64(scale - 1.0) > 1e-12 { m.scale_xyz(scale, scale, scale) }
+        if opts.repair { scalpta.ops.repair_mesh(mut m, 0.0, true, true) }
+        work.push(m)
+    }
+    let final_names: Vec<str> = n1.clone()
+    let final_meshes: Vec<scalpta.mesh.PolyMesh> = work
+    if opts.merge && final_meshes.len() > 1 {
+        let merged = final_meshes[0].clone()
+        for k in 1..final_meshes.len() { merged.merge_from(final_meshes[k].clone()) }
+        final_names = ["merged"]
+        final_meshes = [merged]
+    }
+
+    let reports: Vec<ConvertReport> = []
+    for opath in out_paths {
+        let to_fmt_actual = to_fmt ?? scalpta.convert.infer_format(opath)
+        let export_opts = opts
+        let bytes = scalpta.convert.export_by_format(to_fmt_actual, final_names.clone(), final_meshes.clone(), target_unit, export_opts) catch {
+            e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+        }
+        write_file(opath, bytes.clone()) catch {
+            _ => { std.sys.Stdio.eprintln("error: failed writing '$opath'"); return 1 }
+        }
+        let bounds = scalpta.math.Aabb.empty()
+        let verts: u64 = 0
+        let faces: u64 = 0
+        let tris: u64 = 0
+        let non_man: u64 = 0
+        let boundary: u64 = 0
+        let watertight = true
+        for m in final_meshes.clone() {
+            bounds.include_aabb(m.aabb())
+            verts += m.verts.len()
+            faces += m.faces.len()
+            for f in m.faces { tris += f.verts.len() - 2 }
+            let inv = scalpta.invariants.compute(m)
+            if !inv.watertight { watertight = false }
+            non_man += inv.non_manifold_edges
+            boundary += inv.boundary_edges
+        }
+        let sz = bounds.size()
+        reports.push(ConvertReport {
+            input_format: if is_step { "step" } else if is_script { "sculta" } else { from_format.clone() }
+            output_format: to_fmt_actual.clone()
+            source_unit: source_unit.symbol().clone()
+            target_unit: target_unit.symbol().clone()
+            source_up: opts.from_up.clone()
+            target_up: opts.to_up.clone()
+            parts: final_names.len()
+            part_names: final_names.clone()
+            verts
+            faces
+            tris
+            watertight
+            non_manifold_edges: non_man
+            boundary_edges: boundary
+            size: [sz.x, sz.y, sz.z]
+            bytes_written: bytes.len()
+            warnings: []
+            output: opath.clone()
+        })
+    }
+    if as_json {
+        if reports.len() == 1 {
+            out_line(color_convert_report_json(reports[0].clone()))
+        } else {
+            let b = std.bytes.Bytes.new()
+            b.push_str("{\"ok\": true, \"outputs\": [")
+            for i in 0..reports.len() {
+                if i > 0 { b.push_str(", ") }
+                let rj = color_convert_report_json(reports[i].clone())
+                let idx = rj.len() - 1
+                let cut = rj[0..idx].clone()
+                b.push_str(cut)
+                b.push_str(", \"output\": ")
+                b.push_str(jstr(reports[i].output))
+                b.push_str("}")
+            }
+            b.push_str("]}")
+            out_line(b.to_str() ?? "{}")
+        }
+    } else {
+        for r in reports {
+            let wt = if r.watertight { "ok" } else { "OPEN" }
+            out_line("OK ${r.input_format} -> ${r.output_format} (${r.source_unit} -> ${r.target_unit}) parts=${r.parts} V=${r.verts} F=${r.faces} WT=${wt} size=[${scalpta.math.fmt_f64(r.size[0], 2)},${scalpta.math.fmt_f64(r.size[1], 2)},${scalpta.math.fmt_f64(r.size[2], 2)}] -> ${r.output} (${r.bytes_written} B)")
+        }
+    }
+    0
+}
+
+test "cad convert up axis parsing" {
+    assert parse_up_axis_convert("Y")? == "y"
+    assert parse_up_axis_convert("auto")? == "auto"
+    let bad = try parse_up_axis_convert("q")
+    assert bad.is_err()
+}

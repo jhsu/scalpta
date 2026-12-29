@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace scalpta.wasm
+
+// Batch requests share a scene and a private MemFs. No host filesystem imports.
+priv fn error_json(message: str) -> str {
+    "{\"error\":${scalpta.scene.json_escape(message)}}"
+}
+
+priv fn field(obj: std.json.DocNode, key: str, fallback: str) -> str {
+    if obj.get(key) is .Some(v) && v.as_str() is .Some(s) { s.clone() } else { fallback.clone() }
+}
+
+priv fn request(mut srv: scalpta.mcp.McpServer, req: std.json.DocNode) -> str needs { std.sys.Fs } {
+    let path = field(req, "path", "")
+    match field(req, "op", "") {
+        "asset" => {
+            let b64 = field(req, "base64", "")
+            let data = std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard) catch { _ => return error_json("invalid base64") }
+            if (try std.path.parent(path)) is .Ok(dir) && !dir.is_empty() && dir != "." {
+                std.sys.Fs.make_dir_all(dir) catch { _ => return error_json("invalid asset directory") }
+            }
+            std.sys.Fs.write(path, data) catch { _ => return error_json("could not store asset") }
+            "true"
+        }
+        "eval" => {
+            let dialect = scalpta.lang.parse_dialect(field(req, "dialect", "pipe")) catch { e => return error_json(e.message) }
+            let unit: Option<scalpta.units.Unit> = if req.get("unit") is .Some(_) {
+                .Some(scalpta.units.Unit.parse(field(req,"unit","")) catch { _ => return error_json("invalid unit") })
+            } else { .None }
+            srv.scene.strict = if req.get("strict") is .Some(s) { s.as_bool() ?? true } else { true }
+            let obs = scalpta.lang.eval_script_fs(mut srv.scene, dialect, field(req,"code",""),unit) catch { e => return error_json(e.message) }
+            obs.to_json()
+        }
+        "inspect" => srv.scene.observe().to_json()
+        "lint" => {
+            let profile = scalpta.invariants.LintProfile.parse(field(req,"profile","general")) catch { _ => return error_json("invalid profile") }
+            let opts = scalpta.invariants.LintOptions.for_profile(profile)
+            if req.get("rawBox") is .Some(v) { opts.include_raw_box = v.as_bool() ?? false }
+            srv.scene.lint(opts).to_json()
+        }
+        "spec" => {
+            let topic = field(req,"topic","")
+            let text = if !topic.is_empty() { scalpta.spec.spec_topic(topic) ?? "" }
+                else if field(req,"dialect","pipe") == "compact" { scalpta.spec.spec_compact() }
+                else if field(req,"dialect","pipe") == "gbnf" { scalpta.spec.spec_gbnf() }
+                else { scalpta.spec.spec_pipe() }
+            scalpta.scene.json_escape(text)
+        }
+        "export" => {
+            let part = field(req,"part","")
+            let (names, meshes): (Vec<str>,Vec<scalpta.mesh.PolyMesh>) = if part.is_empty() {
+                srv.scene.export_parts()
+            } else {
+                let m = srv.scene.get_part(part) catch { e => return error_json(e.message) }
+                ([part.clone()],[m])
+            }
+            if meshes.is_empty() { return error_json("empty scene") }
+            let size = if req.get("size") is .Some(n) { n.as_u64() ?? 512 } else { 512 }
+            if size == 0 || size > 2048 { return error_json("size must be 1..2048") }
+            let opts = scalpta.convert.ConvertOptions { render_view: field(req,"view","quad"), render_size: size }
+            let bytes = scalpta.convert.export_by_format(field(req,"format","glb"),names,meshes,srv.scene.unit,opts) catch { e => return error_json(e.message) }
+            scalpta.scene.json_escape(std.enc.base64_str(bytes.view_of(),.Standard))
+        }
+        _ => scalpta.mcp.handle_request(mut srv,req.encode()) ?? "null"
+    }
+}
+
+priv fn batch() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        if std.sys.Stdio.read_in(mut chunk)? == 0 { break }
+        if bytes.len()+chunk.len() > 67108864 { return 2 }
+        bytes.push_bytes(chunk.view_of())
+    }
+    let doc = std.json.Doc.parse_bytes(bytes.view_of()) catch { _ => return 2 }
+    let commands = doc.root()
+    if !commands.is_array() { return 2 }
+    let srv = scalpta.mcp.McpServer.new([])
+    for i in 0..commands.len() {
+        if commands.at(i) is .Some(req) {
+            let response = request(mut srv,req)
+            std.sys.Stdio.write_out("$response\n")?
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { std.sys.MemFs } { batch() ?? 1 }
+}

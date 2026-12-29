@@ -6,7 +6,7 @@ namespace scalpta
 
 // scalpta: Pure-Blood headless 3D polyhedral modeling engine CLI & MCP server
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 
 priv fn print_help() needs { std.sys.Stdio } {
     let text = """
@@ -20,7 +20,12 @@ USAGE:
   scalpta inspect [--unit UNIT] [--yup|--no-yup] [--json] <file>
   scalpta convert [OPTIONS] <input> [output]
   scalpta spec [--dialect pipe|compact] [--topic TOPIC | TOPIC] [--gbnf]
-  scalpta mcp [--root DIR]...
+  scalpta mcp [--root DIR]... [--log FILE]
+  scalpta cad <command> [OPTIONS]
+  scalpta ledger [--json] [--schema-tokens N] [--skill-file PATH] [--transcript PATH] [--vision-tokens-per-image N] [session.jsonl|-]
+  scalpta sheet <bend|materials|unfold|fold|mcp> [OPTIONS]
+  scalpta print <check|orient|export|fit|profiles|mcp> [OPTIONS]
+  scalpta fem <materials|check|mcp> [OPTIONS]
   scalpta doctor [--json]
   scalpta version | --version | -V
   scalpta help | --help | -h
@@ -31,7 +36,12 @@ KEY OPTIONS:
   --strict / --no-strict         Enforce watertight manifold invariants (default: --strict)
   --fast-write                   Atomically replace outputs without disk sync (private files)
   --critique                     Append Layer A craftsmanship lint & contact graph
-  --profile <general|mechanical|print>  Lint threshold profile (default: general)
+  --profile <general|mechanical|print|visual>  Lint threshold profile (default: general)
+  --voxel-res <N>                VOX conversion resolution, 4..128 (default 32)
+  --contact-tolerance <LEN>      Absolute near-gap threshold in model units
+  --raw-box                      Include raw box advisories
+  --report-disjoint              Report distances for separated parts
+  --gpu-instancing               Export scene GLB with EXT_mesh_gpu_instancing
   --scene                        Export/render/draw ALL named parts together
   --out, -o <FILE>               Output file path (comma-separated or repeatable)
   --render <FILE.png>            Render studio PNG preview
@@ -39,7 +49,15 @@ KEY OPTIONS:
   --mode <shaded|section|wire|scale>           Diagnostic render mode (default: shaded)
   --size <PX>                    Preview image size in pixels (default: 512)
   --aa                           2x supersampled antialiasing on PNG previews
+  --no-fs                        Disable script file imports and includes
+  --fs-root <DIR>                Restrict script imports to a directory
+  --max-faces <N>                Imported face limit (default: 200000)
+  --max-import-bytes <N>         Imported file size limit (default: 33554432)
+  --chord-tol <LEN>              Maximum radial chord error in model units
+  --turntable <N>                Render 1..3600 frames into --out DIR (default: frames)
   --camera <FILE.json>           Render one explicit JSON camera frame
+  --callouts                     Label bores and bolt circles on drawings
+  --fit <SPEC>                   Add a fit designation (H7 or 20=H7); repeatable
   --draw <FILE.svg>              Emit 1200x900 3-view orthographic SVG blueprint
   --pivot <origin|center|base>   Default glTF node pivot (default: origin)
   --smooth <DEG>                 Default auto-smooth angle in degrees (default: 35)
@@ -95,24 +113,74 @@ priv fn parse_camera_json(raw: str) -> scalpta.render.CameraFrame fails { scalpt
         _ => fail scalpta.convert.ConvertError { message: "invalid camera JSON" }
     }
     let root = doc.root()
-    let eye = parse_json_vec3(root.get("eye")) ?? scalpta.math.Vec3.new(3.0, -4.0, 2.0)
-    let target = parse_json_vec3(root.get("target")) ?? scalpta.math.Vec3.zero()
-    let up = parse_json_vec3(root.get("up")) ?? scalpta.math.Vec3.unit_z()
-    let width = if root.get("width") is .Some(w) { w.as_u64() ?? 512 } else { 512 }
-    let height = if root.get("height") is .Some(h) { h.as_u64() ?? 512 } else { 512 }
-    let ortho_height: Option<f64> = if root.get("ortho_height") is .Some(oh) { oh.as_f64() } else { .None }
-    let fov_y_deg: Option<f64> = if root.get("fov_y_degrees") is .Some(fv) { fv.as_f64() } else { .None }
+    let eye = camera_vector(root, "eye")?
+    let target = camera_vector(root, "target")?
+    let up = camera_vector(root, "up")?
+    let dir = target.sub(eye)
+    if !std.f64.is_finite(dir.len()) || dir.normalized().cross(up.normalized()).len_sq() < 1e-18 {
+        fail scalpta.convert.ConvertError { message: "eye, target and up must define a finite camera frame" }
+    }
+    let width = if root.get("width") is .Some(w) { w.as_u64() ?? 0 } else { 0 }
+    let height = if root.get("height") is .Some(h) { h.as_u64() ?? 0 } else { 0 }
+    if width < 1 || height < 1 || width > 2048 || height > 2048 {
+        fail scalpta.convert.ConvertError { message: "camera width and height must each be in 1..2048" }
+    }
+    let ortho_height = camera_number(root, "ortho_height")?
+    let fov_y_deg = camera_number(root, "fov_y_degrees")?
+    if ortho_height.is_some() == fov_y_deg.is_some() || (fov_y_deg ?? 1.0) >= 180.0 {
+        fail scalpta.convert.ConvertError { message: "set exactly one of ortho_height or fov_y_degrees (0..180)" }
+    }
     scalpta.render.CameraFrame { eye, target, up, width, height, ortho_height, fov_y_deg }
 }
 
-priv fn parse_json_vec3(node_opt: Option<std.json.DocNode>) -> Option<scalpta.math.Vec3> {
-    if node_opt is .Some(n) && n.is_array() && n.len() >= 3 {
-        let x = if n.at(0) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
-        let y = if n.at(1) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
-        let z = if n.at(2) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
-        return .Some(scalpta.math.Vec3.new(x, y, z))
+priv fn camera_number(root: std.json.DocNode, key: str) -> Option<f64> fails { scalpta.convert.ConvertError } {
+    let .Some(node) = root.get(key) else { return .None }
+    if node.is_null() { return .None }
+    let x = node.as_f64() ?? 0.0
+    if !std.f64.is_finite(x) || x <= 0.0 {
+        fail scalpta.convert.ConvertError { message: "invalid camera $key" }
     }
-    .None
+    .Some(x)
+}
+
+priv fn camera_vector(root: std.json.DocNode, key: str) -> scalpta.math.Vec3 fails { scalpta.convert.ConvertError } {
+    if root.get(key) is .Some(n) && n.is_array() && n.len() == 3 {
+        let xyz: Vec<f64> = []
+        for i in 0..3 {
+            if n.at(i) is .Some(item) && item.as_f64() is .Some(x) && std.f64.is_finite(x) { xyz.push(x) }
+        }
+        if xyz.len() == 3 { return scalpta.math.Vec3.new(xyz[0], xyz[1], xyz[2]) }
+    }
+    fail scalpta.convert.ConvertError { message: "camera $key requires three finite coordinates" }
+}
+
+priv fn render_turntable(
+    meshes: Vec<scalpta.mesh.PolyMesh>, count: u64, size: u64, dir: str, fast: bool
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let bounds = scalpta.math.Aabb.empty()
+    for mesh in meshes { bounds.include_aabb(mesh.aabb()) }
+    if !bounds.is_valid() { std.sys.Stdio.eprintln("ERR: empty turntable scene"); return 1 }
+    let center = bounds.center()
+    let dist = 2.8 * scalpta.math.max_f64(bounds.size().len() * 0.5, 0.001)
+    let elev = scalpta.math.deg_to_rad(24.0)
+    let radius = dist * std.f64.cos(elev)
+    let dim = std.num.clamp(size, 64, 2048)
+    for i in 0..count {
+        let az = 2.0 * scalpta.math.PI * i.to_f64() / count.to_f64()
+        let offset = scalpta.math.Vec3.new(radius * std.f64.cos(az), radius * std.f64.sin(az), dist * std.f64.sin(elev))
+        let frame = scalpta.render.CameraFrame {
+            eye: center.add(offset), target: center, up: scalpta.math.Vec3.unit_z()
+            width: dim, height: dim, ortho_height: .None, fov_y_deg: .Some(35.0)
+        }
+        let png = scalpta.render.render_camera_png_bytes(meshes, frame, .Shaded)
+        let digits = "$i"
+        let pad = "0000"[0..(4 - digits.len())]
+        let path = std.path.join(dir, "frame_${pad}${digits}.png")
+        write_file_ensuring_parent(path, png, fast) catch {
+            e => { std.sys.Stdio.eprintln("ERR: failed writing '${e.path}'"); return 1 }
+        }
+    }
+    0
 }
 
 priv fn run_script_command(cmd: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -120,21 +188,28 @@ priv fn run_script_command(cmd: str, args: Vec<str>) -> u8 needs { std.sys.Fs, s
     let unit_override: Option<scalpta.units.Unit> = .None
     let strict = true
     let critique = cmd == "lint"
-    let profile: scalpta.spatial.LintProfile = .General
+    let profile: scalpta.invariants.LintProfile = .General
+    let tolerance: Option<f64> = .None
     let raw_box = false
     let report_disjoint = false
     let as_json = false
     let is_scene = false
+    let gpu = false
     let pivot: scalpta.mesh.Pivot = .Origin
     let smooth_deg: f64 = 35.0
     let outs: Vec<str> = []
     let renders: Vec<str> = []
     let draws: Vec<str> = []
+    let callouts = false
+    let fits: Vec<scalpta.render.FitSpec> = []
     let view = "quad"
     let mode: scalpta.render.RenderMode = .Shaded
     let size: u64 = 512
     let fast_write = false
     let aa = false
+    let sc = scalpta.scene.Scene.new()
+    let frames: u64 = 0
+    let chord_tol: Option<f64> = .None
     let camera_file: Option<str> = .None
     let input_file: Option<str> = .None
 
@@ -171,12 +246,52 @@ priv fn run_script_command(cmd: str, args: Vec<str>) -> u8 needs { std.sys.Fs, s
             if a == "--raw-box" { raw_box = true; i += 1; continue }
             if a == "--report-disjoint" { report_disjoint = true; i += 1; continue }
             if a == "--json" { as_json = true; i += 1; continue }
+            if a == "--gpu-instancing" { gpu = true; is_scene = true; i += 1; continue }
             if a == "--scene" { is_scene = true; i += 1; continue }
             if a == "--fast-write" { fast_write = true; i += 1; continue }
             if a == "--aa" { aa = true; i += 1; continue }
+            if a == "--no-fs" { sc.allow_fs_import = false; i += 1; continue }
+            if a == "--allow-import-dir" || a == "--fs-root" {
+                if i + 1 >= args.len() || args[i + 1].is_empty() {
+                    std.sys.Stdio.eprintln("ERR: missing directory for $a")
+                    return 2
+                }
+                sc.import_roots.push(std.path.normalize(args[i + 1]))
+                i += 2
+                continue
+            }
+            if a == "--max-faces" || a == "--max-import-bytes" {
+                let limit = if i + 1 < args.len() { std.num.parse_u64(args[i + 1]) ?? 0 } else { 0 }
+                if limit == 0 { std.sys.Stdio.eprintln("ERR: $a needs a positive integer"); return 2 }
+                if a == "--max-faces" { sc.max_import_faces = limit } else { sc.max_import_bytes = limit }
+                i += 2
+                continue
+            }
+            if a == "--turntable" && cmd == "render" {
+                if i + 1 < args.len() { frames = std.num.parse_u64(args[i + 1]) ?? 0 }
+                if i + 1 >= args.len() || frames == 0 || frames > 3600 {
+                    std.sys.Stdio.eprintln("ERR: --turntable requires 1..3600 frames")
+                    return 2
+                }
+                i += 2
+                continue
+            }
+            if a == "--chord-tol" || a == "--contact-tolerance" {
+                let tol = if i + 1 < args.len() { std.num.parse_f64(args[i + 1]) ?? 0.0 } else { 0.0 }
+                if !std.f64.is_finite(tol) || tol <= 0.0 {
+                    std.sys.Stdio.eprintln("ERR: $a requires a positive finite length")
+                    return 2
+                }
+                if a == "--chord-tol" { chord_tol = .Some(tol) } else { tolerance = .Some(tol) }
+                i += 2
+                continue
+            }
             if a == "--profile" {
                 if i + 1 >= args.len() { std.sys.Stdio.eprintln("ERR: missing value for --profile"); return 2 }
-                profile = scalpta.spatial.parse_lint_profile(args[i + 1])
+                profile = scalpta.invariants.LintProfile.parse(args[i + 1]) catch {
+                    e => { std.sys.Stdio.eprintln("ERR: unknown profile '${e.raw}'"); return 2 }
+                }
+                critique = true
                 i += 2
                 continue
             }
@@ -215,6 +330,18 @@ priv fn run_script_command(cmd: str, args: Vec<str>) -> u8 needs { std.sys.Fs, s
             if a == "--render" {
                 if i + 1 >= args.len() { std.sys.Stdio.eprintln("ERR: missing value for --render"); return 2 }
                 renders.push(args[i + 1].clone())
+                i += 2
+                continue
+            }
+            if a == "--callouts" { callouts = true; i += 1; continue }
+            if a == "--fit" {
+                if i + 1 >= args.len() { std.sys.Stdio.eprintln("ERR: missing --fit designation"); return 2 }
+                let .Some(spec) = scalpta.render.parse_fit(args[i+1]) else {
+                    std.sys.Stdio.eprintln("ERR: invalid --fit; expected H7 or 20=H7")
+                    return 2
+                }
+                fits.push(spec)
+                callouts = true
                 i += 2
                 continue
             }
@@ -263,6 +390,13 @@ priv fn run_script_command(cmd: str, args: Vec<str>) -> u8 needs { std.sys.Fs, s
         i += 1
     }
 
+    if frames > 0 {
+        if camera_file.is_some() || renders.len() > 1 {
+            std.sys.Stdio.eprintln("ERR: --turntable accepts one output directory and no --camera")
+            return 2
+        }
+        if renders.is_empty() { renders.push("frames") }
+    }
     if cmd == "render" && renders.is_empty() {
         std.sys.Stdio.eprintln("ERR: `scalpta render` requires --out <preview.png>")
         return 2
@@ -277,26 +411,45 @@ priv fn run_script_command(cmd: str, args: Vec<str>) -> u8 needs { std.sys.Fs, s
         std.Malformed { .. } => { std.sys.Stdio.eprintln("ERR: input is not valid UTF-8"); return 1 }
     }
 
-    let sc = scalpta.scene.Scene.new()
+    if input_file is .Some(file) { sc.script_dir = std.path.parent(file) ?? "." }
+    sc.chord_tol = chord_tol
     sc.strict = strict
     sc.pivot_default = pivot
     sc.smooth_default = smooth_deg
 
-    let obs = scalpta.lang.eval_script(mut sc, dialect, src, unit_override) catch {
+    let obs = scalpta.lang.eval_script_fs(mut sc, dialect, src, unit_override) catch {
         err => {
             std.sys.Stdio.eprintln("ERR: ${err.message}")
             return if err.is_invariant { 3 } else { 1 }
         }
     }
 
+    if gpu {
+        for path in outs {
+            if scalpta.convert.infer_format(path) != "glb" {
+                std.sys.Stdio.eprintln("ERR: --gpu-instancing requires GLB output")
+                return 1
+            }
+        }
+        if outs.is_empty() { std.sys.Stdio.eprintln("ERR: specify -o scene.glb"); return 1 }
+        let bytes = scalpta.export.gpu_scene_glb(sc)
+        for path in outs {
+            write_file_ensuring_parent(path,bytes,fast_write) catch {
+                e => { std.sys.Stdio.eprintln("ERR: failed writing '${e.path}'"); return 1 }
+            }
+        }
+        outs.clear()
+    }
     // Determine export target meshes
     let need_export = !outs.is_empty() || !renders.is_empty() || !draws.is_empty()
     if need_export {
-        let (names, meshes): (Vec<str>, Vec<scalpta.mesh.PolyMesh>) = if is_scene {
-            sc.all_parts()
+        let (names, meshes): (Vec<str>, Vec<scalpta.mesh.PolyMesh>) = if is_scene || (sc.parts.len() == 0 && sc.instances.len() > 0) {
+            sc.export_parts()
         } else {
             if sc.parts.len() > 1 {
-                std.sys.Stdio.eprintln("NOTE: scene has ${sc.parts.len()} parts; exporting only last-modified part (pass --scene for all)")
+                let note = "scene has ${sc.parts.len()} parts; exporting only last-modified part (pass --scene for all)"
+                std.sys.Stdio.eprintln("NOTE: $note")
+                if as_json { obs.warnings.push(note) }
             }
             let (nm, m) = sc.target_part() catch {
                 e => { std.sys.Stdio.eprintln("ERR: ${e.message}"); return 1 }
@@ -324,6 +477,11 @@ priv fn run_script_command(cmd: str, args: Vec<str>) -> u8 needs { std.sys.Fs, s
             }
         }
 
+        if frames > 0 {
+            let code = render_turntable(meshes, frames, size, renders[0], fast_write)
+            if code != 0 { return code }
+            renders.clear()
+        }
         for rpath in renders {
             let png = if camera_file is .Some(cf) {
                 let cam_raw = std.sys.Fs.read_text(cf) catch {
@@ -346,42 +504,39 @@ priv fn run_script_command(cmd: str, args: Vec<str>) -> u8 needs { std.sys.Fs, s
 
         for dpath in draws {
             let title = if is_scene { "scene" } else if !names.is_empty() { names[0] } else { "part" }
-            let svg = scalpta.render.draw_blueprint_svg(title, meshes, sc.unit)
+            let svg = if callouts { scalpta.render.draw_annotated_svg(title, meshes, sc.unit, fits) } else { scalpta.render.draw_blueprint_svg(title, meshes, sc.unit) }
             write_file_ensuring_parent(dpath, svg, fast_write) catch {
                 e => { std.sys.Stdio.eprintln("ERR: failed writing '${e.path}'"); return 1 }
             }
         }
     }
 
-    if cmd == "lint" {
-        let (names, meshes) = sc.all_parts()
-        let invs: Vec<scalpta.invariants.MeshInvariants> = []
-        for m in meshes { invs.push(scalpta.invariants.compute(m)) }
-        let rep = scalpta.spatial.lint_parts(names, meshes, invs, profile, raw_box, report_disjoint)
-        let out_s = if as_json {
-            "${scalpta.scene.lint_report_to_json(rep)}\n"
+    if cmd == "lint" || critique {
+        let options = scalpta.invariants.LintOptions.for_profile(profile)
+        options.include_raw_box = raw_box
+        options.report_disjoint = report_disjoint
+        options.contact_tolerance = tolerance
+        let rep = sc.lint(options)
+        if as_json {
+            let lint = rep.to_json()
+            if cmd == "lint" {
+                let _ = try std.sys.Stdio.write_out("$lint\n")
+            } else {
+                let _ = try std.sys.Stdio.write_out("${obs.to_json_with_lint(lint)}\n")
+            }
         } else {
-            let t = scalpta.scene.lint_report_to_text(rep)
-            if t.is_empty() { "OK lint clean (0 findings)\n" } else { t }
+            if cmd != "lint" { let _ = try std.sys.Stdio.write_out(obs.to_text()) }
+            let text = if cmd == "lint" { rep.full_text() } else { rep.critique_text() ?? "" }
+            if cmd == "lint" && text.is_empty() {
+                let _ = try std.sys.Stdio.write_out("OK lint clean (0 findings)\n")
+            } else {
+                let _ = try std.sys.Stdio.write_out(text)
+            }
         }
-        let _ = try std.sys.Stdio.write_out(out_s)
-        return 0
-    }
-
-    if as_json {
+    } else if as_json {
         let _ = try std.sys.Stdio.write_out("${obs.to_json()}\n")
     } else {
         let _ = try std.sys.Stdio.write_out(obs.to_text())
-        if critique {
-            let (names, meshes) = sc.all_parts()
-            let invs: Vec<scalpta.invariants.MeshInvariants> = []
-            for m in meshes { invs.push(scalpta.invariants.compute(m)) }
-            let rep = scalpta.spatial.lint_parts(names, meshes, invs, profile, raw_box, report_disjoint)
-            let ct = scalpta.scene.lint_report_to_text(rep)
-            if !ct.is_empty() {
-                let _ = try std.sys.Stdio.write_out(ct)
-            }
-        }
     }
     if strict && !obs.ok { 3 } else { 0 }
 }
@@ -403,7 +558,10 @@ priv fn run_inspect(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         } else if a == "--yup" { yup_ov = .Some(true); i += 1 }
         else if a == "--no-yup" { yup_ov = .Some(false); i += 1 }
         else if a == "--json" { as_json = true; i += 1 }
-        else { path_opt = .Some(a.clone()); i += 1 }
+        else if a.starts_with("-") || path_opt.is_some() {
+            std.sys.Stdio.eprintln("ERR: unexpected argument '$a' for inspect")
+            return 2
+        } else { path_opt = .Some(a.clone()); i += 1 }
     }
     let .Some(path) = path_opt else {
         std.sys.Stdio.eprintln("ERR: `scalpta inspect` requires a file path")
@@ -420,10 +578,20 @@ priv fn run_inspect(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     sc.unit = unit
     for p in parts { sc.set_part(p.name, p.mesh.clone()) }
     let obs = sc.observe()
+    let combined = scalpta.mesh.PolyMesh.new()
+    for p in parts { combined.merge_from(p.mesh) }
+    let inv = scalpta.invariants.compute(combined)
+    let feats = scalpta.features.extract(combined, inv)
+    let file = path.replace("\\", "/").split("/")
+    let leaf = file[file.len()-1]
+    let stem = if leaf.len() > fmt.len()+1 { leaf[0..(leaf.len()-fmt.len()-1)].clone() } else { leaf.clone() }
+    let text = "${obs.to_text()}features($stem): planes(${feats.planes.len()}) cylinders(${feats.cylinders.len()})\n"
     if as_json {
-        let _ = try std.sys.Stdio.write_out("${obs.to_json()}\n")
+        let report = obs.to_json()
+        let extra = "\"part\":${scalpta.scene.json_escape(stem)},\"invariants\":${scalpta.scene.invariant_json(inv)},\"features\":${feats.json(combined,inv)},\"text\":${scalpta.scene.json_escape(text)}"
+        let _ = try std.sys.Stdio.write_out("{$extra,${report[1..]}\n")
     } else {
-        let _ = try std.sys.Stdio.write_out(obs.to_text())
+        let _ = try std.sys.Stdio.write_out(text)
     }
     0
 }
@@ -445,6 +613,12 @@ priv fn run_convert(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                 e => { std.sys.Stdio.eprintln("ERR: ${e.message}"); return 2 }
             }
             i += 2
+            opts.dialect = dialect
+        } else if a == "--voxel-res" && i + 1 < args.len() {
+            let res = std.num.parse_u64(args[i + 1]) ?? 0
+            if res < 4 || res > 128 { std.sys.Stdio.eprintln("ERR: --voxel-res expects 4..128"); return 2 }
+            opts.voxel_res = res
+            i += 2
         } else if a == "--from-unit" && i + 1 < args.len() {
             opts.from_unit = .Some(scalpta.units.Unit.parse(args[i + 1]) catch {
                 e => { std.sys.Stdio.eprintln("ERR: unknown unit '${e.raw}'"); return 2 }
@@ -458,6 +632,22 @@ priv fn run_convert(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         } else if a == "--from-up" && i + 1 < args.len() { opts.from_up = args[i + 1].clone(); i += 2 }
         else if a == "--to-up" && i + 1 < args.len() { opts.to_up = args[i + 1].clone(); i += 2 }
         else if a == "--fast-write" { fast_write = true; i += 1 }
+        else if a == "--pivot" && i + 1 < args.len() {
+            opts.pivot = match args[i + 1] {
+                "origin" => .Origin
+                "center" => .Center
+                "base" => .Base
+                other => { std.sys.Stdio.eprintln("ERR: unknown pivot '$other'"); return 2 }
+            }
+            i += 2
+        } else if a == "--smooth" && i + 1 < args.len() {
+            opts.smooth_deg = std.num.parse_f64(args[i + 1]) ?? -1.0
+            if !std.f64.is_finite(opts.smooth_deg) || opts.smooth_deg < 0.0 || opts.smooth_deg > 180.0 {
+                std.sys.Stdio.eprintln("ERR: invalid --smooth angle")
+                return 2
+            }
+            i += 2
+        }
         else if a == "--merge" { opts.merge = true; i += 1 }
         else if a == "--repair" { opts.repair = true; i += 1 }
         else if a == "--ascii" { opts.ascii = true; i += 1 }
@@ -482,10 +672,22 @@ priv fn run_convert(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             }
             i += 2
         } else {
+            if a == "--" {
+                for j in (i + 1)..args.len() { pos.push(args[j].clone()) }
+                break
+            }
+            if a.starts_with("-") { std.sys.Stdio.eprintln("ERR: invalid convert option '$a' or missing argument"); return 2 }
             pos.push(a.clone())
             i += 1
         }
     }
+    for axis in [opts.from_up.clone(), opts.to_up.clone()] {
+        if axis != "auto" && axis != "y" && axis != "z" {
+            std.sys.Stdio.eprintln("ERR: expected auto, y or z for up axis")
+            return 2
+        }
+    }
+    if pos.len() > 2 { std.sys.Stdio.eprintln("ERR: unexpected extra convert argument"); return 2 }
     if pos.is_empty() {
         std.sys.Stdio.eprintln("ERR: `scalpta convert` requires <input> [output]")
         return 2
@@ -503,11 +705,23 @@ priv fn run_convert(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             _ => { std.sys.Stdio.eprintln("ERR: failed reading '$in_path'"); return 1 }
         }
         let sc = scalpta.scene.Scene.new()
-        let _ = scalpta.lang.eval_script(mut sc, dialect, src, opts.from_unit) catch {
+        sc.script_dir = std.path.parent(in_path) ?? "."
+        let _ = scalpta.lang.eval_script_fs(mut sc, dialect, src, opts.from_unit) catch {
             e => { std.sys.Stdio.eprintln("ERR: ${e.message}"); return if e.is_invariant { 3 } else { 1 } }
         }
-        let (names, meshes) = sc.all_parts()
+        let (names, meshes) = sc.export_parts()
         let out_unit = opts.to_unit ?? sc.unit
+        let factor = sc.unit.meters_per_unit() / out_unit.meters_per_unit()
+        for mesh in mut meshes {
+            if factor != 1.0 { mesh.scale_xyz(factor, factor, factor) }
+            if opts.repair { scalpta.ops.repair_mesh(mut mesh, 0.0, true, true) }
+        }
+        if opts.merge && meshes.len() > 1 {
+            let merged = scalpta.mesh.PolyMesh.new()
+            for mesh in meshes { merged.merge_from(mesh) }
+            names = ["merged"]
+            meshes = [merged]
+        }
         for op in outs {
             let to_fmt = opts.to_fmt.clone() ?? scalpta.convert.infer_format(op)
             let bytes = scalpta.convert.export_by_format(to_fmt, names, meshes, out_unit, opts) catch {
@@ -593,6 +807,10 @@ pub fn main() -> u8 needs { std.sys.Host } {
         return 0
     }
     let cmd = args[0]
+    if cmd != "sheet" && cmd != "cad" && cmd != "print" && cmd != "fem" && args.len() > 1 && (args[1] == "--help" || args[1] == "-h") {
+        print_help()
+        return 0
+    }
     match cmd {
         "help" | "--help" | "-h" => {
             print_help()
@@ -611,28 +829,52 @@ pub fn main() -> u8 needs { std.sys.Host } {
             }
             0
         }
+        "ledger" => scalpta.ledger.run(args)
+        "sheet" => scalpta.sheet.run(args)
+        "cad" => scalpta.cad.run(args)
+        "print" => scalpta.print.run(args)
+        "fem" => scalpta.fem.run(args)
         "spec" => run_spec(args)
         "eval" | "lint" | "render" | "draw" => run_script_command(cmd, args)
         "inspect" => run_inspect(args)
         "convert" => run_convert(args)
         "mcp" => {
             let roots: Vec<str> = []
+            let journal = std.sys.Env.var("SCALPTA_MCP_LOG")
             if std.sys.Env.var("SCALPTA_MCP_ROOT") is .Some(env_r) {
-                for r in env_r.split(":") {
-                    let tr = r.trim()
-                    if !tr.is_empty() { roots.push(tr.clone()) }
-                }
+                let separator = if env_r.contains("\\") { ";" } else { ":" }
+                for r in env_r.split(separator) { roots.push(r.trim()) }
             }
             let i: u64 = 1
             while i < args.len() {
                 if args[i] == "--root" && i + 1 < args.len() {
                     roots.push(args[i + 1].clone())
                     i += 2
-                } else {
+                } else if args[i] == "--log" && i + 1 < args.len() {
+                    journal = .Some(args[i + 1].clone())
+                    i += 2
+                } else if args[i].starts_with("--log=") {
+                    journal = .Some(args[i][6..].clone())
                     i += 1
+                } else {
+                    std.sys.Stdio.eprintln("ERR: expected --root DIR or --log FILE")
+                    return 2
                 }
             }
-            scalpta.mcp.run_stdio(move roots) catch {
+            if journal is .Some(p) && p.trim().is_empty() {
+                std.sys.Stdio.eprintln("ERR: empty MCP journal path")
+                return 2
+            }
+            for root in mut roots {
+                if root.trim().is_empty() { std.sys.Stdio.eprintln("ERR: empty MCP root"); return 2 }
+                let resolved = std.path.resolve(root) catch {
+                    _ => { std.sys.Stdio.eprintln("ERR: cannot resolve MCP root '$root'"); return 2 }
+                }
+                if (try std.sys.Fs.lstat(resolved)) is .Ok(stat) && stat.kind is .Dir {
+                    root = resolved
+                } else { std.sys.Stdio.eprintln("ERR: invalid MCP directory '$root'"); return 2 }
+            }
+            scalpta.mcp.serve(move roots, journal) catch {
                 e => { std.sys.Stdio.eprintln("ERR: mcp io failed: ${e.path}"); return 1 }
             }
             0
@@ -645,7 +887,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
 }
 
 test "cli help and spec smoke" {
-    assert VERSION == "0.1.0"
+    assert VERSION == "0.2.0"
     assert scalpta.spec.spec_pipe().contains("SCALPTA-PIPE")
     assert scalpta.spec.spec_gbnf().contains("pipe-expr")
 }

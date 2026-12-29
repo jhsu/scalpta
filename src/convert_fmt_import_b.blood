@@ -1,0 +1,1149 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scalpta contributors, 2026-12-28: raw readers for glTF, USDA/USDZ, DAE, 3MF.
+
+namespace scalpta.convert_fmt
+
+pub struct GltfAcc {
+    pub buf: u64
+    pub off: u64
+    pub count: u64
+    pub comp: u64
+    pub comps: u64
+    pub stride: u64
+}
+
+priv fn gltf_accessor_meta(
+    accs: std.json.DocNode,
+    bvs: std.json.DocNode,
+    idx: u64
+) -> Option<GltfAcc> {
+    if !accs.is_array() || !bvs.is_array() { return .None }
+    if accs.at(idx) is .Some(acc) {
+        let bv_opt: Option<u64> = if acc.get("bufferView") is .Some(x) { x.as_u64() } else { .None }
+        let cnt_opt: Option<u64> = if acc.get("count") is .Some(x) { x.as_u64() } else { .None }
+        let ct_opt: Option<u64> = if acc.get("componentType") is .Some(x) { x.as_u64() } else { .None }
+        let a_off = if acc.get("byteOffset") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+        let typ = if acc.get("type") is .Some(x) { x.as_str() ?? "" } else { "" }
+        let comps: u64 = if typ == "SCALAR" { 1 } else if typ == "VEC2" { 2 } else if typ == "VEC3" { 3 } else { 4 }
+        if bv_opt is .Some(bi) && cnt_opt is .Some(count) && ct_opt is .Some(comp) {
+            if bvs.at(bi) is .Some(bv) {
+                let buf_i = if bv.get("buffer") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+                let b_off = if bv.get("byteOffset") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+                let stride_in = if bv.get("byteStride") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+                let elem: u64 = if comp == 5126 || comp == 5125 || comp == 5124 { 4 }
+                    else if comp == 5123 || comp == 5122 { 2 }
+                    else { 1 }
+                let stride = if stride_in > 0 { stride_in } else { comps * elem }
+                return .Some(GltfAcc { buf: buf_i, off: b_off + a_off, count, comp, comps, stride })
+            }
+        }
+    }
+    .None
+}
+
+priv fn gltf_read_index(buf: [u8], base: u64, comp: u64, k: u64, stride: u64) -> u64 {
+    let elem: u64 = if comp == 5125 { 4 } else if comp == 5123 { 2 } else { 1 }
+    let st = if stride > 0 { stride } else { elem }
+    let o = base + k * st
+    if o + elem > buf.len() { return 0 }
+    if comp == 5125 { read_u32_le(buf, o).to_u64() }
+    else if comp == 5123 { read_u16_le(buf, o).to_u64() }
+    else { buf[o].to_u64() }
+}
+
+pub fn read_gltf_raw(raw: [u8]) -> RawImport fails { CodecError } {
+    let doc = std.json.Doc.parse_bytes(raw) catch { _ => fail codec_error("malformed glTF JSON") }
+    let root = doc.root()
+    let buffers: Vec<Vec<u8>> = []
+    if root.get("buffers") is .Some(bs) && bs.is_array() {
+        for i in 0..bs.len() {
+            if bs.at(i) is .Some(b) {
+                if b.get("uri") is .Some(uri_node) {
+                    if uri_node.as_str() is .Some(uri) {
+                        let decoded = decode_data_uri(uri)?
+                        buffers.push(decoded)
+                    } else {
+                        buffers.push([])
+                    }
+                } else {
+                    buffers.push([])
+                }
+            }
+        }
+    }
+    let meshes_v = root.get("meshes")
+    let accs = root.get("accessors")
+    let bvs = root.get("bufferViews")
+    if meshes_v is .None || accs is .None || bvs is .None {
+        fail codec_error("glTF document missing meshes/accessors/bufferViews")
+    }
+    let mv = meshes_v ?? fail codec_error("glTF missing meshes")
+    let av = accs ?? fail codec_error("glTF missing accessors")
+    let bvv = bvs ?? fail codec_error("glTF missing bufferViews")
+    if !mv.is_array() { fail codec_error("glTF meshes is not an array") }
+    let parts: Vec<NamedMesh> = []
+    for mi in 0..mv.len() {
+        if mv.at(mi) is .Some(mobj) {
+            let pname = if mobj.get("name") is .Some(nv) { nv.as_str() ?? "part_${mi}" } else { "part_${mi}" }
+            let mesh = scalpta.mesh.PolyMesh.new()
+            if mobj.get("primitives") is .Some(pv) && pv.is_array() {
+                for pi in 0..pv.len() {
+                    if pv.at(pi) is .Some(prim) {
+                        let pos_acc_i: Option<u64> = if prim.get("attributes") is .Some(att) {
+                            if att.get("POSITION") is .Some(pa) { pa.as_u64() } else { .None }
+                        } else { .None }
+                        let idx_acc_i: Option<u64> = if prim.get("indices") is .Some(ia) { ia.as_u64() } else { .None }
+                        if pos_acc_i is .Some(pai) {
+                            if gltf_accessor_meta(av, bvv, pai) is .Some(pm) {
+                                if pm.buf >= buffers.len() { fail codec_error("glTF accessor buffer index out of range") }
+                                let buf = buffers[pm.buf]
+                                let v_base = mesh.verts.len()
+                                for k in 0..pm.count {
+                                    let o = pm.off + k * pm.stride
+                                    if o + 12 > buf.len() { break }
+                                    let x = read_f32_le(buf, o)
+                                    let y = read_f32_le(buf, o + 4)
+                                    let z = read_f32_le(buf, o + 8)
+                                    mesh.add_vert(scalpta.math.Vec3.new(x, y, z))
+                                }
+                                let added = mesh.verts.len() - v_base
+                                if idx_acc_i is .Some(iai) && gltf_accessor_meta(av, bvv, iai) is .Some(im) {
+                                    if im.buf >= buffers.len() { fail codec_error("glTF index buffer out of range") }
+                                    let ibuf = buffers[im.buf]
+                                    let tri_n = im.count / 3
+                                    for ti in 0..tri_n {
+                                        let a = gltf_read_index(ibuf, im.off, im.comp, ti * 3, im.stride) + v_base
+                                        let b = gltf_read_index(ibuf, im.off, im.comp, ti * 3 + 1, im.stride) + v_base
+                                        let c = gltf_read_index(ibuf, im.off, im.comp, ti * 3 + 2, im.stride) + v_base
+                                        if a < mesh.verts.len() && b < mesh.verts.len() && c < mesh.verts.len() {
+                                            mesh.add_face(scalpta.mesh.Face.tri(a, b, c, ""))
+                                        }
+                                    }
+                                } else {
+                                    let tri_n = added / 3
+                                    for ti in 0..tri_n {
+                                        mesh.add_face(scalpta.mesh.Face.tri(v_base + ti * 3, v_base + ti * 3 + 1, v_base + ti * 3 + 2, ""))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !mesh.faces.is_empty() {
+                mesh.weld(1e-6)
+                ensure_outward(mut mesh)
+                let unique = unique_name(pname, mut Set.new())
+                parts.push(NamedMesh { name: unique, mesh })
+            }
+        }
+    }
+    if parts.is_empty() { fail codec_error("glTF contained no mesh primitives") }
+    RawImport { parts, unit: .Some(.Meter), file_yup: true }
+}
+
+// ---------------------------------------------------------------------------
+// OpenUSD ASCII / USDZ
+// ---------------------------------------------------------------------------
+
+priv fn is_ws_byte(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+priv fn usda_strip_comments(src: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let n = src.len()
+    let i: u64 = 0
+    let in_str = false
+    let escaped = false
+    let in_comment = false
+    while i < n {
+        let b = src.byte(i)
+        if in_comment {
+            if b == '\n' { in_comment = false; out.push_byte('\n') }
+            i += 1
+            continue
+        }
+        if in_str {
+            out.push_byte(b)
+            if escaped { escaped = false }
+            else if b == '\\' { escaped = true }
+            else if b == '"' { in_str = false }
+            i += 1
+            continue
+        }
+        if b == '"' { in_str = true; out.push_byte(b) }
+        else if b == '#' { in_comment = true }
+        else { out.push_byte(b) }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn find_matching_delim(s: str, open_idx: u64, open_b: u8, close_b: u8) -> Option<u64> {
+    let depth: u64 = 0
+    let in_str = false
+    let escaped = false
+    let i = open_idx
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if in_str {
+            if escaped { escaped = false }
+            else if b == '\\' { escaped = true }
+            else if b == '"' { in_str = false }
+        } else if b == '"' { in_str = true }
+        else if b == open_b { depth += 1 }
+        else if b == close_b {
+            if depth > 0 { depth -= 1 }
+            if depth == 0 { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn usda_extract_attr(body: str, key: str, open_b: u8, close_b: u8) -> Option<str> {
+    let from: u64 = 0
+    let n = body.len()
+    while from < n {
+        let pos = find_substr(body, key, from)
+        if pos >= n { break }
+        let before_ok = pos == 0 || is_ws_byte(body.byte(pos - 1)) || body.byte(pos - 1) == ':' || body.byte(pos - 1) == ';'
+        let after = pos + key.len()
+        if before_ok && after <= n {
+            let p = after
+            while p < n && is_ws_byte(body.byte(p)) { p += 1 }
+            if p < n && body.byte(p) == '=' {
+                p += 1
+                while p < n && is_ws_byte(body.byte(p)) { p += 1 }
+                if p < n && body.byte(p) == open_b {
+                    if find_matching_delim(body, p, open_b, close_b) is .Some(rb) {
+                        return .Some(body[(p + 1)..rb].clone())
+                    }
+                }
+            }
+        }
+        from = after
+    }
+    .None
+}
+
+priv fn usda_extract_scalar(body: str, key: str) -> Option<f64> {
+    let from: u64 = 0
+    let n = body.len()
+    while from < n {
+        let pos = find_substr(body, key, from)
+        if pos >= n { break }
+        let before_ok = pos == 0 || is_ws_byte(body.byte(pos - 1)) || body.byte(pos - 1) == ':' || body.byte(pos - 1) == ';'
+        let after = pos + key.len()
+        if before_ok && after <= n {
+            let p = after
+            while p < n && is_ws_byte(body.byte(p)) { p += 1 }
+            if p < n && body.byte(p) == '=' {
+                p += 1
+                while p < n && is_ws_byte(body.byte(p)) { p += 1 }
+                let start = p
+                while p < n && !is_ws_byte(body.byte(p)) && body.byte(p) != ';' && body.byte(p) != ',' && body.byte(p) != ')' { p += 1 }
+                if p > start {
+                    let v = std.num.parse_f64(body[start..p].clone()) catch { _ => return .None }
+                    if std.f64.is_finite(v) { return .Some(v) }
+                }
+            }
+        }
+        from = after
+    }
+    .None
+}
+
+priv fn usda_eval_op(own: str, op: str) -> Option<Mat4> {
+    if op == "xformOp:transform" || op.starts_with("xformOp:transform:") {
+        if usda_extract_attr(own, op, '(', ')') is .Some(tx) {
+            let nums = parse_f64_list(tx)
+            if nums.len() == 16 {
+                let m: [f64; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                for r in 0..4u64 {
+                    for c in 0..4u64 {
+                        m[r * 4 + c] = nums[c * 4 + r]
+                    }
+                }
+                return .Some(Mat4 { m })
+            }
+        }
+    } else if op == "xformOp:translate" || op.starts_with("xformOp:translate:") {
+        if usda_extract_attr(own, op, '(', ')') is .Some(t) {
+            let nums = parse_f64_list(t)
+            if nums.len() >= 3 {
+                let m = mat4_identity()
+                m.m[3] = nums[0]
+                m.m[7] = nums[1]
+                m.m[11] = nums[2]
+                return .Some(m)
+            }
+        }
+    } else if op == "xformOp:rotateXYZ" || op.starts_with("xformOp:rotateXYZ:") {
+        if usda_extract_attr(own, op, '(', ')') is .Some(t) {
+            let nums = parse_f64_list(t)
+            if nums.len() >= 3 {
+                return .Some(mat4_rotate_euler_xyz_deg(nums[0], nums[1], nums[2]))
+            }
+        }
+    } else if op == "xformOp:rotateX" || op.starts_with("xformOp:rotateX:") {
+        if usda_extract_scalar(own, op) is .Some(d) {
+            return .Some(mat4_from_axis_angle(scalpta.math.Vec3.unit_x(), scalpta.math.deg_to_rad(d)))
+        }
+    } else if op == "xformOp:rotateY" || op.starts_with("xformOp:rotateY:") {
+        if usda_extract_scalar(own, op) is .Some(d) {
+            return .Some(mat4_from_axis_angle(scalpta.math.Vec3.unit_y(), scalpta.math.deg_to_rad(d)))
+        }
+    } else if op == "xformOp:rotateZ" || op.starts_with("xformOp:rotateZ:") {
+        if usda_extract_scalar(own, op) is .Some(d) {
+            return .Some(mat4_from_axis_angle(scalpta.math.Vec3.unit_z(), scalpta.math.deg_to_rad(d)))
+        }
+    } else if op == "xformOp:scale" || op.starts_with("xformOp:scale:") {
+        if usda_extract_attr(own, op, '(', ')') is .Some(t) {
+            let nums = parse_f64_list(t)
+            if nums.len() >= 3 {
+                let m = mat4_identity()
+                m.m[0] = nums[0]
+                m.m[5] = nums[1]
+                m.m[10] = nums[2]
+                return .Some(m)
+            }
+        }
+    }
+    .None
+}
+
+priv fn usda_local_xform(own: str) -> Mat4 {
+    if usda_extract_attr(own, "xformOpOrder", '[', ']') is .Some(order_s) {
+        let m = mat4_identity()
+        let n = order_s.len()
+        let i: u64 = 0
+        while i < n {
+            let q1 = order_s.find_from("\"", i) catch { _ => break }
+            let q2 = order_s.find_from("\"", q1 + 1) catch { _ => break }
+            let op = order_s[(q1 + 1)..q2].trim()
+            if usda_eval_op(own, op) is .Some(om) {
+                m = mat4_mul(m, om)
+            }
+            i = q2 + 1
+        }
+        return m
+    }
+    if usda_eval_op(own, "xformOp:transform") is .Some(m) { return m }
+    let m = mat4_identity()
+    for op in ["xformOp:translate", "xformOp:rotateXYZ", "xformOp:rotateZ", "xformOp:rotateY", "xformOp:rotateX", "xformOp:scale"] {
+        if usda_eval_op(own, op) is .Some(om) {
+            m = mat4_mul(m, om)
+        }
+    }
+    m
+}
+
+struct UsdaChild {
+    pub kind: str
+    pub name: str
+    pub body: str
+}
+
+priv fn usda_split_own_children(body: str) -> (str, Vec<UsdaChild>) {
+    let own = std.bytes.Bytes.with_capacity(body.len())
+    let children: Vec<UsdaChild> = []
+    let n = body.len()
+    let i: u64 = 0
+    while i < n {
+        let rest = body[i..n]
+        let is_def = rest.starts_with("def ") || rest.starts_with("over ")
+        let boundary = i == 0 || is_ws_byte(body.byte(i - 1)) || body.byte(i - 1) == ';'
+        let tail = body[i..n]
+        if is_def && boundary && tail.contains("{") {
+            let brace_rel = tail.find("{") catch { _ => 0 }
+            let brace = i + brace_rel
+            if find_matching_delim(body, brace, '{', '}') is .Some(close) {
+                let header = body[i..brace].trim()
+                let toks = split_ws_str(header)
+                let kind = if toks.len() >= 2 { toks[1].clone() } else { "" }
+                let name = ""
+                if header.contains("\"") {
+                    let q1 = header.find("\"") catch { _ => 0 }
+                    let q2 = header.find_from("\"", q1 + 1) catch { _ => q1 }
+                    name = header[(q1 + 1)..q2].clone()
+                }
+                children.push(UsdaChild { kind, name, body: body[(brace + 1)..close].clone() })
+                i = close + 1
+                continue
+            }
+        }
+        own.push_byte(body.byte(i))
+        i += 1
+    }
+    (own.to_str() ?? "", children)
+}
+
+struct UsdaCtx {
+    pub parts: Vec<NamedMesh>
+    pub used: Set<str>
+}
+
+priv fn usda_parse_block(body: str, parent_xf: Mat4, depth: u64, mut ctx: UsdaCtx) fails { CodecError } {
+    if depth > 64 { fail codec_error("USDA prim hierarchy exceeds max nesting depth") }
+    let (own, children) = usda_split_own_children(body)
+    let world_xf = mat4_mul(parent_xf, usda_local_xform(own))
+    for child in children {
+        if child.kind == "Mesh" {
+            let (mesh_own, mesh_children) = usda_split_own_children(child.body)
+            let child_xf = mat4_mul(world_xf, usda_local_xform(mesh_own))
+            let pts_s = usda_extract_attr(mesh_own, "points", '[', ']')
+            let cnt_s = usda_extract_attr(mesh_own, "faceVertexCounts", '[', ']')
+            let idx_s = usda_extract_attr(mesh_own, "faceVertexIndices", '[', ']')
+            if pts_s is .Some(ps) && cnt_s is .Some(cs) && idx_s is .Some(isx) {
+                let pnums = parse_f64_list(ps)
+                let cnums = parse_f64_list(cs)
+                let inums = parse_f64_list(isx)
+                if pnums.len() / 3 > 600000 { fail codec_error("USDA exceeds max vertex budget") }
+                let flip = mat4_det3(child_xf) < 0.0
+                let mesh = scalpta.mesh.PolyMesh.new()
+                let raw_pts: Vec<scalpta.math.Vec3> = []
+                let k: u64 = 0
+                while k + 2 < pnums.len() {
+                    let p = scalpta.math.Vec3.new(pnums[k], pnums[k + 1], pnums[k + 2])
+                    raw_pts.push(mat4_apply(child_xf, p))
+                    k += 3
+                }
+                for p in raw_pts { mesh.add_vert(p) }
+                if usda_extract_attr(mesh_own, "primvars:displayColor", '[', ']') is .Some(dc) {
+                    let cv = parse_f64_list(dc)
+                    if cv.len() >= 3 {
+                        let a_node = usda_extract_attr(mesh_own, "primvars:displayOpacity", '[', ']')
+                        let alpha = if a_node is .Some(asx) {
+                            let av = parse_f64_list(asx)
+                            if av.len() > 0 { scalpta.math.clamp_f64(av[0], 0.0, 1.0) } else { 1.0 }
+                        } else { 1.0 }
+                        mesh.materials[0] = scalpta.mesh.Material {
+                            name: if child.name.is_empty() { "usd_mat" } else { child.name.clone() }
+                            r: scalpta.math.linear_to_srgb(cv[0])
+                            g: scalpta.math.linear_to_srgb(cv[1])
+                            b: scalpta.math.linear_to_srgb(cv[2])
+                            alpha
+                        }
+                    }
+                }
+                let cursor: u64 = 0
+                let total_faces: u64 = 0
+                for cf in cnums {
+                    let cnt = if cf > 0.0 { cf.to_u64() } else { 0u64 }
+                    if cursor + cnt > inums.len() {
+                        fail codec_error("USDA faceVertexIndices truncated")
+                    }
+                    if cnt >= 3 {
+                        if total_faces >= 200000 { fail codec_error("USDA exceeds max face budget") }
+                        let ring: Vec<u64> = []
+                        for j in 0..cnt {
+                            let idx_f = inums[cursor + j]
+                            if idx_f < 0.0 { fail codec_error("USDA negative face vertex index") }
+                            let vi = idx_f.to_u64()
+                            if vi >= raw_pts.len() { fail codec_error("USDA face vertex index out of bounds") }
+                            if ring.len() == 0 || ring[ring.len() - 1] != vi { ring.push(vi) }
+                        }
+                        if ring.len() >= 3 && ring[0] == ring[ring.len() - 1] { ring.truncate(ring.len() - 1) }
+                        if flip { ring.reverse() }
+                        if ring.len() >= 3 {
+                            mesh.add_face(scalpta.mesh.Face.new(ring, ["imported"]))
+                        }
+                    }
+                    cursor += cnt
+                }
+                if !mesh.faces.is_empty() {
+                    mesh.weld(1e-7)
+                    ensure_outward(mut mesh)
+                    let unique = unique_name(if child.name.is_empty() { "mesh" } else { child.name.clone() }, mut ctx.used)
+                    ctx.parts.push(NamedMesh { name: unique, mesh })
+                }
+            }
+            for mc in mesh_children {
+                if mc.kind != "Material" && mc.kind != "Shader" {
+                    usda_parse_block(mc.body, child_xf, depth + 1, mut ctx)?
+                }
+            }
+        } else if child.kind != "Material" && child.kind != "Shader" {
+            usda_parse_block(child.body, world_xf, depth + 1, mut ctx)?
+        }
+    }
+}
+
+pub fn read_usda_raw(raw: [u8]) -> RawImport fails { CodecError } {
+    let text = std.text.from_utf8_slice(raw) catch { _ => fail codec_error("USDA invalid UTF-8") }
+    let trimmed = text.trim()
+    if !trimmed.starts_with("#usda") { fail codec_error("USDA file must start with '#usda'") }
+    let clean = usda_strip_comments(trimmed)
+    let unit = scalpta.units.Unit.Centimeter
+    let file_yup = true
+    let first_def = clean.find("def ") catch { _ => clean.len() }
+    let prefix = clean[0..first_def]
+    if prefix.contains("(") {
+        let lp = prefix.find("(") catch { _ => 0 }
+        if find_matching_delim(clean, lp, '(', ')') is .Some(rp) {
+            let meta = clean[(lp + 1)..rp]
+            if meta.contains("metersPerUnit") {
+                let pos = meta.find("metersPerUnit") catch { _ => 0 }
+                let rest = meta[pos..]
+                if rest.contains("=") {
+                    let eq = rest.find("=") catch { _ => 0 }
+                    let nums = parse_f64_list(rest[(eq + 1)..rest.len()])
+                    if nums.len() > 0 && nums[0] > 0.0 {
+                        unit = unit_from_meters(nums[0])
+                    }
+                }
+            }
+            if meta.contains("upAxis") {
+                let pos = meta.find("upAxis") catch { _ => 0 }
+                let rest0 = meta[pos..]
+                if rest0.contains("\"") {
+                    let q1 = rest0.find("\"") catch { _ => 0 }
+                    let rest = rest0[(q1 + 1)..rest0.len()]
+                    if rest.contains("\"") {
+                        let q2 = rest.find("\"") catch { _ => 0 }
+                        let ax = scalpta.units.to_ascii_lower(rest[0..q2].trim())
+                        file_yup = ax != "z"
+                    }
+                }
+            }
+        }
+    }
+    let ctx = UsdaCtx { parts: [], used: Set.new() }
+    usda_parse_block(clean, mat4_identity(), 0, mut ctx)?
+    if ctx.parts.is_empty() { fail codec_error("USDA contained no valid Mesh prims") }
+    RawImport { parts: ctx.parts, unit: .Some(unit), file_yup }
+}
+
+pub fn read_usdz_raw(raw: [u8]) -> RawImport fails { CodecError } {
+    let entries = read_zip_entries(raw, 128 * 1024 * 1024)?
+    for e in entries {
+        let low = scalpta.units.to_ascii_lower(e.0)
+        if low.ends_with(".usda") {
+            return read_usda_raw(e.1)?
+        }
+    }
+    fail codec_error("USDZ archive does not contain a .usda layer")
+}
+
+// ---------------------------------------------------------------------------
+// Collada (DAE)
+// ---------------------------------------------------------------------------
+
+pub struct DaeGeom {
+    pub name: str
+    pub positions: Vec<scalpta.math.Vec3>
+    pub faces: Vec<Vec<u64>>
+    pub material_symbol: str
+}
+
+@derive(Copy)
+pub struct DaeNode {
+    pub xf: Mat4
+}
+
+pub struct DaeInstance {
+    pub name: str
+    pub gid: str
+    pub xf: Mat4
+    pub bound_mat: str
+}
+
+pub fn read_dae_raw(raw: [u8]) -> RawImport fails { CodecError } {
+    let xml = std.text.from_utf8_slice(raw) catch { _ => fail codec_error("DAE invalid UTF-8") }
+    let toks = scan_xml(xml)?
+    let unit = scalpta.units.Unit.Meter
+    let up_axis = "y_up"
+    let effect_colors: Map<str, [f64; 4]> = Map.new()
+    let material_to_effect: Map<str, str> = Map.new()
+    let cur_effect_id = ""
+    let in_diffuse = false
+    let cur_material_id = ""
+    let geometries: Map<str, DaeGeom> = Map.new()
+    let geom_order: Vec<str> = []
+    let cur_geom_id = ""
+    let cur_geom_name = ""
+    let cur_geom_mat = ""
+    let sources: Map<str, Vec<f64>> = Map.new()
+    let first_source = ""
+    let cur_source_id = ""
+    let in_float_array = false
+    let vertices_to_source: Map<str, str> = Map.new()
+    let cur_vertices_id = ""
+    let in_prim = ""
+    let prim_vertex_offset: u64 = 0
+    let prim_max_offset: u64 = 0
+    let prim_vcounts: Vec<u64> = []
+    let prim_p_chunks: Vec<Vec<u64>> = []
+    let cur_faces: Vec<Vec<u64>> = []
+    let cur_pos_source = ""
+    let in_visual_scene = false
+    let node_stack: Vec<DaeNode> = []
+    let node_name_stack: Vec<str> = []
+    let instances: Vec<DaeInstance> = []
+    let text_tag = ""
+    let text_buf = ""
+    let total_faces: u64 = 0
+
+    for ti in 0..toks.len() {
+        let kind = toks[ti].kind
+        if kind == 3 {
+            if !text_tag.is_empty() {
+                if !text_buf.is_empty() { text_buf.push_byte(' ') }
+                text_buf.push(toks[ti].text)
+            }
+            continue
+        }
+        let local = xml_local_name(toks[ti].name)
+        if kind == 1 {
+            let captured: Option<str> = if text_tag == local {
+                text_tag = ""
+                let t = text_buf.clone()
+                text_buf = ""
+                .Some(t)
+            } else { .None }
+            if local == "up_axis" {
+                if captured is .Some(s) { up_axis = scalpta.units.to_ascii_lower(s.trim()) }
+            } else if local == "color" && in_diffuse {
+                if !cur_effect_id.is_empty() && captured is .Some(txt) {
+                    let vals = parse_f64_list(txt)
+                    if vals.len() >= 3 {
+                        let a = if vals.len() >= 4 { vals[3] } else { 1.0 }
+                        effect_colors.insert(cur_effect_id.clone(), [
+                            scalpta.math.clamp_f64(vals[0], 0.0, 1.0),
+                            scalpta.math.clamp_f64(vals[1], 0.0, 1.0),
+                            scalpta.math.clamp_f64(vals[2], 0.0, 1.0),
+                            scalpta.math.clamp_f64(a, 0.0, 1.0)
+                        ])
+                    }
+                }
+            } else if local == "diffuse" {
+                in_diffuse = false
+            } else if local == "effect" {
+                cur_effect_id = ""
+                in_diffuse = false
+            } else if local == "material" {
+                cur_material_id = ""
+            } else if local == "float_array" && in_float_array {
+                in_float_array = false
+                if !cur_source_id.is_empty() && captured is .Some(txt) {
+                    let vals = parse_f64_list(txt)
+                    if vals.len() / 3 > 600000 { fail codec_error("DAE exceeds max vertex budget") }
+                    if sources.is_empty() { first_source = cur_source_id.clone() }
+                    sources.insert(cur_source_id.clone(), vals)
+                }
+            } else if local == "source" {
+                cur_source_id = ""
+            } else if local == "vertices" {
+                cur_vertices_id = ""
+            } else if local == "vcount" {
+                if captured is .Some(txt) { prim_vcounts = parse_u64_list(txt) }
+            } else if local == "p" {
+                if captured is .Some(txt) { prim_p_chunks.push(parse_u64_list(txt)) }
+            } else if local == "triangles" || local == "polylist" || local == "polygons" {
+                if !in_prim.is_empty() {
+                    let pkind = in_prim.clone()
+                    in_prim = ""
+                    let stride = prim_max_offset + 1
+                    for p_vals in prim_p_chunks {
+                        if pkind == "triangles" {
+                            let tri_stride = stride * 3
+                            let k: u64 = 0
+                            while k + tri_stride <= p_vals.len() {
+                                if total_faces >= 200000 { fail codec_error("DAE exceeds max face budget") }
+                                let f: Vec<u64> = [
+                                    p_vals[k + prim_vertex_offset],
+                                    p_vals[k + stride + prim_vertex_offset],
+                                    p_vals[k + 2 * stride + prim_vertex_offset]
+                                ]
+                                cur_faces.push(f)
+                                total_faces += 1
+                                k += tri_stride
+                            }
+                        } else if pkind == "polylist" {
+                            let cursor: u64 = 0
+                            for vc in prim_vcounts {
+                                let need = vc * stride
+                                if cursor + need > p_vals.len() { break }
+                                if vc >= 3 {
+                                    if total_faces >= 200000 { fail codec_error("DAE exceeds max face budget") }
+                                    let ring: Vec<u64> = []
+                                    for j in 0..vc {
+                                        ring.push(p_vals[cursor + j * stride + prim_vertex_offset])
+                                    }
+                                    cur_faces.push(ring)
+                                    total_faces += 1
+                                }
+                                cursor += need
+                            }
+                        } else {
+                            let vc = p_vals.len() / stride
+                            if vc >= 3 {
+                                if total_faces >= 200000 { fail codec_error("DAE exceeds max face budget") }
+                                let ring: Vec<u64> = []
+                                for j in 0..vc {
+                                    ring.push(p_vals[j * stride + prim_vertex_offset])
+                                }
+                                cur_faces.push(ring)
+                                total_faces += 1
+                            }
+                        }
+                    }
+                    prim_p_chunks = []
+                    prim_vcounts = []
+                }
+            } else if local == "geometry" {
+                if !cur_geom_id.is_empty() {
+                    let pos_floats: Option<Vec<f64>> = if !cur_pos_source.is_empty() {
+                        sources.lookup(cur_pos_source.clone())
+                    } else if !first_source.is_empty() {
+                        sources.lookup(first_source.clone())
+                    } else { .None }
+                    if pos_floats is .Some(floats) {
+                        let positions: Vec<scalpta.math.Vec3> = []
+                        let k: u64 = 0
+                        while k + 2 < floats.len() {
+                            positions.push(scalpta.math.Vec3.new(floats[k], floats[k + 1], floats[k + 2]))
+                            k += 3
+                        }
+                        if !positions.is_empty() && !cur_faces.is_empty() {
+                            geometries.insert(cur_geom_id.clone(), DaeGeom {
+                                name: cur_geom_name.clone()
+                                positions
+                                faces: cur_faces.clone()
+                                material_symbol: cur_geom_mat.clone()
+                            })
+                            geom_order.push(cur_geom_id.clone())
+                        }
+                    }
+                }
+                cur_geom_id = ""
+                sources = Map.new()
+                vertices_to_source = Map.new()
+                cur_pos_source = ""
+                cur_faces.clear()
+                first_source = ""
+            } else if local == "matrix" || local == "translate" || local == "scale" || local == "rotate" {
+                if node_stack.len() > 0 && captured is .Some(txt) {
+                    let vals = parse_f64_list(txt)
+                    let last = node_stack.len() - 1
+                    if local == "matrix" && vals.len() == 16 {
+                        let mm: [f64; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                        for r in 0..4u64 {
+                            for c in 0..4u64 { mm[r * 4 + c] = vals[r * 4 + c] }
+                        }
+                        node_stack[last] = DaeNode { xf: mat4_mul(node_stack[last].xf, Mat4 { m: mm }) }
+                    } else if local == "translate" && vals.len() >= 3 {
+                        node_stack[last] = DaeNode { xf: mat4_mul(node_stack[last].xf, mat4_translate(vals[0], vals[1], vals[2])) }
+                    } else if local == "scale" && vals.len() >= 3 {
+                        node_stack[last] = DaeNode { xf: mat4_mul(node_stack[last].xf, mat4_scale(vals[0], vals[1], vals[2])) }
+                    } else if local == "rotate" && vals.len() >= 4 {
+                        node_stack[last] = DaeNode { xf: mat4_mul(node_stack[last].xf, mat4_from_axis_angle(scalpta.math.Vec3.new(vals[0], vals[1], vals[2]), scalpta.math.deg_to_rad(vals[3]))) }
+                    }
+                }
+            } else if local == "node" {
+                if in_visual_scene {
+                    if !node_stack.is_empty() { node_stack.truncate(node_stack.len() - 1) }
+                    if !node_name_stack.is_empty() { node_name_stack.truncate(node_name_stack.len() - 1) }
+                }
+            } else if local == "visual_scene" {
+                in_visual_scene = false
+            }
+            continue
+        }
+        // Start / self-closing tags
+        if local == "unit" {
+            if xml_attr(toks[ti], "meter") is .Some(ms) {
+                let m = std.num.parse_f64(ms.trim()) catch { _ => 0.0 }
+                if std.f64.is_finite(m) && m > 0.0 { unit = unit_from_meters(m) }
+            }
+        } else if local == "up_axis" && kind == 0 {
+            text_tag = "up_axis"
+            text_buf = ""
+        } else if local == "effect" && kind == 0 {
+            cur_effect_id = xml_attr(toks[ti], "id") ?? ""
+        } else if local == "diffuse" && !cur_effect_id.is_empty() && kind == 0 {
+            in_diffuse = true
+        } else if local == "color" && in_diffuse && kind == 0 {
+            text_tag = "color"
+            text_buf = ""
+        } else if local == "material" && kind == 0 {
+            cur_material_id = xml_attr(toks[ti], "id") ?? ""
+        } else if local == "instance_effect" {
+            if !cur_material_id.is_empty() && xml_attr(toks[ti], "url") is .Some(url) {
+                let eid = if url.starts_with("#") { url[1..url.len()].clone() } else { url.clone() }
+                material_to_effect.insert(cur_material_id.clone(), eid)
+            }
+        } else if local == "geometry" {
+            cur_geom_id = xml_attr(toks[ti], "id") ?? ""
+            let nm = xml_attr(toks[ti], "name") ?? ""
+            cur_geom_name = if !nm.is_empty() { nm } else if !cur_geom_id.is_empty() { cur_geom_id.clone() } else { "mesh" }
+            cur_geom_mat = ""
+            sources = Map.new()
+            vertices_to_source = Map.new()
+            cur_faces.clear()
+            cur_pos_source = ""
+            first_source = ""
+        } else if local == "source" {
+            cur_source_id = xml_attr(toks[ti], "id") ?? ""
+        } else if local == "float_array" && kind == 0 {
+            in_float_array = true
+            text_tag = "float_array"
+            text_buf = ""
+        } else if local == "vertices" {
+            cur_vertices_id = xml_attr(toks[ti], "id") ?? ""
+        } else if local == "input" {
+            let sem = scalpta.units.to_ascii_lower(xml_attr(toks[ti], "semantic") ?? "")
+            let src_raw = xml_attr(toks[ti], "source") ?? ""
+            let src = if src_raw.starts_with("#") { src_raw[1..src_raw.len()].clone() } else { src_raw.clone() }
+            if !cur_vertices_id.is_empty() {
+                if sem == "position" { vertices_to_source.insert(cur_vertices_id.clone(), src) }
+            } else if !in_prim.is_empty() {
+                let off = std.num.parse_u64(xml_attr(toks[ti], "offset") ?? "0") catch { _ => 0u64 }
+                if off > prim_max_offset { prim_max_offset = off }
+                if sem == "vertex" {
+                    prim_vertex_offset = off
+                    if vertices_to_source.lookup(src.clone()) is .Some(pos_src) { cur_pos_source = pos_src }
+                } else if sem == "position" {
+                    prim_vertex_offset = off
+                    cur_pos_source = src
+                }
+            }
+        } else if (local == "triangles" || local == "polylist" || local == "polygons") && kind == 0 {
+            in_prim = local.clone()
+            if cur_geom_mat.is_empty() {
+                cur_geom_mat = xml_attr(toks[ti], "material") ?? ""
+            }
+            prim_vertex_offset = 0
+            prim_max_offset = 0
+            prim_vcounts.clear()
+            prim_p_chunks.clear()
+        } else if local == "vcount" && kind == 0 {
+            text_tag = "vcount"
+            text_buf = ""
+        } else if local == "p" && kind == 0 {
+            text_tag = "p"
+            text_buf = ""
+        } else if local == "visual_scene" {
+            in_visual_scene = true
+        } else if local == "node" && in_visual_scene && kind == 0 {
+            let parent_xf = if node_stack.len() > 0 { node_stack[node_stack.len() - 1].xf } else { mat4_identity() }
+            let nm_raw = xml_attr(toks[ti], "name") ?? ""
+            let id_raw = xml_attr(toks[ti], "id") ?? ""
+            let nname = if !nm_raw.is_empty() { nm_raw } else if !id_raw.is_empty() { id_raw } else { "node" }
+            node_stack.push(DaeNode { xf: parent_xf })
+            node_name_stack.push(nname)
+        } else if (local == "matrix" || local == "translate" || local == "scale" || local == "rotate") && in_visual_scene && kind == 0 {
+            text_tag = local.clone()
+            text_buf = ""
+        } else if local == "instance_geometry" && in_visual_scene {
+            if xml_attr(toks[ti], "url") is .Some(url) {
+                let gid = if url.starts_with("#") { url[1..url.len()].clone() } else { url.clone() }
+                let nname = if node_name_stack.len() > 0 { node_name_stack[node_name_stack.len() - 1].clone() } else { "mesh" }
+                let xf = if node_stack.len() > 0 { node_stack[node_stack.len() - 1].xf } else { mat4_identity() }
+                instances.push(DaeInstance { name: nname, gid, xf, bound_mat: "" })
+            }
+        } else if local == "instance_material" && in_visual_scene {
+            if instances.len() > 0 && xml_attr(toks[ti], "target") is .Some(target) {
+                let last = instances.len() - 1
+                if instances[last].bound_mat.is_empty() {
+                    let t = if target.starts_with("#") { target[1..target.len()].clone() } else { target.clone() }
+                    instances[last].bound_mat = t
+                }
+            }
+        }
+    }
+
+    let is_yup = up_axis == "y_up"
+    let is_xup = up_axis == "x_up"
+    let emit: Vec<DaeInstance> = if !instances.is_empty() {
+        instances.clone()
+    } else {
+        let list: Vec<DaeInstance> = []
+        for gid in geom_order {
+            if geometries.lookup(gid.clone()) is .Some(g) {
+                list.push(DaeInstance { name: g.name.clone(), gid: gid.clone(), xf: mat4_identity(), bound_mat: g.material_symbol.clone() })
+            }
+        }
+        list
+    }
+    let parts: Vec<NamedMesh> = []
+    let used: Set<str> = Set.new()
+    for inst in emit {
+        if geometries.lookup(inst.gid.clone()) is .Some(geo) {
+            let flip = mat4_det3(inst.xf) < 0.0
+            let mesh = scalpta.mesh.PolyMesh.new()
+            let mat_key = if !inst.bound_mat.is_empty() { inst.bound_mat.clone() } else { geo.material_symbol.clone() }
+            if !mat_key.is_empty() {
+                let color_opt: Option<[f64; 4]> = if material_to_effect.lookup(mat_key.clone()) is .Some(eid) {
+                    effect_colors.lookup(eid)
+                } else { .None }
+                let resolved: Option<[f64; 4]> = if color_opt is .Some(c) { Option.Some(c) } else { effect_colors.lookup(mat_key.clone()) }
+                if resolved is .Some(c) {
+                    mesh.materials[0] = scalpta.mesh.Material {
+                        name: mat_key.clone()
+                        r: c[0], g: c[1], b: c[2], alpha: c[3]
+                    }
+                }
+            }
+            let remap: Map<u64, u64> = Map.new()
+            for f in geo.faces {
+                let ring: Vec<u64> = []
+                for raw_vi in f {
+                    if raw_vi >= geo.positions.len() { fail codec_error("DAE face vertex index out of bounds") }
+                    let vi = if remap.lookup(raw_vi) is .Some(existing) {
+                        existing
+                    } else {
+                        let wp = mat4_apply(inst.xf, geo.positions[raw_vi])
+                        let p = if is_xup {
+                            scalpta.math.Vec3.new(-wp.z, wp.y, wp.x)
+                        } else { wp }
+                        let nv = mesh.add_vert(p)
+                        remap.insert(raw_vi, nv)
+                        nv
+                    }
+                    if ring.len() == 0 || ring[ring.len() - 1] != vi { ring.push(vi) }
+                }
+                if ring.len() >= 3 && ring[0] == ring[ring.len() - 1] { ring.truncate(ring.len() - 1) }
+                if flip { ring.reverse() }
+                if ring.len() >= 3 {
+                    if total_faces >= 200000 { fail codec_error("DAE exceeds max face budget") }
+                    mesh.add_face(scalpta.mesh.Face.new(ring, ["imported"]))
+                    total_faces += 1
+                }
+            }
+            if !mesh.faces.is_empty() {
+                ensure_outward(mut mesh)
+                let unique = unique_name(if inst.name.is_empty() { "mesh" } else { inst.name.clone() }, mut used)
+                parts.push(NamedMesh { name: unique, mesh })
+            }
+        }
+    }
+    if parts.is_empty() { fail codec_error("DAE contained no valid geometry") }
+    RawImport { parts, unit: .Some(unit), file_yup: if is_xup { false } else { is_yup } }
+}
+
+// ---------------------------------------------------------------------------
+// 3MF
+// ---------------------------------------------------------------------------
+
+pub struct TmfObj {
+    pub name: str
+    pub verts: Vec<scalpta.math.Vec3>
+    pub faces: Vec<(u64, u64, u64)>
+    pub components: Vec<TmfComp>
+    pub has_mat: bool
+    pub mat_name: str
+    pub mat_color: [f64; 4]
+}
+
+pub struct TmfComp {
+    pub objectid: str
+    pub xf: Mat4
+}
+
+pub struct TmfMat {
+    pub name: str
+    pub color: [f64; 4]
+}
+
+priv fn tmf_hex_val(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { (c - '0').to_u64() }
+    else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 }
+    else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 }
+    else { 0 }
+}
+
+priv fn tmf_parse_color(s: str) -> [f64; 4] {
+    let t = s.trim()
+    if t.len() >= 7 && t.byte(0) == '#' {
+        let r = tmf_hex_val(t.byte(1)) * 16 + tmf_hex_val(t.byte(2))
+        let g = tmf_hex_val(t.byte(3)) * 16 + tmf_hex_val(t.byte(4))
+        let b = tmf_hex_val(t.byte(5)) * 16 + tmf_hex_val(t.byte(6))
+        return [r.to_f64() / 255.0, g.to_f64() / 255.0, b.to_f64() / 255.0, 1.0]
+    }
+    [0.78, 0.78, 0.80, 1.0]
+}
+
+priv fn tmf_parse_transform(s: str) -> Mat4 {
+    let nums = parse_f64_list(s)
+    if nums.len() < 12 { return mat4_identity() }
+    let m = mat4_identity()
+    m.m[0] = nums[0]; m.m[1] = nums[3]; m.m[2] = nums[6]; m.m[3] = nums[9]
+    m.m[4] = nums[1]; m.m[5] = nums[4]; m.m[6] = nums[7]; m.m[7] = nums[10]
+    m.m[8] = nums[2]; m.m[9] = nums[5]; m.m[10] = nums[8]; m.m[11] = nums[11]
+    m
+}
+
+priv fn tmf_build_object(
+    oid: str,
+    xf: Mat4,
+    objects: Map<str, TmfObj>,
+    depth: u64
+) -> Option<scalpta.mesh.PolyMesh> fails { CodecError } {
+    if depth > 32 { fail codec_error("3MF component tree too deep") }
+    if objects.lookup(oid) is .None { return .None }
+    let obj = objects.lookup(oid.clone()) ?? return .None
+    let out = scalpta.mesh.PolyMesh.new()
+    if !obj.verts.is_empty() && !obj.faces.is_empty() {
+        let flip = mat4_det3(xf) < 0.0
+        for v in obj.verts { out.add_vert(mat4_apply(xf, v)) }
+        if obj.has_mat {
+            out.materials[0] = scalpta.mesh.Material {
+                name: obj.mat_name.clone()
+                r: obj.mat_color[0]
+                g: obj.mat_color[1]
+                b: obj.mat_color[2]
+                alpha: obj.mat_color[3]
+            }
+        }
+        let nv = out.verts.len()
+        for t in obj.faces {
+            if t.0 >= nv || t.1 >= nv || t.2 >= nv { fail codec_error("3MF triangle vertex index out of bounds") }
+            let ring: Vec<u64> = [t.0, t.1, t.2]
+            if flip { ring.reverse() }
+            out.add_face(scalpta.mesh.Face.new(ring, ["imported"]))
+        }
+    }
+    for c in obj.components {
+        let cxf = mat4_mul(xf, c.xf)
+        let cm_opt = tmf_build_object(c.objectid.clone(), cxf, objects, depth + 1)?
+        if cm_opt is .Some(cm) {
+            if out.faces.is_empty() && out.verts.is_empty() {
+                out = cm
+            } else {
+                out.merge_from(cm)
+            }
+        }
+    }
+    if out.faces.is_empty() { .None } else { .Some(out) }
+}
+
+pub fn read_3mf_raw(raw: [u8]) -> RawImport fails { CodecError } {
+    let entries = read_zip_entries(raw, 64 * 1024 * 1024)?
+    let model_data: Option<Vec<u8>> = .None
+    for e in entries {
+        if scalpta.units.to_ascii_lower(e.0).ends_with(".model") && model_data.is_none() {
+            model_data = .Some(e.1)
+        }
+    }
+    if model_data is .None { fail codec_error("3MF archive missing .model entry") }
+    let data = model_data ?? fail codec_error("3MF archive missing .model entry")
+    let xml = std.text.from_utf8_slice(data) catch { _ => fail codec_error("3MF model XML is not UTF-8") }
+    let toks = scan_xml(xml)?
+    let unit = scalpta.units.Unit.Millimeter
+    let objects: Map<str, TmfObj> = Map.new()
+    let obj_order: Vec<str> = []
+    let build_ids: Vec<str> = []
+    let base_materials: Map<str, TmfMat> = Map.new()
+    let in_basematerials = false
+    let cur_base_mat_id = ""
+    let in_object = false
+    let cur_id = ""
+    let cur_name = ""
+    let cur_pid = ""
+    let cur_pindex: u64 = 0
+    let cur_verts: Vec<scalpta.math.Vec3> = []
+    let cur_faces: Vec<(u64, u64, u64)> = []
+    let cur_comps: Vec<TmfComp> = []
+    let total_faces: u64 = 0
+    for ti in 0..toks.len() {
+        let kind = toks[ti].kind
+        if kind == 3 { continue }
+        let local = xml_local_name(toks[ti].name)
+        if kind == 1 {
+            if local == "object" && in_object {
+                in_object = false
+                let has_mat = false
+                let mat_name = ""
+                let mat_color: [f64; 4] = [0.78, 0.78, 0.80, 1.0]
+                if !cur_pid.is_empty() {
+                    if base_materials.lookup(cur_pid.clone()) is .Some(m) {
+                        has_mat = true
+                        mat_name = m.name.clone()
+                        mat_color = m.color
+                    }
+                }
+                objects.insert(cur_id.clone(), TmfObj {
+                    name: cur_name.clone()
+                    verts: cur_verts.clone()
+                    faces: cur_faces.clone()
+                    components: cur_comps.clone()
+                    has_mat
+                    mat_name
+                    mat_color
+                })
+                obj_order.push(cur_id.clone())
+                cur_verts.clear()
+                cur_faces.clear()
+                cur_comps.clear()
+                cur_id = ""
+                cur_name = ""
+                cur_pid = ""
+                cur_pindex = 0
+            } else if local == "basematerials" {
+                in_basematerials = false
+                cur_base_mat_id = ""
+            }
+            continue
+        }
+        if local == "model" {
+            if xml_attr(toks[ti], "unit") is .Some(u) { unit = parse_unit_name(u) }
+        } else if local == "basematerials" && kind == 0 {
+            in_basematerials = true
+            cur_base_mat_id = xml_attr(toks[ti], "id") ?? ""
+        } else if local == "base" && in_basematerials {
+            let nm = xml_attr(toks[ti], "name") ?? "material"
+            let col = tmf_parse_color(xml_attr(toks[ti], "displaycolor") ?? "")
+            if !cur_base_mat_id.is_empty() && base_materials.lookup(cur_base_mat_id.clone()) is .None {
+                base_materials.insert(cur_base_mat_id.clone(), TmfMat { name: nm, color: col })
+            }
+        } else if local == "object" && kind == 0 {
+            in_object = true
+            cur_id = xml_attr(toks[ti], "id") ?? ""
+            let nm = xml_attr(toks[ti], "name") ?? ""
+            cur_name = if !nm.is_empty() { nm } else if !cur_id.is_empty() { "object_${cur_id}" } else { "object" }
+            cur_pid = xml_attr(toks[ti], "pid") ?? ""
+            cur_pindex = std.num.parse_u64(xml_attr(toks[ti], "pindex") ?? "0") catch { _ => 0u64 }
+            cur_verts.clear()
+            cur_faces.clear()
+            cur_comps.clear()
+        } else if local == "vertex" && in_object {
+            let x = std.num.parse_f64(xml_attr(toks[ti], "x") ?? "0") catch { _ => 0.0 }
+            let y = std.num.parse_f64(xml_attr(toks[ti], "y") ?? "0") catch { _ => 0.0 }
+            let z = std.num.parse_f64(xml_attr(toks[ti], "z") ?? "0") catch { _ => 0.0 }
+            cur_verts.push(scalpta.math.Vec3.new(x, y, z))
+        } else if local == "triangle" && in_object {
+            if total_faces >= 200000 { fail codec_error("3MF exceeds max face budget") }
+            let v1 = std.num.parse_u64(xml_attr(toks[ti], "v1") ?? "0") catch { _ => 0u64 }
+            let v2 = std.num.parse_u64(xml_attr(toks[ti], "v2") ?? "0") catch { _ => 0u64 }
+            let v3 = std.num.parse_u64(xml_attr(toks[ti], "v3") ?? "0") catch { _ => 0u64 }
+            cur_faces.push((v1, v2, v3))
+            total_faces += 1
+        } else if local == "component" && in_object {
+            let cid = xml_attr(toks[ti], "objectid") ?? ""
+            let xf = tmf_parse_transform(xml_attr(toks[ti], "transform") ?? "")
+            cur_comps.push(TmfComp { objectid: cid, xf })
+        } else if local == "item" {
+            if xml_attr(toks[ti], "objectid") is .Some(oid) { build_ids.push(oid) }
+        }
+    }
+    let ids: Vec<str> = if !build_ids.is_empty() { build_ids } else { obj_order }
+    let parts: Vec<NamedMesh> = []
+    let used: Set<str> = Set.new()
+    for oid in ids {
+        if objects.lookup(oid.clone()) is .Some(obj) {
+            let built_opt = tmf_build_object(oid.clone(), mat4_identity(), objects, 0)?
+            if built_opt is .Some(mesh) {
+                mesh.weld(1e-7)
+                ensure_outward(mut mesh)
+                let unique = unique_name(if obj.name.is_empty() { "mesh" } else { obj.name.clone() }, mut used)
+                parts.push(NamedMesh { name: unique, mesh })
+            }
+        }
+    }
+    if parts.is_empty() { fail codec_error("3MF contained no buildable mesh objects") }
+    RawImport { parts, unit: .Some(unit), file_yup: false }
+}

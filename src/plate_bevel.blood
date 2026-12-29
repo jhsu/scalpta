@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace scalpta.boolean
+
+// Rebuild through-hole caps as regions; the internal triangulation edges
+// are not physical edges and must not get independent bevel strips.
+pub fn bevel_plate(m: scalpta.mesh.PolyMesh, selector: str, width: f64, op: u64) -> Option<(scalpta.mesh.PolyMesh,u64)> {
+    let both = selector == "sharp" || selector == "all"
+    let outer = selector == "top_rim" || selector == "bottom_rim"
+    let top = both || selector == "top_rim" || selector == "between(top,sides)" || selector == "between(sides,top)"
+    let bottom = both || selector == "bottom_rim" || selector == "between(bottom,sides)" || selector == "between(sides,bottom)"
+    if !top && !bottom { return .None }
+    let bb = m.aabb()
+    if width <= 0.0 || width*2.0 >= bb.size().z || !width.is_finite() { return .None }
+    let .Some(p) = profile(m,bb) else { return .None }
+    if p.loops.len() < 2 { return .None }
+    let walls = scalpta.sketch2d.Region2d { loops: p.loops.clone() }
+    if both { walls = scalpta.sketch2d.chamfer2d(walls,width) }
+    let inset = scalpta.sketch2d.offset2d(walls,-width,false,0)
+    if inset.loops.len() != walls.loops.len() { return .None }
+    let out = m.clone()
+    out.verts.clear()
+    out.faces.clear()
+    let skipped: u64 = 0
+    for i in 0..walls.loops.len() {
+        let path = walls.loops[i]
+        if outer && scalpta.sketch2d.signed_area_2d(path) < 0.0 {
+            inset.loops[i] = path.clone()
+            skipped += 1
+        }
+        let n = path.len()
+        if inset.loops[i].len() != n { return .None }
+        let z0 = bb.min.z
+        let z1 = bb.max.z
+        let levels: Vec<(f64,bool)> = []
+        if bottom { levels.push((z0,true)); levels.push((z0+width,false)) } else { levels.push((z0,false)) }
+        if top { levels.push((z1-width,false)); levels.push((z1,true)) } else { levels.push((z1,false)) }
+        let base = out.verts.len()
+        for level in levels {
+            let ring = if level.1 { inset.loops[i].clone() } else { path.clone() }
+            for q in ring { out.verts.push(scalpta.math.Vec3.new(q.x,q.y,level.0)) }
+        }
+        for k in 1..levels.len() {
+            for j in 0..n {
+                let a = base+(k-1)*n+j
+                let b = base+(k-1)*n+(j+1)%n
+                let tag = if levels[k-1].1 || levels[k].1 { "bevel" } else { "side" }
+                let f = scalpta.mesh.Face.quad(a,b,b+n,a+n,tag)
+                f.op_id = op
+                let source = p.loops[i][if both { j/2 } else { j }]
+                let key = (std.f64.to_bits(source.x),std.f64.to_bits(source.y))
+                if p.walls.lookup(key) is .Some(w) { f.material_id = m.faces[w].material_id }
+                out.add_face(move f)
+            }
+        }
+    }
+    for upper in [false,true] {
+        let use_inset = if upper { top } else { bottom }
+        let reg = if use_inset { inset.clone() } else { walls.clone() }
+        let cap = scalpta.sketch2d.extrude_region_2d(reg,bb.min.z,bb.max.z)
+        let index = if upper { p.top } else { p.bottom }
+        let tag = if upper { "top" } else { "bottom" }
+        for f in cap.faces {
+            if !f.has_tag(tag) { continue }
+            let face = m.faces[index].clone()
+            face.verts.clear()
+            face.colors.clear()
+            for v in f.verts { face.verts.push(out.add_vert(cap.verts[v])) }
+            out.add_face(move face)
+        }
+    }
+    out.weld(bb.diag()*1e-9)
+    let inv = scalpta.invariants.compute(out)
+    let original = scalpta.invariants.compute(m)
+    if !inv.is_strict_ok() || inv.genus != original.genus || inv.volume >= original.volume { return .None }
+    .Some((out,skipped))
+}
+
+test "through-hole rim selection and all-edge bevels remain closed" {
+    let sc = scalpta.scene.Scene.new()
+    let obs = scalpta.lang.eval_script(mut sc,.Pipe,"_p=extrude2d([(0,0),(3,0),(3,1.25),(0,1.25)],0,0.2,holes=[[(0.5,0.375),(0.5,0.875),(1.25,0.875),(1.25,0.375)]])\na=_p|bevel(all,0.02)\nb=_p|bevel(sharp,0.02)\nc=_p|bevel(top_rim,0.02)\nd=_p|bevel(between(top,sides),0.02)",.None)?
+    assert obs.warnings.len() >= 1
+    assert scalpta.invariants.compute(sc.get_part("a")?).volume == scalpta.invariants.compute(sc.get_part("b")?).volume
+    assert scalpta.invariants.compute(sc.get_part("d")?).volume < scalpta.invariants.compute(sc.get_part("c")?).volume
+}

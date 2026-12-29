@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scalpta contributors, 2026-12-28: focused tests for ported craftsmanship lint.
+
+namespace scalpta.lint_craftsmanship_tests
+
+priv fn box_at(sx: f64, sy: f64, sz: f64, x: f64, y: f64, z: f64) -> scalpta.mesh.PolyMesh {
+    let m = scalpta.primitives.make_box(sx, sy, sz)
+    m.translate(x, y, z)
+    m
+}
+
+test "lint visual profile options and parsing" {
+    assert scalpta.invariants.parse_lint_profile("visual") == .Visual
+    assert scalpta.invariants.parse_lint_profile("prop") == .Visual
+    assert scalpta.invariants.parse_lint_profile("asset") == .Visual
+    assert scalpta.invariants.LintProfile.parse("mech")? == .Mechanical
+    assert scalpta.invariants.LintProfile.parse("dfm")? == .Print
+    assert scalpta.invariants.LintProfile.parse("visual")?.as_str() == "visual"
+    let bad = try scalpta.invariants.LintProfile.parse("fancy")
+    assert bad.is_err()
+    let vis = scalpta.invariants.LintOptions.for_profile(.Visual)
+    assert vis.wall_proxy_min == 0.003
+    assert vis.aspect_max == 80.0
+    assert vis.sheet_aspect_max == 300.0
+    assert vis.allow_seated_hardware_overlaps
+    let print = scalpta.invariants.LintOptions.for_profile(.Print)
+    assert print.wall_proxy_min == 0.01
+    assert print.grazing_ratio == 0.0005
+    assert !print.allow_seated_hardware_overlaps
+}
+
+test "lint part checks report deterministic diagnostics" {
+    let opts = scalpta.invariants.LintOptions.default()
+    let thin = scalpta.invariants.compute(box_at(10.0, 10.0, 0.02, 0.0, 0.0, 0.0))
+    let findings: Vec<scalpta.invariants.LintFinding> = []
+    scalpta.invariants.lint_part_invariants("sheet", thin, 1, opts, mut findings)
+    assert findings.len() >= 1
+    let first = findings[0]
+    assert first.code == "THIN_WALL"
+    assert first.severity == .Warn
+
+    let raw_box = scalpta.invariants.compute(box_at(2.0, 2.0, 2.0, 0.0, 0.0, 0.0))
+    let raw_opts = scalpta.invariants.LintOptions { include_raw_box: true, ..opts }
+    let raw_findings: Vec<scalpta.invariants.LintFinding> = []
+    scalpta.invariants.lint_part_invariants("b", raw_box, 1, raw_opts, mut raw_findings)
+    assert raw_findings.len() == 1
+    assert raw_findings[0].code == "RAW_BOX"
+    assert raw_findings[0].severity == .Info
+
+    let intents: Set<str> = Set.new()
+    let _ = intents.insert("display")
+    let info_findings: Vec<scalpta.invariants.LintFinding> = []
+    scalpta.invariants.lint_part("sheet", thin, 1, intents, 0, 1, opts, mut info_findings)
+    assert info_findings[0].severity == .Info
+    assert info_findings[0].message.contains("intended: display")
+
+    let card = scalpta.invariants.compute(box_at(120.0, 80.0, 1.0, 0.0, 0.0, 0.0))
+    let general_findings: Vec<scalpta.invariants.LintFinding> = []
+    scalpta.invariants.lint_part_invariants("card", card, 1, opts, mut general_findings)
+    let general_aspect = general_findings.filter { f => f.code == "EXTREME_ASPECT" }.len()
+    assert general_aspect == 0
+    let print_findings: Vec<scalpta.invariants.LintFinding> = []
+    let print_opts = scalpta.invariants.LintOptions.for_profile(.Print)
+    scalpta.invariants.lint_part_invariants("card", card, 1, print_opts, mut print_findings)
+    let print_aspect = print_findings.filter { f => f.code == "EXTREME_ASPECT" }.len()
+    assert print_aspect == 1
+}
+
+test "lint scene empty, floating shell, and sealed cavity" {
+    let empty = scalpta.scene.Scene.new()
+    let rep0 = empty.lint(scalpta.invariants.LintOptions.default())
+    assert !rep0.clean
+    assert rep0.findings.len() == 1
+    assert rep0.findings[0].code == "EMPTY_SCENE"
+    assert rep0.full_text().contains("EMPTY_SCENE")
+    assert rep0.critique_text().is_none()
+
+    let single = scalpta.scene.Scene.new()
+    single.set_part("cube", box_at(1.0, 1.0, 1.0, 0.0, 0.0, 0.0))
+    let rep1 = single.lint(scalpta.invariants.LintOptions.default())
+    assert rep1.clean
+    assert rep1.findings.is_empty()
+    assert rep1.full_text() == "OK lint: 0 findings"
+
+    let floating = scalpta.scene.Scene.new()
+    let joined = box_at(1.0, 1.0, 1.0, 0.0, 0.0, 0.0)
+    joined.merge_from(box_at(1.0, 1.0, 1.0, 4.0, 0.0, 0.0))
+    floating.set_part("p", joined)
+    let rep2 = floating.lint(scalpta.invariants.LintOptions.default())
+    assert !rep2.clean
+    assert rep2.findings[0].code == "FLOATING_SHELL"
+    assert rep2.findings[0].message == "2 disconnected shells in one part (overlap/union or split into named parts)"
+
+    let hollow = scalpta.scene.Scene.new()
+    let outer = box_at(4.0, 4.0, 4.0, 0.0, 0.0, 0.0)
+    let inner = box_at(2.0, 2.0, 2.0, 0.0, 0.0, 0.0)
+    let cut = scalpta.boolean.boolean_op(outer, inner, .Difference, 1)
+    assert scalpta.invariants.count_sealed_cavities(cut.mesh) == 1
+    hollow.set_part("hollow", cut.mesh)
+    let rep3 = hollow.lint(scalpta.invariants.LintOptions.default())
+    let floating_count = rep3.findings.filter { f => f.code == "FLOATING_SHELL" }.len()
+    assert floating_count == 0
+}
+
+test "lint visual profile allows seated hardware and keeps contact" {
+    let sc = scalpta.scene.Scene.new()
+    let body = box_at(20.0, 20.0, 10.0, 0.0, 0.0, 5.0)
+    let pin = scalpta.primitives.make_cyl(1.0, 4.0, 16, 'z')
+    pin.translate(0.0, 0.0, 8.0)
+    sc.set_part("body", body)
+    sc.set_part("pin", pin)
+    let general = sc.lint(scalpta.invariants.LintOptions.for_profile(.General))
+    let gen_ix = general.findings.filter { f => f.code == "PART_INTERSECTION" }.len()
+    assert gen_ix == 1
+    assert general.contacts.len() == 1
+    let visual = sc.lint(scalpta.invariants.LintOptions.for_profile(.Visual))
+    let vis_ix = visual.findings.filter { f => f.code == "PART_INTERSECTION" }.len()
+    assert vis_ix == 0
+    assert visual.contacts.len() == 1
+    assert visual.contacts[0].kind == .Intersecting
+}
+
+test "lint deterministic reporting and grazing tolerance" {
+    let sc = scalpta.scene.Scene.new()
+    sc.set_part("z_part", box_at(2.0, 2.0, 1.0, 0.0, 0.0, 0.0))
+    sc.set_part("a_part", box_at(2.0, 2.0, 1.0, 0.0, 0.0, 1.0005))
+    let opts = scalpta.invariants.LintOptions.default()
+    let rep1 = sc.lint(opts)
+    let rep2 = sc.lint(opts)
+    assert rep1.full_text() == rep2.full_text()
+    assert rep1.to_json() == rep2.to_json()
+    let gap = rep1.findings.filter { f => f.code == "GRAZING_GAP" }.len()
+    assert gap == 1
+    assert rep1.contacts.len() == 1
+    assert rep1.contacts[0].part_a == "a_part"
+    assert rep1.contacts[0].part_b == "z_part"
+    assert rep1.contacts[0].kind == .NearGap
+    let crit = rep1.critique_text()
+    assert crit is .Some(_)
+    if crit is .Some(t) {
+        assert t.contains("lint[WARN|GRAZING_GAP]: a_part<->z_part:")
+    }
+    let json = rep1.to_json()
+    assert json.contains("\"clean\":false")
+    assert json.contains("\"kind\":\"NEAR_GAP\"")
+
+    // Opt-in disjoint reporting lists separated parts deterministically.
+    let far = scalpta.scene.Scene.new()
+    far.set_part("b_part", box_at(1.0, 1.0, 1.0, 10.0, 0.0, 0.0))
+    far.set_part("a_part", box_at(1.0, 1.0, 1.0, 0.0, 0.0, 0.0))
+    let dis_opts = scalpta.invariants.LintOptions { report_disjoint: true, ..opts }
+    let rep_far = far.lint(dis_opts)
+    assert rep_far.clean
+    assert rep_far.contacts.len() == 1
+    assert rep_far.contacts[0].kind == .Disjoint
+    assert rep_far.contacts[0].part_a == "a_part"
+    assert rep_far.full_text().contains("a_part<->b_part=DISJOINT")
+}
+
+test "spatial visual lint profile and contact tolerance" {
+    assert scalpta.spatial.parse_lint_profile("visual") == .Visual
+    assert scalpta.spatial.parse_lint_profile("prop") == .Visual
+    assert scalpta.spatial.parse_lint_profile("asset") == .Visual
+    assert scalpta.spatial.parse_lint_profile("dfm") == .Print
+
+    let body = box_at(20.0, 20.0, 10.0, 0.0, 0.0, 5.0)
+    let pin = scalpta.primitives.make_cyl(1.0, 4.0, 16, 'z')
+    pin.translate(0.0, 0.0, 8.0)
+    let body_inv = scalpta.invariants.compute(body)
+    let pin_inv = scalpta.invariants.compute(pin)
+    let names: Vec<str> = ["body", "pin"]
+    let meshes: Vec<scalpta.mesh.PolyMesh> = [body, pin]
+    let invs: Vec<scalpta.invariants.MeshInvariants> = [body_inv, pin_inv]
+    let gen = scalpta.spatial.lint_parts(names, meshes, invs, .General, false, false)
+    assert gen.findings.len() >= 1
+    assert gen.findings.filter { f => f.code == "PART_INTERSECTION" }.len() == 1
+    let vis = scalpta.spatial.lint_parts_with_tolerance(names, meshes, invs, .Visual, false, false, .None)
+    assert vis.findings.filter { f => f.code == "PART_INTERSECTION" }.len() == 0
+    assert vis.contacts.len() == 1
+    assert vis.contacts[0].kind == .Intersecting
+
+    let left = box_at(2.0, 2.0, 2.0, 0.0, 0.0, 0.0)
+    let right = box_at(2.0, 2.0, 2.0, 2.02, 0.0, 0.0)
+    let left_inv = scalpta.invariants.compute(left)
+    let right_inv = scalpta.invariants.compute(right)
+    let names2: Vec<str> = ["left", "right"]
+    let meshes2: Vec<scalpta.mesh.PolyMesh> = [left, right]
+    let invs2: Vec<scalpta.invariants.MeshInvariants> = [left_inv, right_inv]
+    let near = scalpta.spatial.lint_parts_with_tolerance(names2, meshes2, invs2, .General, false, false, .Some(0.1))
+    assert near.findings.filter { f => f.code == "GRAZING_GAP" }.len() == 1
+    assert near.contacts.len() == 1
+    assert near.contacts[0].kind == .NearGap
+    let far = scalpta.spatial.lint_parts_with_tolerance(names2, meshes2, invs2, .General, false, true, .None)
+    assert far.findings.is_empty()
+    assert far.contacts.len() == 1
+    assert far.contacts[0].kind == .Disjoint
+    let far_near = scalpta.spatial.lint_parts_with_tolerance(names2, meshes2, invs2, .General, false, false, .None)
+    assert far_near.findings.is_empty()
+    assert far_near.contacts.is_empty()
+
+    let wide = box_at(250.0, 80.0, 1.0, 0.0, 0.0, 0.0)
+    let wide_inv = scalpta.invariants.compute(wide)
+    let names3: Vec<str> = ["wide"]
+    let meshes3: Vec<scalpta.mesh.PolyMesh> = [wide]
+    let invs3: Vec<scalpta.invariants.MeshInvariants> = [wide_inv]
+    let gen_wide = scalpta.spatial.lint_parts(names3, meshes3, invs3, .General, false, false)
+    assert gen_wide.findings.filter { f => f.code == "EXTREME_ASPECT" }.len() == 1
+    let vis_wide = scalpta.spatial.lint_parts_with_tolerance(names3, meshes3, invs3, .Visual, false, false, .None)
+    assert vis_wide.findings.is_empty()
+}

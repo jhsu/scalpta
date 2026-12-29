@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scalpta contributors, 2026-12-25: Blood rewrite of Sculta by wrong-nebula
+// and the Sculta contributors (https://github.com/wrong-nebula/sculta).
+
+namespace scalpta.lang
+
+priv fn compact_error(src: str) -> str {
+    let sc = scalpta.scene.Scene.new()
+    let res = try scalpta.lang.eval_script(mut sc, .Compact, src, .None)
+    match res {
+        .Err(e) => e.message.clone()
+        .Ok(_) => "no error"
+    }
+}
+
+test "compact numeric forms, shorthand, options, and primitive set" {
+    let sc = scalpta.scene.Scene.new()
+    let script = """
+    # comment and blank lines are skipped
+
+    box base 1e0 2/4 3*0.5
+    new p box 2 1 1 rot 0 0 90 z0 5 @ 10 20 0
+    new c cyl 0.5 2 16 ax x
+    new c2 cyl 0.5 2 Y
+    new c3 cyl 0.5 2 16 x # inline comment
+    new k cone 1 0 4 12 x
+    new s1 box 1 1 1 @ -1 0 0 , 3 0 0
+    new ring rev 16 1,0 2,0 2,1 1,1 1,0
+    new prism ext2 0 2 0,0 2,0 0,1
+    new pipe1 tube 0.25 0,0,0 4,0,0
+    new arch arc 0 0 0 4 4 0 180 0.5 16
+    new ball sphere 1 12
+    new tor1 tor 2 0.5
+    """
+    let obs = scalpta.lang.eval_script(mut sc, .Compact, script, .None)?
+    assert obs.ok
+    assert obs.warnings.is_empty()
+
+    let base_inv = scalpta.invariants.compute(sc.get_part("base")?)
+    assert scalpta.math.abs_f64(base_inv.volume - 0.75) < 1e-9
+
+    let p_inv = scalpta.invariants.compute(sc.get_part("p")?)
+    assert scalpta.math.abs_f64(p_inv.size.x - 1.0) < 1e-9
+    assert scalpta.math.abs_f64(p_inv.size.y - 2.0) < 1e-9
+    assert scalpta.math.abs_f64(p_inv.bbox_min.z - 5.0) < 1e-9
+    assert scalpta.math.abs_f64(p_inv.bbox_min.x - 9.5) < 1e-9
+
+    let c_inv = scalpta.invariants.compute(sc.get_part("c")?)
+    assert scalpta.math.abs_f64(c_inv.size.x - 2.0) < 1e-9
+    assert scalpta.math.abs_f64(c_inv.size.z - 1.0) < 1e-9
+
+    let c2_inv = scalpta.invariants.compute(sc.get_part("c2")?)
+    assert scalpta.math.abs_f64(c2_inv.size.x - 1.0) < 1e-9
+    assert scalpta.math.abs_f64(c2_inv.size.y - 2.0) < 1e-9
+
+    let c3_inv = scalpta.invariants.compute(sc.get_part("c3")?)
+    assert scalpta.math.abs_f64(c3_inv.size.x - 2.0) < 1e-9
+    assert scalpta.math.abs_f64(c3_inv.size.z - 1.0) < 1e-9
+
+    let k_inv = scalpta.invariants.compute(sc.get_part("k")?)
+    assert scalpta.math.abs_f64(k_inv.size.x - 4.0) < 1e-9
+    assert scalpta.math.abs_f64(k_inv.size.z - 2.0) < 1e-9
+
+    let s1_inv = scalpta.invariants.compute(sc.get_part("s1")?)
+    assert scalpta.math.abs_f64(s1_inv.size.x - 1.0) < 1e-9
+    assert scalpta.math.abs_f64(s1_inv.bbox_min.x + 1.5) < 1e-9
+
+    let ring_inv = scalpta.invariants.compute(sc.get_part("ring")?)
+    assert ring_inv.watertight && ring_inv.genus == 1
+
+    let prism_inv = scalpta.invariants.compute(sc.get_part("prism")?)
+    assert scalpta.math.abs_f64(prism_inv.volume - 2.0) < 1e-9
+
+    assert scalpta.invariants.compute(sc.get_part("pipe1")?).watertight
+    assert scalpta.invariants.compute(sc.get_part("arch")?).watertight
+    assert scalpta.invariants.compute(sc.get_part("ball")?).watertight
+    assert scalpta.invariants.compute(sc.get_part("tor1")?).genus == 1
+}
+
+test "compact rev open profile warns and closed ring does not" {
+    let sc = scalpta.scene.Scene.new()
+    let obs = scalpta.lang.eval_script(
+        mut sc
+        .Compact
+        "new r rev 16 1,1 2,1 2,2 1,2"
+        .None
+    )?
+    assert obs.ok
+    assert obs.warnings.len() == 1
+    assert obs.warnings[0].contains("repeat 1,1 ")
+    assert scalpta.invariants.compute(sc.get_part("r")?).watertight
+
+    let closed = scalpta.lang.eval_script(
+        mut sc
+        .Compact
+        "new ring rev 16 1,0 2,0 2,1 1,1 1,0"
+        .None
+    )?
+    assert closed.warnings.is_empty()
+    assert scalpta.invariants.compute(sc.get_part("ring")?).genus == 1
+}
+
+test "compact inline booleans support placements and consume part operands" {
+    let sc = scalpta.scene.Scene.new()
+    let script = """
+    new base box 10 4 1
+    add base box 1 1 2 @ -3 0 0 , 3 0 0
+    new lug box 2 2 2
+    sub base lug
+    """
+    let obs = scalpta.lang.eval_script(mut sc, .Compact, script, .None)?
+    assert obs.ok
+    assert sc.parts.len() == 1
+    assert sc.parts.contains("base")
+    assert !sc.parts.contains("lug")
+    let vol = scalpta.invariants.compute(sc.get_part("base")?).volume
+    assert scalpta.math.abs_f64(vol - 38.0) < 1e-6
+}
+
+test "compact mods, checkpoints, units, and warnings" {
+    let sc = scalpta.scene.Scene.new()
+    let script = """
+    units mm
+    new a box 2 2 2
+    scl a 1 1 2
+    mov a 1 0 0
+    z0 a 0
+    ckpt k
+    new b box 1 1 1
+    rb k
+    new c box 1 1 1
+    del c
+    """
+    let obs = scalpta.lang.eval_script(mut sc, .Compact, script, .None)?
+    assert obs.unit == .Millimeter
+    assert !sc.parts.contains("b") && !sc.parts.contains("c")
+    let inv = scalpta.invariants.compute(sc.get_part("a")?)
+    assert scalpta.math.abs_f64(inv.size.z - 4.0) < 1e-9
+    assert scalpta.math.abs_f64(inv.bbox_min.z) < 1e-9
+
+    let wobs = scalpta.lang.eval_script(
+        mut sc
+        .Compact
+        "new p box 1 1 1\nsubdiv p 6"
+        .None
+    )?
+    let warned = false
+    for w in wobs.warnings {
+        if w.contains("subsurf: levels=6 clamped to 4") { warned = true }
+    }
+    assert warned
+}
+
+test "compact rejects bad tokens, modes, counts, non-finite numbers, and names" {
+    let e1 = compact_error("new a box 1 1 1\nmov a 1 2 3 4")
+    assert e1.contains("mov: unexpected trailing token '4'") && !e1.contains("\n")
+    let e2 = compact_error("new a box 1 1 1\nshl a 0.1 opn")
+    assert e2.contains("shl: expected open or closed")
+    let e3 = compact_error("new a box 1 1 1\nmir a xyz")
+    assert e3.contains("mir: invalid axis 'xyz'")
+    let e4 = compact_error("new a box 1 1 1\nsubdiv a -1")
+    assert e4.contains("subdiv: n must be a whole number")
+    let e5 = compact_error("new a box 1 1 1\nbev a all 0.1 2.5")
+    assert e5.contains("bev: segs must be a whole number")
+    let e6 = compact_error("new a box 1 1 1 9")
+    assert e6.contains("unexpected trailing token '9'")
+    let e7 = compact_error("new a bx 1 1 1")
+    assert e7.contains("unknown primitive 'bx'")
+    let e8 = compact_error("new a box 1 1 1\nfrob a 1")
+    assert e8.contains("unknown command 'frob' (accepted:")
+    let e9 = compact_error("new a box 1 1 1\nmov a inf 0 0")
+    assert e9.contains("line 2: non-finite number 'inf'")
+    let e10 = compact_error("new a box 1 1 1 @ 1/0 0 0")
+    assert e10.contains("line 1: non-finite number '1/0'")
+    let e11 = compact_error("new a box 1 1 1\nnew a box 2 2 2\nundo")
+    assert e11.contains("nothing to undo") && e11.contains("ckpt ") && e11.contains("rb ")
+    let e12 = compact_error("new a box 1 1 1\nscl a 1 0 1")
+    assert e12.contains("scale requires non-zero finite axes")
+    let e13 = compact_error("new a cyl 0.5 2 ax q")
+    assert e13.contains("ax: invalid axis 'q'")
+    let e14 = compact_error("new a cyl 0.5 2 ax")
+    assert e14.contains("ax requires x|y|z")
+    let e15 = compact_error("new a box 1e-9 1 1")
+    assert e15.contains("box requires finite dimensions > 1e-9")
+    assert e15.contains("sx=") && e15.contains("sy=") && e15.contains("sz=")
+}
+
+test "compact validates icosphere levels and torus radii" {
+    let e1 = compact_error("new x ico 2 1.5")
+    assert e1.contains("whole numbers")
+    let e2 = compact_error("new x icosphere 2 6")
+    assert e2.contains("81920 faces")
+    let e3 = compact_error("new x ico 0")
+    assert e3.contains("positive radius")
+    let e4 = compact_error("new x tor 1 1")
+    assert e4.contains("must be less than the major radius")
+    let e5 = compact_error("new x tor 0 0.5")
+    assert e5.contains("positive major and minor radii")
+
+    let sc = scalpta.scene.Scene.new()
+    let obs = scalpta.lang.eval_script(
+        mut sc
+        .Compact
+        "\u{feff}new marble ico 2 2 z0 3"
+        .None
+    )?
+    assert obs.ok
+    assert scalpta.math.abs_f64(scalpta.invariants.compute(sc.get_part("marble")?).bbox_min.z - 3.0) < 1e-9
+}

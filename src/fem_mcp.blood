@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace scalpta.mcp
+
+priv fn fem_options(args: std.json.DocNode) -> scalpta.fem.Options fails { McpError } {
+    let fields: Vec<str> = []
+    for key in ["material","fixed","load_face"] {
+        let .Some(s) = opt_nonempty_str(.Some(args),key)? else { fail arg_error("missing $key") }
+        fields.push(s.clone())
+    }
+    let .Some(f) = args.get("force_n") else { fail arg_error("missing force_n") }
+    if !f.is_array() || f.len() != 3 { fail arg_error("force_n must be [fx,fy,fz]") }
+    let force: [f64;3] = [0.0;3]
+    for i in 0..3 {
+        let .Some(x) = f.at(i) else { fail arg_error("missing force component") }
+        let .Some(v) = x.as_f64() else { fail arg_error("expected numeric force component") }
+        force[i] = v
+    }
+    let opts = scalpta.fem.Options { material: fields[0].clone(), fixed: fields[1].clone(), load_face: fields[2].clone(), force_n: force }
+    for key in ["max_grid_cells","min_grid_cells","target_safety_factor","scale_to_mm","displacement_limit_mm"] {
+        if args.get(key) is .Some(value) {
+            let .Some(n) = value.as_f64() else { fail arg_error("invalid $key") }
+            if !n.is_finite() || n <= 0.0 { fail arg_error("invalid $key") }
+            if key == "target_safety_factor" { opts.target_safety_factor = n }
+            else if key == "scale_to_mm" { opts.scale_to_mm = n }
+            else if key == "displacement_limit_mm" { opts.displacement_limit_mm = .Some(n) }
+            else if std.f64.round(n) != n || n > 1000000.0 { fail arg_error("invalid grid size") }
+            else if key == "max_grid_cells" { opts.max_grid_cells = n.to_u64() }
+            else { opts.min_grid_cells = n.to_u64() }
+        }
+    }
+    opts
+}
+
+priv fn fem_request(root: std.json.DocNode, id: str, method: str, roots: Vec<str>) -> str needs { std.sys.Fs } {
+    if method == "initialize" {
+        return json_rpc_ok(id,"{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"scalpta-fem\",\"version\":\"0.2.0\"}}")
+    }
+    if method == "ping" { return json_rpc_ok(id,"{}") }
+    if method == "tools/list" {
+        return json_rpc_ok(id,"{\"tools\":[{\"name\":\"fem_materials\",\"description\":\"List elastic material properties.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"fem_check\",\"description\":\"Static linear elastic stress and displacement estimate in mm and N.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"material\":{\"type\":\"string\"},\"fixed\":{\"type\":\"string\"},\"load_face\":{\"type\":\"string\"},\"force_n\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3},\"max_grid_cells\":{\"type\":\"integer\"},\"min_grid_cells\":{\"type\":\"integer\"},\"scale_to_mm\":{\"type\":\"number\"},\"target_safety_factor\":{\"type\":\"number\"},\"displacement_limit_mm\":{\"type\":\"number\"}},\"required\":[\"path\",\"material\",\"fixed\",\"load_face\",\"force_n\"]}}]}")
+    }
+    if method != "tools/call" { return json_rpc_err(id,-32601,"method not found") }
+    let .Some(params) = root.get("params") else { return json_rpc_err(id,-32602,"missing params") }
+    let name = opt_nonempty_str(.Some(params),"name") catch { _ => return json_rpc_err(id,-32602,"invalid name") }
+    if name is .Some(n) && n == "fem_materials" {
+        return json_rpc_ok(id,tool_result_json(false,std.json.encode(scalpta.fem.materials()),[]))
+    }
+    if (name ?? "") != "fem_check" { return json_rpc_err(id,-32602,"unknown FEM tool") }
+    let .Some(args) = params.get("arguments") else { return json_rpc_err(id,-32602,"missing arguments") }
+    let path = opt_nonempty_str(.Some(args),"path") catch { _ => return json_rpc_err(id,-32602,"invalid path") }
+    let .Some(p) = path else { return json_rpc_err(id,-32602,"missing path") }
+    if check_path_allowed(roots,p) is .Some(err) { return json_rpc_ok(id,tool_result_json(true,err,[])) }
+    let opts = fem_options(args) catch { e => return json_rpc_ok(id,tool_result_json(true,e.message,[])) }
+    let report = scalpta.fem.analyze(rooted_path(roots,p),opts) catch { e => return json_rpc_ok(id,tool_result_json(true,e.message,[])) }
+    json_rpc_ok(id,tool_result_json(false,report,[]))
+}

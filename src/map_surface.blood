@@ -1,0 +1,920 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scalpta contributors, 2026-12-25: Blood rewrite of Sculta by wrong-nebula
+// and the Sculta contributors (https://github.com/wrong-nebula/sculta).
+
+namespace scalpta.map_surface
+
+// Conformal surface detailing: project, wrap, or radially map a detail mesh onto a target
+// surface along smooth outward normals while preserving manifold topology.
+
+pub struct MapSurfaceError {
+    pub message: str
+}
+
+pub fn MapSurfaceError.msg(message: str) -> MapSurfaceError {
+    MapSurfaceError { message: message.clone() }
+}
+
+@derive(Copy, Eq)
+pub enum SurfaceMapMode {
+    Project
+    Wrap
+    Radial
+}
+
+@derive(Copy, Eq)
+pub enum SurfaceAnchor {
+    Base
+    Center
+    Top
+}
+
+pub struct MapSurfaceParams {
+    pub mode: SurfaceMapMode
+    pub dir: scalpta.math.Vec3
+    pub axis: u8
+    pub offset: f64
+    pub anchor: SurfaceAnchor
+    pub angle_deg: f64
+    pub span_deg: f64
+    pub subdivs: u64
+}
+
+pub fn MapSurfaceParams.default() -> MapSurfaceParams {
+    MapSurfaceParams {
+        mode: .Project
+        dir: scalpta.math.Vec3.unit_z()
+        axis: 'z'
+        offset: 0.0
+        anchor: .Base
+        angle_deg: 0.0
+        span_deg: 0.0
+        subdivs: 0
+    }
+}
+
+pub fn parse_mode(s_in: str) -> SurfaceMapMode fails { MapSurfaceError } {
+    let s = scalpta.units.to_ascii_lower(s_in.trim())
+    match s {
+        "project" | "planar" | "ortho" => .Project
+        "wrap" | "cyl" | "cylindrical" => .Wrap
+        "radial" | "sphere" | "spherical" => .Radial
+        _ => fail MapSurfaceError.msg("map_surface: unknown mode '$s' (expected \"project\", \"wrap\", or \"radial\")")
+    }
+}
+
+pub fn parse_anchor(s_in: str) -> SurfaceAnchor fails { MapSurfaceError } {
+    let s = scalpta.units.to_ascii_lower(s_in.trim())
+    match s {
+        "base" | "min" | "bottom" => .Base
+        "center" | "mid" | "middle" => .Center
+        "top" | "max" => .Top
+        _ => fail MapSurfaceError.msg("map_surface: unknown anchor '$s' (expected \"base\", \"center\", or \"top\")")
+    }
+}
+
+pub fn parse_dir_name(s_in: str) -> scalpta.math.Vec3 fails { MapSurfaceError } {
+    let s = scalpta.units.to_ascii_lower(s_in.trim())
+    match s {
+        "x" | "+x" | "right" => scalpta.math.Vec3.unit_x()
+        "-x" | "left" => scalpta.math.Vec3.unit_x().neg()
+        "y" | "+y" | "back" => scalpta.math.Vec3.unit_y()
+        "-y" | "front" => scalpta.math.Vec3.unit_y().neg()
+        "z" | "+z" | "top" => scalpta.math.Vec3.unit_z()
+        "-z" | "bottom" => scalpta.math.Vec3.unit_z().neg()
+        _ => fail MapSurfaceError.msg("expected direction vector (x,y,z) or axis/face name (x, y, z, top, bottom, front, back, left, right), got '$s_in'")
+    }
+}
+
+pub fn parse_axis_name(s: str) -> u8 fails { MapSurfaceError } {
+    if s.is_empty() {
+        fail MapSurfaceError.msg("invalid axis '' (use x, y, z)")
+    }
+    s.byte(0)
+}
+
+@derive(Copy)
+priv struct RawTri {
+    pub a: u64
+    pub b: u64
+    pub c: u64
+    pub fnrm: scalpta.math.Vec3
+    pub area2: f64
+}
+
+@derive(Copy)
+priv struct SurfTri {
+    pub v0: scalpta.math.Vec3
+    pub v1: scalpta.math.Vec3
+    pub v2: scalpta.math.Vec3
+    pub n0: scalpta.math.Vec3
+    pub n1: scalpta.math.Vec3
+    pub n2: scalpta.math.Vec3
+    pub fnrm: scalpta.math.Vec3
+    pub bmin: scalpta.math.Vec3
+    pub bmax: scalpta.math.Vec3
+}
+
+priv struct SurfaceQuery {
+    pub tris: Vec<SurfTri>
+}
+
+priv fn check_axis(axis: u8) -> bool {
+    let low = if axis >= 'A' && axis <= 'Z' { axis + 32 } else { axis }
+    low >= 'x' && low <= 'z'
+}
+
+priv fn SurfaceQuery.build(mesh: scalpta.mesh.PolyMesh) -> SurfaceQuery fails { MapSurfaceError } {
+    let nv = mesh.verts.len()
+    let raw: Vec<RawTri> = Vec.with_capacity(mesh.faces.len() * 2)
+    let vert_tris: Vec<Vec<u64>> = Vec.with_capacity(nv)
+    for _ in 0..nv {
+        vert_tris.push([])
+    }
+    for fi in 0..mesh.faces.len() {
+        let tris = scalpta.mesh.triangulate_face_indices(mesh, fi)
+        for tr in tris {
+            let (ia, ib, ic) = tr
+            let a = mesh.verts[ia]
+            let b = mesh.verts[ib]
+            let c = mesh.verts[ic]
+            let cr = b.sub(a).cross(c.sub(a))
+            let area2 = cr.len()
+            if area2 <= 1e-18 {
+                continue
+            }
+            let ti = raw.len()
+            raw.push(RawTri { a: ia, b: ib, c: ic, fnrm: cr.div(area2), area2 })
+            vert_tris[ia].push(ti)
+            vert_tris[ib].push(ti)
+            vert_tris[ic].push(ti)
+        }
+    }
+    if raw.is_empty() {
+        fail MapSurfaceError.msg("map_surface: target mesh has no valid triangles")
+    }
+    let tris: Vec<SurfTri> = Vec.with_capacity(raw.len())
+    for idx in 0..raw.len() {
+        let rt = raw[idx]
+        let pts = [mesh.verts[rt.a], mesh.verts[rt.b], mesh.verts[rt.c]]
+        let vidx = [rt.a, rt.b, rt.c]
+        let vn = [rt.fnrm, rt.fnrm, rt.fnrm]
+        for k in 0..3 {
+            let vi = vidx[k]
+            let acc = scalpta.math.Vec3.zero()
+            let inc = vert_tris[vi]
+            for tj in inc {
+                let r2 = raw[tj]
+                if tj == idx || r2.fnrm.dot(rt.fnrm) > 0.5 {
+                    acc = acc.add(r2.fnrm.scale(r2.area2))
+                }
+            }
+            if acc.len_sq() > 1e-18 {
+                vn[k] = acc.normalized()
+            }
+        }
+        let bmin = pts[0].min_comp(pts[1]).min_comp(pts[2])
+        let bmax = pts[0].max_comp(pts[1]).max_comp(pts[2])
+        tris.push(SurfTri {
+            v0: pts[0]
+            v1: pts[1]
+            v2: pts[2]
+            n0: vn[0]
+            n1: vn[1]
+            n2: vn[2]
+            fnrm: rt.fnrm
+            bmin
+            bmax
+        })
+    }
+    SurfaceQuery { tris }
+}
+
+priv fn ray_tri_mt(
+    origin: scalpta.math.Vec3
+    dir: scalpta.math.Vec3
+    a: scalpta.math.Vec3
+    b: scalpta.math.Vec3
+    c: scalpta.math.Vec3
+) -> Option<(f64, f64, f64)> {
+    let edge_eps: f64 = 1e-7
+    let e1 = b.sub(a)
+    let e2 = c.sub(a)
+    let pvec = dir.cross(e2)
+    let det = e1.dot(pvec)
+    if scalpta.math.abs_f64(det) <= 1e-14 {
+        return .None
+    }
+    let inv_det = 1.0 / det
+    let tvec = origin.sub(a)
+    let u = tvec.dot(pvec) * inv_det
+    if u < -edge_eps || u > 1.0 + edge_eps {
+        return .None
+    }
+    let qvec = tvec.cross(e1)
+    let bv = dir.dot(qvec) * inv_det
+    if bv < -edge_eps || u + bv > 1.0 + edge_eps {
+        return .None
+    }
+    let t = e2.dot(qvec) * inv_det
+    if t >= -1e-9 {
+        .Some((scalpta.math.max_f64(t, 0.0), u, bv))
+    } else {
+        .None
+    }
+}
+
+priv fn closest_pt_on_tri_bary(
+    p: scalpta.math.Vec3
+    a: scalpta.math.Vec3
+    b: scalpta.math.Vec3
+    c: scalpta.math.Vec3
+) -> (scalpta.math.Vec3, f64, f64, f64) {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return (a, 1.0, 0.0, 0.0)
+    }
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 {
+        return (b, 0.0, 1.0, 0.0)
+    }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3)
+        return (a.add(ab.scale(v)), 1.0 - v, v, 0.0)
+    }
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 {
+        return (c, 0.0, 0.0, 1.0)
+    }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6)
+        return (a.add(ac.scale(w)), 1.0 - w, 0.0, w)
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return (b.add(c.sub(b).scale(w)), 0.0, 1.0 - w, w)
+    }
+    let denom = 1.0 / (va + vb + vc)
+    let v = vb * denom
+    let w = vc * denom
+    let u = 1.0 - v - w
+    (a.add(ab.scale(v)).add(ac.scale(w)), u, v, w)
+}
+
+priv fn SurfaceQuery.raycast(
+    q: SurfaceQuery
+    origin: scalpta.math.Vec3
+    dir: scalpta.math.Vec3
+) -> Option<(f64, scalpta.math.Vec3, scalpta.math.Vec3)> {
+    let best_t = std.f64.INFINITY
+    let best_hit: Option<(scalpta.math.Vec3, scalpta.math.Vec3)> = .None
+    for idx in 0..q.tris.len() {
+        let tri = q.tris[idx]
+        if ray_tri_mt(origin, dir, tri.v0, tri.v1, tri.v2) is .Some((t, u, v)) {
+            if t >= 0.0 && t < best_t {
+                best_t = t
+                let w = scalpta.math.clamp_f64(1.0 - u - v, 0.0, 1.0)
+                let uc = scalpta.math.clamp_f64(u, 0.0, 1.0)
+                let vc = scalpta.math.clamp_f64(v, 0.0, 1.0)
+                let n_raw = tri.n0.scale(w).add(tri.n1.scale(uc)).add(tri.n2.scale(vc))
+                let n = if n_raw.len_sq() > 1e-18 {
+                    n_raw.normalized()
+                } else {
+                    tri.fnrm
+                }
+                best_hit = .Some((origin.add(dir.scale(t)), n))
+            }
+        }
+    }
+    if best_hit is .Some((p, n)) {
+        .Some((best_t, p, n))
+    } else {
+        .None
+    }
+}
+
+priv fn SurfaceQuery.closest_point(
+    q: SurfaceQuery
+    p: scalpta.math.Vec3
+) -> (scalpta.math.Vec3, scalpta.math.Vec3) {
+    let best_d2 = std.f64.INFINITY
+    let first = q.tris[0]
+    let best_p = first.v0
+    let best_n = first.fnrm
+    for idx in 0..q.tris.len() {
+        let tri = q.tris[idx]
+        let (cl, w0, w1, w2) = closest_pt_on_tri_bary(p, tri.v0, tri.v1, tri.v2)
+        let d2 = p.sub(cl).len_sq()
+        if d2 < best_d2 {
+            best_d2 = d2
+            let n_raw = tri.n0.scale(w0).add(tri.n1.scale(w1)).add(tri.n2.scale(w2))
+            let n = if n_raw.len_sq() > 1e-18 {
+                n_raw.normalized()
+            } else {
+                tri.fnrm
+            }
+            best_p = cl
+            best_n = n
+            if d2 == 0.0 {
+                break
+            }
+        }
+    }
+    (best_p, best_n)
+}
+
+priv fn triangulate_for_surface_map(
+    mesh: scalpta.mesh.PolyMesh
+    op_id: u64
+) -> scalpta.mesh.PolyMesh {
+    let out = scalpta.mesh.PolyMesh {
+        verts: mesh.verts.clone()
+        faces: Vec.with_capacity(mesh.faces.len() * 2)
+        materials: mesh.materials.clone()
+        smooth_angle_deg: mesh.smooth_angle_deg
+        smooth_explicit: mesh.smooth_explicit
+        pivot: mesh.pivot
+        group: mesh.group.clone()
+        expected_shells: mesh.expected_shells
+        is_text3d: mesh.is_text3d
+    }
+    for fi in 0..mesh.faces.len() {
+        let src = mesh.faces[fi]
+        let tris = scalpta.mesh.triangulate_face_indices(mesh, fi)
+        for tr in tris {
+            let (a, b, c) = tr
+            let nf = scalpta.mesh.Face {
+                verts: [a, b, c]
+                tags: src.tags.clone()
+                material_id: src.material_id
+                op_id
+                uvs: []
+            }
+            out.faces.push(move nf)
+        }
+    }
+    out
+}
+
+priv fn get_or_mid_surface(
+    mut m: scalpta.mesh.PolyMesh
+    mut cache: Map<(u64, u64), u64>
+    a: u64
+    b: u64
+) -> u64 {
+    let key = if a < b { (a, b) } else { (b, a) }
+    if cache.lookup(key) is .Some(idx) {
+        return idx
+    }
+    let p = m.verts[a].add(m.verts[b]).scale(0.5)
+    let idx = m.add_vert(p)
+    cache.insert(key, idx)
+    idx
+}
+
+priv fn subdivide_for_surface_map(
+    mesh: scalpta.mesh.PolyMesh
+    target_len: f64
+    forced_passes: u64
+    op_id: u64
+) -> scalpta.mesh.PolyMesh {
+    let cur = triangulate_for_surface_map(mesh, op_id)
+    let max_passes = if forced_passes > 0 {
+        if forced_passes > 4 { 4 } else { forced_passes }
+    } else {
+        3
+    }
+    for _pass in 0..max_passes {
+        if cur.faces.len() * 4 > 40000 {
+            break
+        }
+        if forced_passes == 0 {
+            let max_e: f64 = 0.0
+            for fi in 0..cur.faces.len() {
+                let f = cur.faces[fi]
+                if f.verts.len() != 3 { continue }
+                let a = f.verts[0]
+                let b = f.verts[1]
+                let c = f.verts[2]
+                max_e = scalpta.math.max_f64(max_e, cur.verts[a].sub(cur.verts[b]).len())
+                max_e = scalpta.math.max_f64(max_e, cur.verts[b].sub(cur.verts[c]).len())
+                max_e = scalpta.math.max_f64(max_e, cur.verts[c].sub(cur.verts[a]).len())
+            }
+            if max_e <= target_len * 1.15 {
+                break
+            }
+        }
+        let next = scalpta.mesh.PolyMesh {
+            verts: cur.verts.clone()
+            faces: Vec.with_capacity(cur.faces.len() * 4)
+            materials: cur.materials.clone()
+            smooth_angle_deg: cur.smooth_angle_deg
+            smooth_explicit: cur.smooth_explicit
+            pivot: cur.pivot
+            group: cur.group.clone()
+            expected_shells: cur.expected_shells
+            is_text3d: cur.is_text3d
+        }
+        let mid_cache: Map<(u64, u64), u64> = Map.new()
+        for fi in 0..cur.faces.len() {
+            let f = cur.faces[fi]
+            if f.verts.len() != 3 { continue }
+            let a = f.verts[0]
+            let b = f.verts[1]
+            let c = f.verts[2]
+            let ab = get_or_mid_surface(mut next, mut mid_cache, a, b)
+            let bc = get_or_mid_surface(mut next, mut mid_cache, b, c)
+            let ca = get_or_mid_surface(mut next, mut mid_cache, c, a)
+            next.add_face(scalpta.mesh.Face { verts: [a, ab, ca], tags: f.tags.clone(), material_id: f.material_id, op_id, uvs: [] })
+            next.add_face(scalpta.mesh.Face { verts: [ab, b, bc], tags: f.tags.clone(), material_id: f.material_id, op_id, uvs: [] })
+            next.add_face(scalpta.mesh.Face { verts: [ca, bc, c], tags: f.tags.clone(), material_id: f.material_id, op_id, uvs: [] })
+            next.add_face(scalpta.mesh.Face { verts: [ab, bc, ca], tags: f.tags.clone(), material_id: f.material_id, op_id, uvs: [] })
+        }
+        cur = next
+    }
+    cur
+}
+
+priv fn signed_volume_direct(m: scalpta.mesh.PolyMesh) -> f64 {
+    let origin = if m.verts.len() > 0 { m.verts[0] } else { scalpta.math.Vec3.zero() }
+    let vol6: f64 = 0.0
+    for fi in 0..m.faces.len() {
+        let tris = scalpta.mesh.triangulate_face_indices(m, fi)
+        for tr in tris {
+            let (a, b, c) = tr
+            let va = m.verts[a].sub(origin)
+            let vb = m.verts[b].sub(origin)
+            let vc = m.verts[c].sub(origin)
+            vol6 += va.dot(vb.cross(vc))
+        }
+    }
+    vol6 / 6.0
+}
+
+priv fn ensure_outward_winding(mut m: scalpta.mesh.PolyMesh) -> bool {
+    let origin = if m.verts.len() > 0 { m.verts[0] } else { scalpta.math.Vec3.zero() }
+    let vol6: f64 = 0.0
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        if f.verts.len() == 3 {
+            let va = m.verts[f.verts[0]].sub(origin)
+            let vb = m.verts[f.verts[1]].sub(origin)
+            let vc = m.verts[f.verts[2]].sub(origin)
+            vol6 += va.dot(vb.cross(vc))
+        } else {
+            let tris = scalpta.mesh.triangulate_face_indices(m, fi)
+            for tr in tris {
+                let (ia, ib, ic) = tr
+                let va = m.verts[ia].sub(origin)
+                let vb = m.verts[ib].sub(origin)
+                let vc = m.verts[ic].sub(origin)
+                vol6 += va.dot(vb.cross(vc))
+            }
+        }
+    }
+    let neg = if std.f64.is_finite(vol6) && scalpta.math.abs_f64(vol6) > 1e-9 {
+        vol6 < 0.0
+    } else {
+        signed_volume_direct(m) < 0.0
+    }
+    if neg {
+        m.flip_winding()
+        true
+    } else {
+        false
+    }
+}
+
+pub fn map_surface(
+    detail: scalpta.mesh.PolyMesh
+    target: scalpta.mesh.PolyMesh
+    params: MapSurfaceParams
+    op_id: u64
+) -> scalpta.mesh.PolyMesh fails { MapSurfaceError } {
+    if detail.faces.is_empty() {
+        fail MapSurfaceError.msg("map_surface: detail mesh is empty")
+    }
+    if target.faces.is_empty() {
+        fail MapSurfaceError.msg("map_surface: target mesh is empty")
+    }
+    if !std.f64.is_finite(params.offset) || !std.f64.is_finite(params.angle_deg) || !std.f64.is_finite(params.span_deg) {
+        fail MapSurfaceError.msg("map_surface: offset, angle, and span must be finite numbers")
+    }
+    if params.span_deg < 0.0 {
+        let sv = scalpta.math.fmt_f64_trim(params.span_deg, 6)
+        fail MapSurfaceError.msg("map_surface: span must be >= 0 (got $sv)")
+    }
+    if params.mode == .Wrap && !check_axis(params.axis) {
+        let b = std.bytes.Bytes.new()
+        b.push_str("invalid deform axis '")
+        b.push_byte(params.axis)
+        b.push_str("' (use x, y, z)")
+        fail MapSurfaceError.msg(b.to_str() ?? "invalid deform axis (use x, y, z)")
+    }
+
+    let surf = SurfaceQuery.build(target)?
+    let tbb = target.aabb()
+    let tdiag = scalpta.math.max_f64(tbb.size().len(), 1e-6)
+
+    let (u_ax, v_ax, a_ax) = if params.axis == 'x' || params.axis == 'X' {
+        (scalpta.math.Vec3.unit_y(), scalpta.math.Vec3.unit_z(), scalpta.math.Vec3.unit_x())
+    } else if params.axis == 'y' || params.axis == 'Y' {
+        (scalpta.math.Vec3.unit_z(), scalpta.math.Vec3.unit_x(), scalpta.math.Vec3.unit_y())
+    } else {
+        (scalpta.math.Vec3.unit_x(), scalpta.math.Vec3.unit_y(), scalpta.math.Vec3.unit_z())
+    }
+    let tc = tbb.center()
+    let tc_a = tc.dot(a_ax)
+    let tc_uv = tc.sub(a_ax.scale(tc_a))
+    let dbb_init = detail.aabb()
+    let y_mid_init = 0.5 * (dbb_init.min.y + dbb_init.max.y)
+    let r_ref = if params.mode == .Wrap {
+        let radii: Vec<f64> = Vec.with_capacity(16)
+        let probe_a = tc_a + y_mid_init
+        let axis_pt = tc_uv.add(a_ax.scale(probe_a))
+        let probe_r = tdiag + 1.0
+        for k in 0..16 {
+            let th = k.to_f64() * (2.0 * scalpta.math.PI / 16.0)
+            let (st, ct) = std.f64.sin_cos(th)
+            let r_dir = u_ax.scale(ct).add(v_ax.scale(st))
+            if surf.raycast(axis_pt.add(r_dir.scale(probe_r)), r_dir.neg()) is .Some((_, hit_p, _)) {
+                let hr = hit_p.sub(axis_pt).len()
+                if hr > 1e-6 {
+                    radii.push(hr)
+                }
+            }
+        }
+        if !radii.is_empty() {
+            radii.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+            radii[radii.len() / 2]
+        } else {
+            let ru = scalpta.math.abs_f64(tbb.size().dot(u_ax)) * 0.5
+            let rv = scalpta.math.abs_f64(tbb.size().dot(v_ax)) * 0.5
+            scalpta.math.max_f64(0.5 * (ru + rv), 1e-4)
+        }
+    } else {
+        tdiag * 0.5
+    }
+
+    let auto_len = if params.mode == .Wrap || params.mode == .Radial {
+        scalpta.math.max_f64(
+            scalpta.math.min_f64(tdiag / 20.0, r_ref * (scalpta.math.PI / 16.0)),
+            1e-4
+        )
+    } else {
+        scalpta.math.max_f64(tdiag / 20.0, 1e-4)
+    }
+    let out = subdivide_for_surface_map(detail, auto_len, params.subdivs, op_id)
+
+    match params.mode {
+        .Project => {
+            if params.dir.len_sq() <= 1e-18 {
+                fail MapSurfaceError.msg("map_surface: projection dir must be non-zero")
+            }
+            let d = params.dir.normalized()
+            let h_min = std.f64.INFINITY
+            let h_max = std.f64.NEG_INFINITY
+            for vi in 0..out.verts.len() {
+                let h = out.verts[vi].dot(d)
+                h_min = scalpta.math.min_f64(h_min, h)
+                h_max = scalpta.math.max_f64(h_max, h)
+            }
+            let h_ref = match params.anchor {
+                .Base => h_min
+                .Center => 0.5 * (h_min + h_max)
+                .Top => h_max
+            }
+            let t_max = scalpta.math.max_f64(tbb.min.dot(d), tbb.max.dot(d)) + tdiag + 1.0
+            for vi in 0..out.verts.len() {
+                let v = out.verts[vi]
+                let proj = v.dot(d)
+                let h = proj - h_ref
+                let origin = v.add(d.scale(t_max - proj))
+                if surf.raycast(origin, d.neg()) is .Some((_, hit_p, hit_n)) {
+                    let n = if hit_n.dot(d) > 0.05 { hit_n } else { d }
+                    out.verts[vi] = hit_p.add(n.scale(h + params.offset))
+                } else {
+                    let (cp, cn) = surf.closest_point(v)
+                    let p_extrap = v.add(d.scale(cp.sub(v).dot(d)))
+                    let n = if cn.dot(d) > 0.05 { cn } else { d }
+                    out.verts[vi] = p_extrap.add(n.scale(h + params.offset))
+                }
+            }
+        }
+        .Wrap => {
+            let dbb = out.aabb()
+            let x_mid = 0.5 * (dbb.min.x + dbb.max.x)
+            let x_span = scalpta.math.max_f64(dbb.max.x - dbb.min.x, 1e-6)
+            let h_ref = match params.anchor {
+                .Base => dbb.min.z
+                .Center => 0.5 * (dbb.min.z + dbb.max.z)
+                .Top => dbb.max.z
+            }
+            let angle_rad = scalpta.math.deg_to_rad(params.angle_deg)
+            let span_rad = scalpta.math.deg_to_rad(params.span_deg)
+            let max_r = tdiag + 1.0
+            for vi in 0..out.verts.len() {
+                let v = out.verts[vi]
+                let theta = if params.span_deg > 0.0 {
+                    angle_rad + ((v.x - x_mid) / x_span) * span_rad
+                } else {
+                    angle_rad + v.x / r_ref
+                }
+                let axial = tc_a + v.y
+                let h = v.z - h_ref
+                let (st, ct) = std.f64.sin_cos(theta)
+                let r_dir = u_ax.scale(ct).add(v_ax.scale(st))
+                let axis_pt = tc_uv.add(a_ax.scale(axial))
+                let origin = axis_pt.add(r_dir.scale(max_r))
+                if surf.raycast(origin, r_dir.neg()) is .Some((_, hit_p, hit_n)) {
+                    let n = if hit_n.dot(r_dir) > 0.05 { hit_n } else { r_dir }
+                    out.verts[vi] = hit_p.add(n.scale(h + params.offset))
+                } else {
+                    let (cp, cn) = surf.closest_point(axis_pt.add(r_dir.scale(r_ref)))
+                    let r_c = scalpta.math.max_f64(
+                        cp.sub(tc_uv.add(a_ax.scale(cp.dot(a_ax)))).len(),
+                        1e-4
+                    )
+                    let n = if cn.dot(r_dir) > 0.05 { cn } else { r_dir }
+                    out.verts[vi] = axis_pt.add(r_dir.scale(r_c)).add(n.scale(h + params.offset))
+                }
+            }
+        }
+        .Radial => {
+            if params.dir.len_sq() <= 1e-18 {
+                fail MapSurfaceError.msg("map_surface: radial pole dir must be non-zero")
+            }
+            let pole = params.dir.normalized()
+            let ref_up = if scalpta.math.abs_f64(pole.z) < 0.9 {
+                scalpta.math.Vec3.unit_z()
+            } else {
+                scalpta.math.Vec3.unit_y()
+            }
+            let u_tan = ref_up.cross(pole).normalized()
+            let v_tan = pole.cross(u_tan).normalized()
+            let dbb = out.aabb()
+            let h_ref = match params.anchor {
+                .Base => dbb.min.z
+                .Center => 0.5 * (dbb.min.z + dbb.max.z)
+                .Top => dbb.max.z
+            }
+            let max_r = tdiag + 1.0
+            let dome_raw: f64 = if surf.raycast(tc.add(pole.scale(max_r)), pole.neg()) is .Some((_, p, _)) {
+                p.sub(tc).len()
+            } else {
+                r_ref
+            }
+            let dome_r = scalpta.math.max_f64(
+                if dome_raw > 1e-6 { dome_raw } else { r_ref },
+                1e-4
+            )
+            let angle_rad = scalpta.math.deg_to_rad(params.angle_deg)
+            for vi in 0..out.verts.len() {
+                let v = out.verts[vi]
+                let rho = std.f64.hypot(v.x, v.y)
+                let phi = scalpta.math.min_f64(rho / dome_r, scalpta.math.PI * 0.99)
+                let theta = std.f64.atan2(v.y, v.x) + angle_rad
+                let (sp, cp) = std.f64.sin_cos(phi)
+                let (st, ct) = std.f64.sin_cos(theta)
+                let r_dir = pole.scale(cp).add(u_tan.scale(ct).add(v_tan.scale(st)).scale(sp))
+                let h = v.z - h_ref
+                let origin = tc.add(r_dir.scale(max_r))
+                if surf.raycast(origin, r_dir.neg()) is .Some((_, hit_p, hit_n)) {
+                    let n = if hit_n.dot(r_dir) > 0.05 { hit_n } else { r_dir }
+                    out.verts[vi] = hit_p.add(n.scale(h + params.offset))
+                } else {
+                    let (cp_pt, cn) = surf.closest_point(tc.add(r_dir.scale(dome_r)))
+                    let n = if cn.dot(r_dir) > 0.05 { cn } else { r_dir }
+                    out.verts[vi] = cp_pt.add(n.scale(h + params.offset))
+                }
+            }
+        }
+    }
+
+    ensure_outward_winding(mut out)
+    out
+}
+
+test "map_surface parse errors and basic box mapping" {
+    assert parse_mode("PROJECT")? == .Project
+    assert parse_mode("planar")? == .Project
+    assert parse_mode("cylindrical")? == .Wrap
+    assert parse_mode("spherical")? == .Radial
+    let bad_mode = try parse_mode("bogus")
+    assert bad_mode.is_err()
+    assert parse_anchor("mid")? == .Center
+    assert parse_anchor("max")? == .Top
+    let bad_anchor = try parse_anchor("bogus")
+    assert bad_anchor.is_err()
+    assert parse_dir_name("top")?.dist(scalpta.math.Vec3.unit_z()) < 1e-12
+    assert parse_dir_name("front")?.dist(scalpta.math.Vec3.unit_y().neg()) < 1e-12
+    let bad_dir = try parse_dir_name("nope")
+    assert bad_dir.is_err()
+}
+
+test "map_surface project flat target preserves detail height and orientation" {
+    let target = scalpta.primitives.make_box(10.0, 10.0, 2.0)
+    let detail = scalpta.primitives.make_box(2.0, 2.0, 1.0)
+    let params = MapSurfaceParams.default()
+    let out = map_surface(detail, target, params, 7)?
+    let inv = scalpta.invariants.compute(out)
+    assert inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0
+    let bb = out.aabb()
+    assert scalpta.math.abs_f64(bb.min.z - 1.0) < 1e-9
+    assert scalpta.math.abs_f64(bb.max.z - 2.0) < 1e-9
+    assert scalpta.math.abs_f64(inv.volume - 4.0) < 1e-6
+    for fi in 0..out.faces.len() {
+        assert out.faces[fi].op_id == 7
+    }
+}
+
+test "map_surface upstream project wrap radial via pipe" {
+    let sc = scalpta.scene.Scene.new()
+    let script = """
+_dome = sphere(10, segs=24, rings=14)
+proj_bar = box(4, 1.5, 1.0) | map_surface(_dome, mode="project", dir="top", offset=-0.1, subdivs=2)
+
+_cyl = cyl(8, 20, segs=24)
+wrap_rib = box(10, 1.2, 1.2) | map_surface(_cyl, mode="wrap", axis=z, offset=-0.1, subdivs=2)
+
+rad_fin = box(6, 1.0, 1.0) | map_surface(_dome, mode="radial", dir="top", offset=-0.1, subdivs=2)
+"""
+    let obs = scalpta.lang.eval_script(mut sc, .Pipe, script, .None)?
+    assert obs.ok && obs.parts.len() == 3
+    for part in obs.parts {
+        let inv = part.inv
+        assert inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0 && inv.volume > 0.1
+    }
+}
+
+test "map_surface rejects invalid inputs cleanly" {
+    let bad_scripts = [
+        "t = sphere(5)\np = box(2,2,1) | map_surface(t, mode=\"bogus\")",
+        "t = sphere(5)\np = box(2,2,1) | map_surface(t, anchor=\"bogus\")",
+        "t = sphere(5)\np = box(2,2,1) | map_surface(t, mode=\"wrap\", span=-10)",
+        "t = sphere(5)\np = box(2,2,1) | map_surface(t, mode=\"wrap\", axis=\"q\")",
+        "t = sphere(5)\np = box(2,2,1) | map_surface(t, dir=(0,0,0))",
+        "t = sphere(5)\np = box(2,2,1) | map_surface(t, mode=\"radial\", dir=(0,0,0))",
+        "p = box(2,2,1) | map_surface(123)",
+        "p = box(2,2,1) | map_surface()"
+    ]
+    for script in bad_scripts {
+        let sc = scalpta.scene.Scene.new()
+        let res = try scalpta.lang.eval_script(mut sc, .Pipe, script, .None)
+        assert res.is_err()
+    }
+}
+
+
+test "map_surface modes axes anchors and angles remain watertight" {
+    let detail = scalpta.primitives.make_box(4.0, 1.2, 1.0)
+    let sphere = scalpta.primitives.make_sphere(8.0, 24, 14)
+    let cyl_z = scalpta.primitives.make_cyl(5.0, 14.0, 24, 'z')
+    let cyl_x = scalpta.primitives.make_cyl(5.0, 14.0, 24, 'x')
+    let cyl_y = scalpta.primitives.make_cyl(5.0, 14.0, 24, 'y')
+    let anchors: [SurfaceAnchor; 3] = [.Base, .Center, .Top]
+    for ai in 0..3 {
+        let proj = MapSurfaceParams {
+            mode: .Project
+            dir: scalpta.math.Vec3.unit_z()
+            axis: 'z'
+            offset: -0.1
+            anchor: anchors[ai]
+            angle_deg: 0.0
+            span_deg: 0.0
+            subdivs: 1
+        }
+        let mp = map_surface(detail.clone(), sphere.clone(), proj, 1)?
+        let ip = scalpta.invariants.compute(mp)
+        assert ip.watertight && ip.non_manifold_edges == 0 && ip.boundary_edges == 0 && ip.volume > 0.01
+
+        let cyl = if ai == 0 { cyl_z.clone() } else if ai == 1 { cyl_x.clone() } else { cyl_y.clone() }
+        let axis = if ai == 0 { 'z' } else if ai == 1 { 'x' } else { 'y' }
+        let wrap = MapSurfaceParams {
+            mode: .Wrap
+            dir: scalpta.math.Vec3.unit_z()
+            axis
+            offset: -0.1
+            anchor: anchors[ai]
+            angle_deg: 45.0 * ai.to_f64()
+            span_deg: if ai == 0 { 0.0 } else { 120.0 }
+            subdivs: 1
+        }
+        let mw = map_surface(detail.clone(), cyl, wrap, 2)?
+        let iw = scalpta.invariants.compute(mw)
+        assert iw.watertight && iw.non_manifold_edges == 0 && iw.boundary_edges == 0 && iw.volume > 0.01
+
+        let rad_dir = if ai == 0 {
+            scalpta.math.Vec3.unit_z()
+        } else if ai == 1 {
+            scalpta.math.Vec3.unit_y().neg()
+        } else {
+            scalpta.math.Vec3.unit_x()
+        }
+        let rad = MapSurfaceParams {
+            mode: .Radial
+            dir: rad_dir
+            axis: 'z'
+            offset: -0.1
+            anchor: anchors[ai]
+            angle_deg: 30.0 * ai.to_f64()
+            span_deg: 0.0
+            subdivs: 1
+        }
+        let mr = map_surface(detail.clone(), sphere.clone(), rad, 3)?
+        let ir = scalpta.invariants.compute(mr)
+        assert ir.watertight && ir.non_manifold_edges == 0 && ir.boundary_edges == 0 && ir.volume > 0.01
+    }
+}
+
+test "map_surface randomized kernel sweep" {
+    let built: u64 = 0
+    let strict_ok: u64 = 0
+    for s in 0..36 {
+        let sf = s.to_f64()
+        let mode = match s % 3 {
+            0 => SurfaceMapMode.Project
+            1 => SurfaceMapMode.Wrap
+            _ => SurfaceMapMode.Radial
+        }
+        let r = 6.0 + 14.0 * scalpta.math.rand_unit(sf, 11.0)
+        let h = 12.0 + 20.0 * scalpta.math.rand_unit(sf, 12.0)
+        let target = match (s / 3) % 4 {
+            0 => scalpta.primitives.make_sphere(r, 24, 14)
+            1 => scalpta.primitives.make_cyl(r, h, 24, 'z')
+            2 => scalpta.primitives.make_cone(r, r * 0.55, h, 24)
+            _ => scalpta.primitives.make_torus(r, r * 0.32, 24, 12)
+        }
+        let detail = match (s / 2) % 3 {
+            0 => scalpta.primitives.make_box(2.0 + r * 0.2, 1.0 + r * 0.1, 0.8)
+            1 => scalpta.primitives.make_cyl(1.1, 1.0, 12, 'z')
+            _ => scalpta.primitives.make_text3d("AB", 2.0 + r * 0.1, 0.6)
+        }
+        let dir = match s % 7 {
+            0 => scalpta.math.Vec3.unit_z()
+            1 => scalpta.math.Vec3.unit_z().neg()
+            2 => scalpta.math.Vec3.unit_y().neg()
+            3 => scalpta.math.Vec3.unit_y()
+            4 => scalpta.math.Vec3.unit_x().neg()
+            5 => scalpta.math.Vec3.unit_x()
+            _ => scalpta.math.Vec3.new(1.0, 1.0, 2.0).normalized()
+        }
+        let axis = match s % 3 {
+            0 => 'x'
+            1 => 'y'
+            _ => 'z'
+        }
+        let anchor = match s % 3 {
+            0 => SurfaceAnchor.Base
+            1 => SurfaceAnchor.Center
+            _ => SurfaceAnchor.Top
+        }
+        let subdivs = match s % 3 {
+            0 => 0
+            1 => 2
+            _ => 4
+        }
+        let offset = -0.25 + 0.6 * scalpta.math.rand_unit(sf, 13.0)
+        let angle = -180.0 + 360.0 * scalpta.math.rand_unit(sf, 14.0)
+        let span = if s % 2 == 0 { 0.0 } else { 25.0 + 115.0 * scalpta.math.rand_unit(sf, 15.0) }
+        let params = MapSurfaceParams { mode, dir, axis, offset, anchor, angle_deg: angle, span_deg: span, subdivs }
+        let res = try map_surface(detail, target, params, s)
+        if res is .Ok(out) {
+            built += 1
+            let inv = scalpta.invariants.compute(out)
+            assert inv.nan_verts == 0
+            assert inv.watertight && inv.consistent_winding && inv.non_manifold_edges == 0 && inv.boundary_edges == 0
+            if inv.is_strict_ok() && inv.volume > 0.0 { strict_ok += 1 }
+        } else {
+            assert false
+        }
+    }
+    assert built == 36
+    assert strict_ok >= 30
+}
+
+
+test "map_surface keyword aliases and positional mode" {
+    let sc = scalpta.scene.Scene.new()
+    let script = """
+_t = box(10, 10, 2)
+a = box(2, 2, 1) | map_surface(onto=_t, normal=top, depth=-0.1, anchor=center)
+b = box(2, 2, 1) | map_surface(_t, "planar", offset=0.0, subdivs=1)
+"""
+    let obs = scalpta.lang.eval_script(mut sc, .Pipe, script, .None)?
+    assert obs.ok && obs.parts.len() == 2
+    for part in obs.parts {
+        assert part.inv.watertight && part.inv.volume > 3.9 && part.inv.volume < 4.1
+    }
+}

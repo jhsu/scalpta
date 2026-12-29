@@ -11,27 +11,124 @@ namespace scalpta.mcp
 //   4. export  — Export GLB/GLTF/STL/OBJ/3MF/PLY/OFF/STEP/USDA/DXF/SVG/PNG (and inline PNG)
 
 pub struct McpServer {
+    pub companion: str = ""
+    pub log_path: Option<str> = .None
+    pub log_failed: bool = false
+    pub warned: bool = false
+    pub sequence: u64 = 0
+    pub last_failure: Option<str> = .None
     pub scene: scalpta.scene.Scene
     pub roots: Vec<str>
+    pub checkpoint_order: Vec<str>
 }
 
 pub fn McpServer.new(move roots: Vec<str>) -> McpServer {
     McpServer {
         scene: scalpta.scene.Scene.new()
         roots
+        checkpoint_order: []
     }
 }
 
-priv fn check_path_allowed(roots: Vec<str>, path: str) -> Option<str> {
-    if roots.is_empty() { return .None }
-    let norm = std.path.normalize(path)
-    for r in roots {
-        let nr = std.path.normalize(r)
-        if norm == nr || norm.starts_with("$nr/") {
-            return .None
+priv struct McpError {
+    pub message: str
+}
+
+priv struct ExportOptions {
+    pub part: Option<str>
+    pub is_scene: bool
+    pub size: u64
+    pub view: str
+    pub mode: scalpta.render.RenderMode
+    pub inline: bool
+}
+
+priv struct ExportStep {
+    pub message: str
+    pub image: Option<Vec<u8>>
+}
+
+priv struct ToolResult {
+    pub is_error: bool
+    pub text: str
+    pub images: Vec<Vec<u8>>
+}
+
+priv struct PromptDef {
+    pub name: str
+    pub description: str
+    pub argument: str
+    pub argument_description: str
+    pub fallback: str
+    pub before: str
+    pub after: str
+}
+
+priv fn ok_result(text: str, images: Vec<Vec<u8>>) -> ToolResult {
+    ToolResult { is_error: false, text: text.clone(), images: images.clone() }
+}
+
+priv fn err_result(text: str) -> ToolResult {
+    ToolResult { is_error: true, text: text.clone(), images: [] }
+}
+
+priv fn arg_error(msg: str) -> McpError {
+    McpError { message: msg.clone() }
+}
+
+pub fn rooted_path(roots: Vec<str>, path: str) -> str needs { std.sys.Fs } {
+    if roots.is_empty() {
+        return path.clone()
+    }
+    let base: str = if std.path.OsPath.from_str(path).is_absolute() {
+        return path.clone()
+    } else {
+        let cwd = std.path.resolve(".") ?? "."
+        let inside: Option<str> = .None
+        for root in roots {
+            if scalpta.scene.within_root(root, cwd) {
+                inside = .Some(cwd.clone())
+                break
+            }
+        }
+        if inside is .Some(_) {
+            cwd.clone()
+        } else {
+            std.path.resolve(roots[0]) ?? std.path.normalize(roots[0])
         }
     }
-    .Some("path '$path' is outside allowed --root directories")
+    if path == "." {
+        return base
+    }
+    std.path.join(base, path)
+}
+
+pub fn check_path_allowed(roots: Vec<str>, path: str) -> Option<str> needs { std.sys.Fs } {
+    if roots.is_empty() { return .None }
+    let candidate = rooted_path(roots, path)
+    // Resolve the written path (including symlink components and dangling links)
+    // before accepting it, so ../segments after a symlink cannot escape a root.
+    let resolved = std.path.resolve(candidate) catch {
+        _ => std.path.normalize(candidate)
+    }
+    for root in roots {
+        let rr = std.path.resolve(root) catch {
+            _ => std.path.normalize(root)
+        }
+        if resolved == rr { return .None }
+        if rr == "/" && resolved.starts_with("/") { return .None }
+        if resolved.starts_with("${rr}/") { return .None }
+    }
+    .Some("path '${path}' is outside the allowed --root directories (outside allowed --root)")
+}
+
+priv fn check_out_paths(roots: Vec<str>, paths: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    for p in paths {
+        if check_path_allowed(roots, p) is .Some(err) {
+            return .Some(err)
+        }
+    }
+    .None
 }
 
 priv fn json_rpc_ok(id_raw: str, result_json: str) -> str {
@@ -42,44 +139,761 @@ priv fn json_rpc_err(id_raw: str, code: i64, message: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":$code,\"message\":${scalpta.scene.json_escape(message)}}}\n"
 }
 
-priv fn tools_list_json() -> str {
-    let eval_desc = scalpta.scene.json_escape("Execute transactional Scalpta-Pipe code; auto-rolls back on error or strict invariant violation. Optionally export paths in out=[].")
-    let insp_desc = scalpta.scene.json_escape("Inspect scene/part invariants and features, run craftsmanship lint (lint=true), or read a progressive spec topic (patterns|deform|curves|uv|remesh|scene|stdlib).")
-    let tx_desc = scalpta.scene.json_escape("Transactional snapshot control: action=checkpoint|rollback|undo|reset.")
-    let exp_desc = scalpta.scene.json_escape("Export part or full scene (scene=true) to .glb/.gltf/.stl/.obj/.3mf/.ply/.off/.step/.usda/.dxf/.svg/.png (with optional inline PNG).")
+priv fn json_quote(s: str) -> str {
+    scalpta.scene.json_escape(s)
+}
+
+priv fn contains_str(xs: Vec<str>, want: str) -> bool {
+    let i: u64 = 0
+    while i < xs.len() {
+        if xs[i] == want { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn strip_err_prefix(s: str) -> str {
+    if s.starts_with("ERR: ") { s[5..].clone() } else { s.clone() }
+}
+
+priv fn opt_raw_str(args: Option<std.json.DocNode>, key: str) -> Option<str> fails { McpError } {
+    if args is .Some(a) && a.is_object() {
+        if a.get(key) is .Some(v) && !v.is_null() {
+            if v.as_str() is .Some(s) {
+                return .Some(s.clone())
+            }
+            fail McpError { message: "ERR: '${key}' must be a string, got ${v.encode()}" }
+        }
+    }
+    .None
+}
+
+priv fn opt_nonempty_str(args: Option<std.json.DocNode>, key: str) -> Option<str> fails { McpError } {
+    if args is .Some(a) && a.is_object() {
+        if a.get(key) is .Some(v) && !v.is_null() {
+            if v.as_str() is .Some(s) {
+                let t = s.trim()
+                if !t.is_empty() { return .Some(t.clone()) }
+                return .None
+            }
+            fail McpError { message: "ERR: '${key}' must be a string, got ${v.encode()}" }
+        }
+    }
+    .None
+}
+
+priv fn opt_bool(args: Option<std.json.DocNode>, key: str, fallback: bool) -> bool fails { McpError } {
+    if args is .Some(a) && a.is_object() {
+        if a.get(key) is .Some(v) && !v.is_null() {
+            if v.as_bool() is .Some(b) { return b }
+            fail McpError { message: "ERR: '${key}' must be a boolean, got ${v.encode()}" }
+        }
+    }
+    fallback
+}
+
+priv fn canonical_view(low: str) -> Option<str> {
+    match low {
+        "quad" | "all" => .Some("quad")
+        "front" | "f" => .Some("front")
+        "back" | "b" => .Some("back")
+        "right" | "r" => .Some("right")
+        "left" | "l" => .Some("left")
+        "top" | "t" => .Some("top")
+        "iso" | "hero" => .Some("iso")
+        _ => .None
+    }
+}
+
+priv fn parse_mode_strict(s: str) -> scalpta.render.RenderMode fails { McpError } {
+    let low = scalpta.units.to_ascii_lower(s.trim())
+    match low {
+        "shaded" | "default" | "studio" => .Shaded
+        "section" | "cutaway" | "cross" => .Section
+        "wire" | "wireframe" | "clay" => .Wire
+        "scale" | "ruler" | "dim" | "dimensioned" => .Scale
+        _ => fail McpError { message: "ERR: unknown render mode '${low}' (expected shaded|section|wire|scale)" }
+    }
+}
+
+priv fn collect_eval_out_paths(args: Option<std.json.DocNode>) -> Vec<str> fails { McpError } {
+    let out: Vec<str> = []
+    if args is .Some(a) && a.is_object() {
+        if a.get("out") is .Some(v) && !v.is_null() {
+            if v.is_str() {
+                if v.as_str() is .Some(s) {
+                    let t = s.trim()
+                    if t.is_empty() {
+                        fail McpError { message: "ERR: 'out' path must be non-empty" }
+                    }
+                    out.push(t.clone())
+                    return out
+                }
+            }
+            if v.is_array() {
+                let i: u64 = 0
+                let n = v.len()
+                while i < n {
+                    if v.at(i) is .Some(item) {
+                        if item.as_str() is .Some(s) {
+                            let t = s.trim()
+                            if t.is_empty() {
+                                fail McpError { message: "ERR: every entry in 'out' must be a non-empty string" }
+                            }
+                            if !contains_str(out, t) {
+                                out.push(t.clone())
+                            }
+                        } else {
+                            fail McpError { message: "ERR: every entry in 'out' must be a non-empty string" }
+                        }
+                    } else {
+                        fail McpError { message: "ERR: every entry in 'out' must be a non-empty string" }
+                    }
+                    i += 1
+                }
+                return out
+            }
+            fail McpError { message: "ERR: 'out' must be a path string or array of path strings" }
+        }
+    }
+    out
+}
+
+priv fn collect_export_paths(args: Option<std.json.DocNode>) -> Vec<str> fails { McpError } {
+    let out: Vec<str> = []
+    if args is .Some(a) && a.is_object() {
+        if a.get("path") is .Some(p) {
+            if p.as_str() is .Some(s) {
+                let t = s.trim()
+                if t.is_empty() {
+                    fail McpError { message: "ERR: 'path' must be a non-empty string" }
+                }
+                out.push(t.clone())
+            } else {
+                fail McpError { message: "ERR: 'path' must be a non-empty string" }
+            }
+        }
+        if a.get("paths") is .Some(arr) {
+            if arr.is_array() {
+                let i: u64 = 0
+                let n = arr.len()
+                while i < n {
+                    if arr.at(i) is .Some(item) {
+                        if item.as_str() is .Some(s) {
+                            let t = s.trim()
+                            if t.is_empty() {
+                                fail McpError { message: "ERR: every entry in 'paths' must be a non-empty string" }
+                            }
+                            if !contains_str(out, t) {
+                                out.push(t.clone())
+                            }
+                        } else {
+                            fail McpError { message: "ERR: every entry in 'paths' must be a non-empty string" }
+                        }
+                    } else {
+                        fail McpError { message: "ERR: every entry in 'paths' must be a non-empty string" }
+                    }
+                    i += 1
+                }
+            } else {
+                fail McpError { message: "ERR: 'paths' must be an array of non-empty strings" }
+            }
+        }
+    }
+    if out.is_empty() {
+        fail McpError { message: "ERR: missing 'path' or non-empty 'paths'" }
+    }
+    out
+}
+
+priv fn parse_export_options(args: Option<std.json.DocNode>, paths: Vec<str>) -> ExportOptions fails { McpError } {
+    let part_opt = opt_nonempty_str(args, "part")?
+    let is_scene = opt_bool(args, "scene", false)?
+    let inline = opt_bool(args, "inline", true)?
+    if paths.len() > 0 && part_opt is .Some(_) && is_scene {
+        fail McpError { message: "ERR: Choose 'part' or 'scene=true' for export, not both" }
+    }
+
+    let size_f: f64 = 512.0
+    let size_repr: str = "512"
+    if args is .Some(a) && a.is_object() {
+        if a.get("size") is .Some(v) && !v.is_null() {
+            if v.as_f64() is .Some(n) {
+                if n.is_finite() && std.f64.fract(n) == 0.0 {
+                    size_f = n
+                    size_repr = v.encode()
+                } else {
+                    fail McpError { message: "ERR: 'size' must be an integer, got ${v.encode()}" }
+                }
+            } else {
+                fail McpError { message: "ERR: 'size' must be an integer, got ${v.encode()}" }
+            }
+        }
+    }
+
+    let view_arg = opt_raw_str(args, "view")?
+    let view_raw: str = if view_arg is .Some(s) { s } else { "quad" }
+    let view_trim = view_raw.trim()
+    let view_low = scalpta.units.to_ascii_lower(view_trim)
+
+    let mode_arg = opt_raw_str(args, "mode")?
+    let mode_raw: str = if mode_arg is .Some(s) { s } else { "shaded" }
+    let mode = parse_mode_strict(mode_raw)?
+
+    let has_preview = false
+    let has_jpeg = false
+    for p in paths {
+        let fmt = scalpta.convert.infer_format(p)
+        if fmt == "png" {
+            has_preview = true
+        } else if fmt == "jpg" || fmt == "jpeg" {
+            has_jpeg = true
+        }
+    }
+    if has_jpeg {
+        fail McpError { message: "ERR: JPEG previews require a native build with --features jpeg (Scalpta supports .png only)" }
+    }
+
+    let view_final: str = view_trim.clone()
+    if has_preview {
+        if !(size_f >= 0.0 && size_f <= 4294967295.0) {
+            fail McpError { message: "ERR: 'size' must be a non-negative 32-bit integer, got ${size_repr}" }
+        }
+        if canonical_view(view_low) is .Some(v) {
+            view_final = v
+        } else {
+            fail McpError { message: "ERR: 'view' must name a preview angle: quad, front, back, right, left, top, or iso" }
+        }
+    }
+
+    ExportOptions {
+        part: part_opt
+        is_scene
+        size: size_f.to_u64()
+        view: view_final
+        mode
+        inline
+    }
+}
+
+priv fn resolve_part_mesh(sc: scalpta.scene.Scene, name: str) -> Option<scalpta.mesh.PolyMesh> {
+    if sc.parts.get_view(name) is .Some(m) {
+        return .Some(m.to_owned())
+    }
+    let found: Option<scalpta.mesh.PolyMesh> = .None
+    sc.instances.for_each { _set_name, set =>
+        if found.is_none() {
+            let j: u64 = 0
+            while j < set.members.len() {
+                let member = set.members[j]
+                if member.name == name {
+                    found = .Some(member.trs.transform_mesh(set.proto))
+                    break
+                }
+                j += 1
+            }
+        }
+    }
+    found
+}
+
+priv fn write_export_target(
+    sc: scalpta.scene.Scene
+    roots: Vec<str>
+    path: str
+    opts: ExportOptions
+) -> ExportStep needs { std.sys.Fs } fails { scalpta.convert.ConvertError } {
+    if check_path_allowed(roots, path) is .Some(err) {
+        fail scalpta.convert.ConvertError { message: err }
+    }
+
+    let destination = rooted_path(roots, path)
+    let (names, meshes): (Vec<str>, Vec<scalpta.mesh.PolyMesh>) = if opts.is_scene {
+        sc.export_parts()
+    } else if opts.part is .Some(pname) {
+        if resolve_part_mesh(sc, pname) is .Some(m) {
+            ([pname.clone()], [m])
+        } else {
+            fail scalpta.convert.ConvertError { message: "unknown part '${pname}'" }
+        }
+    } else if sc.parts.len() == 0 {
+        let (all_n, all_m) = sc.export_parts()
+        if all_n.len() > 0 {
+            let idx = all_n.len() - 1
+            ([all_n[idx].clone()], [all_m[idx].clone()])
+        } else {
+            let (nm, m) = sc.target_part() catch {
+                e => fail scalpta.convert.ConvertError { message: e.message }
+            }
+            ([nm], [m])
+        }
+    } else {
+        let (nm, m) = sc.target_part() catch {
+            e => fail scalpta.convert.ConvertError { message: e.message }
+        }
+        ([nm], [m])
+    }
+    if meshes.is_empty() {
+        fail scalpta.convert.ConvertError { message: "scene has no parts to export" }
+    }
+
+    let fmt = scalpta.convert.infer_format(path)
+    let bytes = if fmt == "png" {
+        scalpta.render.render_png_bytes(
+            meshes
+            scalpta.render.PreviewOptions { size: opts.size, view: opts.view.clone(), mode: opts.mode }
+        )
+    } else {
+        let copts = scalpta.convert.ConvertOptions {
+            pivot: sc.pivot_default
+            smooth_deg: sc.smooth_default
+            render_size: opts.size
+            render_view: opts.view.clone()
+        }
+        scalpta.convert.export_by_format(fmt, names, meshes, sc.unit, copts)?
+    }
+
+    let image: Option<Vec<u8>> = if fmt == "png" && opts.inline { .Some(bytes.clone()) } else { .None }
+
+    if (try std.path.parent(destination)) is .Ok(parent) {
+        if !parent.is_empty() && parent != "." {
+            let _ = try std.sys.Fs.make_dir_all(parent)
+        }
+    }
+    std.sys.Fs.write(destination, bytes) catch {
+        e => fail scalpta.convert.ConvertError { message: "failed to write '$path': ${e.path}" }
+    }
+
+    let message: str = if fmt == "png" {
+        let side = if opts.size < 64 { 64 } else if opts.size > 2048 { 2048 } else { opts.size }
+        let scope = if opts.is_scene { "scene " } else { "" }
+        let mode_tag = match opts.mode {
+            .Shaded => ""
+            .Section => " [section]"
+            .Wire => " [wire]"
+            .Scale => " [scale]"
+        }
+        let parts = if opts.is_scene { " (parts=${names.len()})" } else { "" }
+        "OK rendered ${side}x${side} ${scope}${opts.view}${mode_tag} preview '$path'${parts}"
+    } else if fmt == "svg" {
+        if opts.is_scene {
+            "OK drew scene engineering blueprint '$path' (parts=${names.len()})"
+        } else {
+            "OK drew engineering blueprint '$path'"
+        }
+    } else if opts.is_scene {
+        "OK exported multi-node scene '$path' (${bytes.len()} bytes, parts=${names.len()})"
+    } else {
+        let inv = scalpta.invariants.compute(meshes[0])
+        let wt = if inv.watertight { "ok" } else { "BAD" }
+        "OK exported '$path' V=${inv.verts} F=${inv.faces} WT=${wt} NM=${inv.non_manifold_edges} vol=${scalpta.math.fmt_volume(inv.volume)}"
+    }
+    ExportStep { message, image }
+}
+
+priv fn export_paths(
+    srv: McpServer
+    paths: Vec<str>
+    opts: ExportOptions
+    mut lines: Vec<str>
+    after_eval: bool
+) -> ToolResult needs { std.sys.Fs } {
+    let images: Vec<Vec<u8>> = []
+    for p in paths {
+        let step = write_export_target(srv.scene, srv.roots, p, opts) catch {
+            e => {
+                let detail = strip_err_prefix(e.message)
+                let context = if after_eval {
+                    " after eval succeeded (scene at r${srv.scene.op_counter})"
+                } else {
+                    ""
+                }
+                lines.push("ERR: export '${p}' failed${context}: ${detail}")
+                return ToolResult { is_error: true, text: std.text.join(lines, "\n"), images: [] }
+            }
+        }
+        lines.push(step.message)
+        if opts.inline && step.image is .Some(img) {
+            images.push(img)
+        }
+    }
+
+    if !opts.is_scene && opts.part is .None {
+        let (part_names, _part_meshes) = srv.scene.all_parts()
+        let part_count = part_names.len()
+        let inst_names: Vec<str> = []
+        let inst_count: u64 = 0
+        srv.scene.instances.for_each { _set_name, set =>
+            let j: u64 = 0
+            while j < set.members.len() {
+                inst_names.push(set.members[j].name.clone())
+                inst_count += 1
+                j += 1
+            }
+        }
+        let all_names: Vec<str> = []
+        let ai: u64 = 0
+        while ai < part_count {
+            all_names.push(part_names[ai].clone())
+            ai += 1
+        }
+        let ii: u64 = 0
+        while ii < inst_names.len() {
+            all_names.push(inst_names[ii].clone())
+            ii += 1
+        }
+        let last_opt: Option<str> = .None
+        if srv.scene.last_modified is .Some(lm) && part_count > 0 {
+            if contains_str(part_names, lm) {
+                last_opt = .Some(lm.clone())
+            }
+        }
+        if last_opt.is_none() && part_count > 0 {
+            last_opt = .Some(part_names[part_count - 1].clone())
+        }
+        if last_opt.is_none() && inst_count > 0 {
+            last_opt = .Some(inst_names[inst_names.len() - 1].clone())
+        }
+        if last_opt is .Some(last_name) {
+            let omitted: Vec<str> = []
+            let total_omitted: u64 = 0
+            let i: u64 = 0
+            while i < all_names.len() {
+                let nm = all_names[i].clone()
+                if nm != last_name {
+                    total_omitted += 1
+                    if omitted.len() < 6 {
+                        omitted.push(nm)
+                    }
+                }
+                i += 1
+            }
+            if total_omitted > 0 {
+                let joined = std.text.join(omitted.clone(), ", ")
+                let shown = if total_omitted > omitted.len() {
+                    "${joined}, ... (+${total_omitted - omitted.len()} more)"
+                } else {
+                    joined
+                }
+                let inst_part = if inst_count > 0 {
+                    ", instances=${inst_count}"
+                } else {
+                    ""
+                }
+                lines.push("NOTE: exported last part '${last_name}' only (parts=${part_count}${inst_part}); pass scene=true for all parts [omitted: ${shown}]")
+            }
+        }
+    }
+
+    ToolResult {
+        is_error: false
+        text: std.text.join(lines, "\n")
+        images: if opts.inline { images } else { [] }
+    }
+}
+
+priv fn spec_topic_for_inspect(topic: str) -> Option<str> {
+    let low = scalpta.units.to_ascii_lower(topic.trim())
+    if low == "normals" {
+        return .Some("""
+Scalpta-Pipe // Smooth Normals & Tangents:
+  smooth(angle=35)   flat()   unwrap()   pivot("origin"|"center"|"base"|(x,y,z))
+  decimate(ratio=0.5)
+  smooth(angle=35) controls auto-smooth shading of hard edges; flat() disables smoothing.
+""")
+    }
+    if scalpta.spec.spec_topic(topic) is .Some(t) { return .Some(t) }
+    if low == "limits" {
+        return .Some("""
+Scalpta-Pipe // Script, Geometry & Import Limits:
+ - Statements per eval: bounded per script; split long scripts across eval calls.
+ - Faces per part: bounded; split repeated patterns across parts or keep helpers local.
+ - Lists and boolean batches have practical size limits; prefer at()/radial()/array() for moderate repetition.
+ - MCP transport frames and request bodies are bounded; batch large files with export paths one call at a time.
+ - Prefer strict=true so invalid solids roll back before any export writes.
+""")
+    }
+    .None
+}
+
+priv fn vertex_key(x: f64, y: f64, z: f64, eps: f64) -> (i64, i64, i64) {
+    (
+        std.f64.round(x / eps).to_i64(),
+        std.f64.round(y / eps).to_i64(),
+        std.f64.round(z / eps).to_i64()
+    )
+}
+
+priv fn symmetric_about_axis(
+    keys: Set<(i64, i64, i64)>
+    m: scalpta.mesh.PolyMesh
+    center: scalpta.math.Vec3
+    axis: u64
+    eps: f64
+) -> bool {
+    let i: u64 = 0
+    while i < m.verts.len() {
+        let v = m.verts[i]
+        let rx = if axis == 0 { 2.0 * center.x - v.x } else { v.x }
+        let ry = if axis == 1 { 2.0 * center.y - v.y } else { v.y }
+        let rz = if axis == 2 { 2.0 * center.z - v.z } else { v.z }
+        if !keys.contains(vertex_key(rx, ry, rz, eps)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn symmetry_label(m: scalpta.mesh.PolyMesh, inv: scalpta.invariants.MeshInvariants) -> str {
+    if m.verts.is_empty() { return "none" }
+    let eps = scalpta.math.max_f64(1e-5, inv.bbox_min.sub(inv.bbox_max).len() * 1e-4)
+    let keys: Set<(i64, i64, i64)> = Set.new()
+    for v in m.verts {
+        let _ = keys.insert(vertex_key(v.x, v.y, v.z, eps))
+    }
+    let center = inv.bbox_min.add(inv.bbox_max).scale(0.5)
+    let out = std.bytes.Bytes.new()
+    if symmetric_about_axis(keys, m, center, 0, eps) { out.push_byte('X') }
+    if symmetric_about_axis(keys, m, center, 1, eps) { out.push_byte('Y') }
+    if symmetric_about_axis(keys, m, center, 2, eps) { out.push_byte('Z') }
+    if out.is_empty() { "none" } else { out.to_str() ?? "none" }
+}
+
+priv fn record_checkpoint(mut srv: McpServer, tag: str) {
+    let next: Vec<str> = []
+    let i: u64 = 0
+    while i < srv.checkpoint_order.len() {
+        let t = srv.checkpoint_order[i].clone()
+        if t != tag {
+            next.push(t)
+        }
+        i += 1
+    }
+    next.push(tag.clone())
+    srv.checkpoint_order = next
+}
+
+priv fn sync_checkpoints(mut srv: McpServer) {
+    let keys: Vec<str> = []
+    let kv = srv.scene.checkpoints.keys_view()
+    let i: u64 = 0
+    while i < kv.len() {
+        keys.push(kv[i].clone())
+        i += 1
+    }
+    let j: u64 = 0
+    while j < keys.len() {
+        let k = keys[j].clone()
+        if !contains_str(srv.checkpoint_order, k) {
+            srv.checkpoint_order.push(k)
+        }
+        j += 1
+    }
+}
+
+priv fn latest_checkpoint_tag(srv: McpServer) -> Option<str> {
+    if srv.scene.checkpoints.len() == 0 { return .None }
+    let i: u64 = srv.checkpoint_order.len()
+    while i > 0 {
+        i -= 1
+        let cand = srv.checkpoint_order[i].clone()
+        if srv.scene.checkpoints.contains(cand.clone()) {
+            return .Some(cand)
+        }
+    }
+    let keys = srv.scene.checkpoints.keys_view()
+    if keys.len() > 0 {
+        return .Some(keys[keys.len() - 1].clone())
+    }
+    .None
+}
+
+priv fn prompt_def(name: str) -> Option<PromptDef> {
+    match name {
+        "print-ready-part" => .Some(PromptDef {
+            name: "print-ready-part"
+            description: "Model a part in millimetres, prove it is printable, and write a preview and a 3MF file."
+            argument: "part"
+            argument_description: "Part to prepare; the whole scene if omitted."
+            fallback: "the whole scene"
+            before: "Get "
+            after: " ready for 3D printing with Scalpta. Begin the script with units(\"mm\") and send it to eval with strict=true, so a broken solid is rolled back. Next call inspect with part set to each part's name: the solid must be closed (WT=ok NM=0 B=0), its bbox should start at z=0 so that it rests on the print bed, and wall_min and wall_p01 should be at least 1.2 mm, or the minimum the user gave for their printer. Call inspect with lint=true for loose shells and other faults, correct them with eval, and measure again. Once everything passes, call export once with paths=[\"preview.png\", \"print.3mf\"], plus part for a single part or scene=true for all parts. Look at the preview, then report the size, the thinnest wall and the files written."
+        })
+        "visual-review" => .Some(PromptDef {
+            name: "visual-review"
+            description: "Judge the shape and proportions of a part from its measurements, several views and a section."
+            argument: "part"
+            argument_description: "Part to review; the whole scene if omitted."
+            fallback: "the whole scene"
+            before: "Review how "
+            after: " looks before it is exported from Scalpta. Start with the numbers: call inspect with part set to the part's name for size, symmetry and walls (no arguments for the whole scene), then inspect with lint=true for its findings. Then look at it: call export with a .png path and view=\"quad\", again with view=\"iso\" and size=1024, and once more with mode=\"section\" to see the inside; add part for a single part or scene=true for all parts. Compare the pictures with what was asked for: outline, proportions, edge softness, how details sit on the surface, and hollow or solid areas. Name the most visible problem first, change only the lines that cause it with eval, and render the same views again. Export the final model only when both the numbers and the pictures are right."
+        })
+        "assembly-check" => .Some(PromptDef {
+            name: "assembly-check"
+            description: "Check that the parts of a scene rest, touch and clear each other as intended, then export it."
+            argument: "parts"
+            argument_description: "Parts to check, separated by commas; every part in the scene if omitted."
+            fallback: "every part in the scene"
+            before: "Check the fit of "
+            after: " in Scalpta. Call inspect without arguments to list the parts with their positions, and inspect with topic=\"scene\" for the assert syntax. Decide for each pair whether it should touch, be joined or keep a gap. Call inspect with lint=true and compare its contacts line and findings with that plan: look for floating parts, overlaps and gaps too small to be meant. State the plan as checks in an eval call, using assert with grounded(part) for what stands on the floor, connected() when all parts must hang together, connected(part) for a part that must be one piece, and clearance(a, b) compared with the gap you want, or with 0.001 for parts that touch. Move or resize the parts that fail and repeat until all checks pass. Finish with export using scene=true and paths=[\"assembly.png\", \"assembly.glb\"], confirm in the picture that no part is missing, and list any contact you left on purpose."
+        })
+        _ => .None
+    }
+}
+
+priv fn prompts_list_json() -> str {
+    let names: Vec<str> = ["print-ready-part", "visual-review", "assembly-check"]
     let b = std.bytes.Bytes.new()
-    b.push_str("{\"tools\":[")
-    b.push_str("{\"name\":\"eval\",\"description\":$eval_desc,\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"},\"strict\":{\"type\":\"boolean\",\"default\":true},\"dialect\":{\"type\":\"string\",\"default\":\"pipe\"},\"unit\":{\"type\":\"string\"},\"out\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"scene\":{\"type\":\"boolean\",\"default\":false},\"view\":{\"type\":\"string\",\"default\":\"quad\"},\"size\":{\"type\":\"integer\",\"default\":512}},\"required\":[\"code\"]}},")
-    b.push_str("{\"name\":\"inspect\",\"description\":$insp_desc,\"inputSchema\":{\"type\":\"object\",\"properties\":{\"part\":{\"type\":\"string\"},\"topic\":{\"type\":\"string\"},\"lint\":{\"type\":\"boolean\",\"default\":false},\"profile\":{\"type\":\"string\",\"default\":\"general\"}}}},")
-    b.push_str("{\"name\":\"tx\",\"description\":$tx_desc,\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"checkpoint\",\"rollback\",\"undo\",\"reset\"]},\"tag\":{\"type\":\"string\"}},\"required\":[\"action\"]}},")
-    b.push_str("{\"name\":\"export\",\"description\":$exp_desc,\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"part\":{\"type\":\"string\"},\"scene\":{\"type\":\"boolean\",\"default\":false},\"size\":{\"type\":\"integer\",\"default\":512},\"view\":{\"type\":\"string\",\"default\":\"quad\"},\"mode\":{\"type\":\"string\",\"default\":\"shaded\"},\"inline\":{\"type\":\"boolean\",\"default\":false}}}}")
+    b.push_str("{\"prompts\":[")
+    let i: u64 = 0
+    while i < names.len() {
+        let .Some(def) = prompt_def(names[i]) else { i += 1; continue }
+        if i > 0 { b.push_byte(',') }
+        b.push_str("{\"name\":${json_quote(def.name)},\"description\":${json_quote(def.description)},\"arguments\":[{\"name\":${json_quote(def.argument)},\"description\":${json_quote(def.argument_description)},\"required\":false}]}")
+        i += 1
+    }
     b.push_str("]}")
     b.to_str() ?? "{}"
+}
+
+priv fn prompt_get_result(params_opt: Option<std.json.DocNode>) -> Option<str> {
+    if params_opt is .Some(p) && p.is_object() {
+        if p.get("name") is .Some(n) && n.as_str() is .Some(name_s) {
+            let name = name_s.clone()
+            if prompt_def(name) is .Some(def) {
+                let target = def.fallback.clone()
+                if p.get("arguments") is .Some(argdoc) && argdoc.is_object() {
+                    if argdoc.get(def.argument) is .Some(v) && v.as_str() is .Some(s) {
+                        let t = s.trim()
+                        if !t.is_empty() { target = t.clone() }
+                    }
+                }
+                let text = "${def.before}${target}${def.after}"
+                return .Some("{\"description\":${json_quote(def.description)},\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":${json_quote(text)}}}]}")
+            }
+        }
+    }
+    .None
 }
 
 priv fn resources_list_json() -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("{\"resources\":[")
-    b.push_str("{\"uri\":\"scalpta://spec\",\"name\":\"Scalpta-Pipe specification\",\"mimeType\":\"text/plain\"},")
-    b.push_str("{\"uri\":\"scalpta://spec/patterns\",\"name\":\"Scalpta topic: patterns\",\"mimeType\":\"text/plain\"},")
-    b.push_str("{\"uri\":\"scalpta://spec/deform\",\"name\":\"Scalpta topic: deform\",\"mimeType\":\"text/plain\"},")
-    b.push_str("{\"uri\":\"scalpta://spec/curves\",\"name\":\"Scalpta topic: curves\",\"mimeType\":\"text/plain\"},")
-    b.push_str("{\"uri\":\"scalpta://spec/uv\",\"name\":\"Scalpta topic: uv\",\"mimeType\":\"text/plain\"},")
-    b.push_str("{\"uri\":\"scalpta://spec/remesh\",\"name\":\"Scalpta topic: remesh\",\"mimeType\":\"text/plain\"},")
-    b.push_str("{\"uri\":\"scalpta://spec/scene\",\"name\":\"Scalpta topic: scene\",\"mimeType\":\"text/plain\"},")
-    b.push_str("{\"uri\":\"scalpta://spec/stdlib\",\"name\":\"Scalpta topic: stdlib\",\"mimeType\":\"text/plain\"}")
+    b.push_str("{\"uri\":\"scalpta://spec\",\"name\":\"Scalpta-Pipe specification\",\"description\":\"Short specification of the modeling language.\",\"mimeType\":\"text/plain\"},")
+    b.push_str("{\"uri\":\"scalpta://spec/patterns\",\"name\":\"Modeling patterns\",\"description\":\"Ways to build detailed props from several parts.\",\"mimeType\":\"text/plain\"},")
+    b.push_str("{\"uri\":\"scalpta://spec/deform\",\"name\":\"Deforming and blending\",\"description\":\"Hollowing, bending, surface mapping and smooth blends.\",\"mimeType\":\"text/plain\"},")
+    b.push_str("{\"uri\":\"scalpta://spec/curves\",\"name\":\"Sketches and curves\",\"description\":\"2D profiles, splines, extrusions and sweeps.\",\"mimeType\":\"text/plain\"},")
+    b.push_str("{\"uri\":\"scalpta://spec/uv\",\"name\":\"UVs and vertex colors\",\"description\":\"Unwrapping, tangents, vertex colors and decimation.\",\"mimeType\":\"text/plain\"},")
+    b.push_str("{\"uri\":\"scalpta://spec/normals\",\"name\":\"Normals and shading\",\"description\":\"Smooth and flat shading, normals and tangents.\",\"mimeType\":\"text/plain\"},")
+    b.push_str("{\"uri\":\"scalpta://spec/remesh\",\"name\":\"Repair and import\",\"description\":\"Mesh repair, remeshing, plane cuts and file import.\",\"mimeType\":\"text/plain\"},")
+    b.push_str("{\"uri\":\"scalpta://spec/scene\",\"name\":\"Scenes and assertions\",\"description\":\"Groups, instances and checks between parts.\",\"mimeType\":\"text/plain\"}")
     b.push_str("]}")
     b.to_str() ?? "{}"
 }
 
-priv fn prompts_list_json() -> str {
+priv fn resource_topic_text(topic: str) -> Option<str> {
+    match topic {
+        "patterns" | "deform" | "curves" | "uv" | "normals" | "remesh" | "scene" | "stdlib" => scalpta.spec.spec_topic(topic),
+        _ => .None
+    }
+}
+
+priv fn resource_text(uri: str) -> Option<str> {
+    if uri == "scalpta://spec" || uri == "sculta://spec" {
+        return .Some(scalpta.spec.spec_pipe())
+    }
+    if uri.starts_with("scalpta://spec/") {
+        return resource_topic_text(uri[15..].clone())
+    }
+    if uri.starts_with("sculta://spec/") {
+        return resource_topic_text(uri[14..].clone())
+    }
+    .None
+}
+
+priv fn resource_names_list() -> str {
+    "scalpta://spec, scalpta://spec/patterns, scalpta://spec/deform, scalpta://spec/curves, scalpta://spec/uv, scalpta://spec/normals, scalpta://spec/remesh, scalpta://spec/scene"
+}
+
+priv fn tools_list_json() -> str {
+    let eval_desc = json_quote("Run Scalpta-Pipe (strict=true auto-rolls back; auto-lints; out[] exports; inline=false skips .png embed). Also supports dialect=\"compact\" and unit overrides.")
+    let insp_desc = json_quote("Scene invariants, single-part features, full lint/contacts, or topic spec.")
+    let tx_desc = json_quote("CoW snapshot (eval strict=true auto-rolls back errors).")
+    let exp_desc = json_quote("Export .glb/.gltf/.stl/.obj/.3mf/.ply/.off/.step/.usda/.dxf/.svg/.png (inline=false skips image embed).")
+    let out_desc = json_quote("Export/render paths (.png return inline).")
+    let scene_desc = json_quote("All parts.")
+    let preview_desc = json_quote("Preview px.")
+    let view_desc = json_quote("quad|front|back|right|left|top|iso")
+    let topic_desc = json_quote("Spec topic.")
+
     let b = std.bytes.Bytes.new()
-    b.push_str("{\"prompts\":[")
-    b.push_str("{\"name\":\"print-ready-part\",\"description\":\"Design and verify a watertight 3D-printable part in mm with .3mf/.png output.\"},")
-    b.push_str("{\"name\":\"visual-review\",\"description\":\"Inspect invariants and render quad/section diagnostic previews.\"},")
-    b.push_str("{\"name\":\"assembly-check\",\"description\":\"Audit multi-part assembly contacts, clearances, and scene export.\"}")
+    b.push_str("{\"tools\":[")
+    b.push_str("{\"name\":\"eval\",\"description\":$eval_desc,\"inputSchema\":{\"type\":\"object\",\"properties\":{")
+    b.push_str("\"code\":{\"type\":\"string\"},")
+    b.push_str("\"dialect\":{\"type\":\"string\",\"default\":\"pipe\"},")
+    b.push_str("\"inline\":{\"type\":\"boolean\",\"default\":true},")
+    b.push_str("\"mode\":{\"type\":\"string\",\"enum\":[\"shaded\",\"section\",\"wire\",\"scale\"]},")
+    b.push_str("\"out\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":$out_desc},")
+    b.push_str("\"part\":{\"type\":\"string\"},")
+    b.push_str("\"scene\":{\"type\":\"boolean\",\"default\":false,\"description\":$scene_desc},")
+    b.push_str("\"size\":{\"type\":\"integer\",\"default\":512},")
+    b.push_str("\"strict\":{\"type\":\"boolean\",\"default\":true},")
+    b.push_str("\"unit\":{\"type\":\"string\"},")
+    b.push_str("\"view\":{\"type\":\"string\",\"enum\":[\"quad\",\"front\",\"back\",\"right\",\"left\",\"top\",\"iso\"],\"default\":\"quad\"}")
+    b.push_str("},\"required\":[\"code\"]}},")
+    b.push_str("{\"name\":\"inspect\",\"description\":$insp_desc,\"inputSchema\":{\"type\":\"object\",\"properties\":{")
+    b.push_str("\"lint\":{\"type\":\"boolean\",\"default\":false},")
+    b.push_str("\"part\":{\"type\":\"string\"},")
+    b.push_str("\"profile\":{\"type\":\"string\",\"default\":\"general\"},")
+    b.push_str("\"topic\":{\"type\":\"string\",\"enum\":[\"patterns\",\"deform\",\"curves\",\"uv\",\"normals\",\"remesh\",\"scene\",\"stdlib\",\"limits\"],\"description\":$topic_desc}")
+    b.push_str("}}},")
+    b.push_str("{\"name\":\"tx\",\"description\":$tx_desc,\"inputSchema\":{\"type\":\"object\",\"properties\":{")
+    b.push_str("\"action\":{\"type\":\"string\",\"enum\":[\"checkpoint\",\"rollback\",\"undo\",\"reset\"]},")
+    b.push_str("\"tag\":{\"type\":\"string\"}")
+    b.push_str("},\"required\":[\"action\"]}},")
+    b.push_str("{\"name\":\"export\",\"description\":$exp_desc,\"inputSchema\":{\"type\":\"object\",\"properties\":{")
+    b.push_str("\"inline\":{\"type\":\"boolean\",\"default\":true},")
+    b.push_str("\"mode\":{\"type\":\"string\",\"enum\":[\"shaded\",\"section\",\"wire\",\"scale\"]},")
+    b.push_str("\"part\":{\"type\":\"string\"},")
+    b.push_str("\"path\":{\"type\":\"string\"},")
+    b.push_str("\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},")
+    b.push_str("\"scene\":{\"type\":\"boolean\",\"default\":false,\"description\":$scene_desc},")
+    b.push_str("\"size\":{\"type\":\"integer\",\"default\":512,\"description\":$preview_desc},")
+    b.push_str("\"view\":{\"type\":\"string\",\"default\":\"quad\",\"description\":$view_desc}")
+    b.push_str("}}}")
     b.push_str("]}")
     b.to_str() ?? "{}"
+}
+
+priv fn valid_args_for(tool: str) -> Option<Vec<str>> {
+    match tool {
+        "eval" => .Some(["code", "dialect", "inline", "mode", "out", "part", "scene", "size", "strict", "unit", "view"])
+        "inspect" => .Some(["lint", "part", "profile", "topic"])
+        "tx" => .Some(["action", "tag"])
+        "export" => .Some(["inline", "mode", "part", "path", "paths", "scene", "size", "view"])
+        _ => .None
+    }
+}
+
+priv fn check_known_arguments(name: str, args: Option<std.json.DocNode>) -> Option<str> {
+    if args is .Some(a) && a.is_object() {
+        if valid_args_for(name) is .Some(valid) {
+            let it = a.fields()
+            while true {
+                if it.next(a) is .Some(f) {
+                    let key = f.key_str()
+                    if !contains_str(valid, key) {
+                        let valid_list = std.text.join(valid, ", ")
+                        return .Some("ERR: ${name}: unknown argument '${key}' (valid: ${valid_list})")
+                    }
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    .None
 }
 
 priv fn tool_result_json(is_error: bool, text: str, images: Vec<Vec<u8>>) -> str {
@@ -98,61 +912,200 @@ priv fn tool_result_json(is_error: bool, text: str, images: Vec<Vec<u8>>) -> str
     b.to_str() ?? "{}"
 }
 
-priv fn write_export_target(
-    sc: scalpta.scene.Scene
-    roots: Vec<str>
-    path: str
-    part_opt: Option<str>
-    is_scene: bool
-    size: u64
-    view: str
-    mode: scalpta.render.RenderMode
-    inline: bool
-    mut images: Vec<Vec<u8>>
-) -> str needs { std.sys.Fs } fails { scalpta.convert.ConvertError } {
-    if check_path_allowed(roots, path) is .Some(err) {
-        fail scalpta.convert.ConvertError { message: err }
+priv fn handle_tool_call_result(
+    mut srv: McpServer
+    tname: str
+    args_opt: Option<std.json.DocNode>
+) -> ToolResult needs { std.sys.Fs } fails { McpError } {
+    if args_opt is .Some(a) && !a.is_object() && !a.is_null() {
+        fail McpError { message: "ERR: tool arguments must be an object" }
     }
-    let (names, meshes): (Vec<str>, Vec<scalpta.mesh.PolyMesh>) = if is_scene {
-        sc.all_parts()
-    } else if part_opt is .Some(pname) {
-        let m = sc.get_part(pname) catch { e => fail scalpta.convert.ConvertError { message: e.message } }
-        ([pname.clone()], [m])
-    } else {
-        let (nm, m) = sc.target_part() catch { e => fail scalpta.convert.ConvertError { message: e.message } }
-        ([nm], [m])
-    }
-    if meshes.is_empty() {
-        fail scalpta.convert.ConvertError { message: "scene has no parts to export" }
+    if check_known_arguments(tname, args_opt) is .Some(msg) {
+        fail McpError { message: msg }
     }
 
-    let fmt = scalpta.convert.infer_format(path)
-    let bytes = if fmt == "png" {
-        let png = scalpta.render.render_png_bytes(
-            meshes
-            scalpta.render.PreviewOptions { size, view: view.clone(), mode }
-        )
-        if inline { images.push(png.clone()) }
-        png
-    } else {
-        let copts = scalpta.convert.ConvertOptions {
-            pivot: sc.pivot_default
-            smooth_deg: sc.smooth_default
-            render_size: size
-            render_view: view.clone()
-        }
-        scalpta.convert.export_by_format(fmt, names, meshes, sc.unit, copts)?
-    }
+    match tname {
+        "eval" => {
+            let code_opt: Option<str> = .None
+            if args_opt is .Some(a) && a.is_object() {
+                if a.get("code") is .Some(cv) && cv.as_str() is .Some(cs) {
+                    code_opt = .Some(cs.clone())
+                }
+            }
+            let .Some(code) = code_opt else {
+                fail McpError { message: "ERR: missing 'code' string" }
+            }
+            let out_paths = collect_eval_out_paths(args_opt)?
+            if check_out_paths(srv.roots, out_paths) is .Some(err) {
+                fail McpError { message: err }
+            }
+            let opts = parse_export_options(args_opt, out_paths)?
+            let strict = opt_bool(args_opt, "strict", true)?
 
-    if (try std.path.parent(path)) is .Ok(parent) {
-        if !parent.is_empty() && parent != "." {
-            let _ = try std.sys.Fs.make_dir_all(parent)
+            let dialect_arg = opt_raw_str(args_opt, "dialect")?
+            let dialect_s: str = if dialect_arg is .Some(s) { s } else { "pipe" }
+            let dialect = scalpta.lang.parse_dialect(dialect_s) catch {
+                e => return err_result("ERR: ${e.message}")
+            }
+
+            let unit_opt: Option<scalpta.units.Unit> = .None
+            if args_opt is .Some(a) && a.is_object() {
+                if a.get("unit") is .Some(uv) && !uv.is_null() {
+                    if uv.as_str() is .Some(us) {
+                        let ut = us.trim()
+                        if !ut.is_empty() {
+                            match try scalpta.units.Unit.parse(ut) {
+                                .Ok(parsed) => { unit_opt = .Some(parsed) }
+                                .Err(_) => { return err_result("ERR: unknown unit '${us}'") }
+                            }
+                        }
+                    } else {
+                        fail McpError { message: "ERR: 'unit' must be a string, got ${uv.encode()}" }
+                    }
+                }
+            }
+
+            srv.scene.strict = strict
+            srv.scene.script_dir = rooted_path(srv.roots, ".")
+            srv.scene.import_roots = srv.roots.clone()
+            let obs = scalpta.lang.eval_script_fs(mut srv.scene, dialect, code, unit_opt) catch {
+                e => return err_result("ERR: ${e.message}")
+            }
+            sync_checkpoints(mut srv)
+
+            let lines: Vec<str> = []
+            lines.push(obs.to_text())
+            let rep = srv.scene.lint(scalpta.invariants.LintOptions.default())
+            if rep.critique_text() is .Some(crit) {
+                lines.push(crit)
+            }
+            if out_paths.is_empty() {
+                return ok_result(std.text.join(lines, "\n"), [])
+            }
+            return export_paths(srv, out_paths, opts, mut lines, true)
         }
+        "inspect" => {
+            let topic_opt = opt_nonempty_str(args_opt, "topic")?
+            let lint = opt_bool(args_opt, "lint", false)?
+            let part_opt = opt_nonempty_str(args_opt, "part")?
+            let profile_opt = opt_nonempty_str(args_opt, "profile")?
+            let profile_s: str = if profile_opt is .Some(s) { s } else { "general" }
+
+            if topic_opt is .Some(topic) {
+                if spec_topic_for_inspect(topic) is .Some(txt) {
+                    return ok_result(txt, [])
+                }
+                return err_result("ERR: unknown topic '${topic}' (valid: patterns, deform, curves, uv, normals, remesh, scene, stdlib, limits)")
+            }
+            if lint {
+                let prof = scalpta.invariants.parse_lint_profile(profile_s)
+                let rep = srv.scene.lint(scalpta.invariants.LintOptions.for_profile(prof))
+                return ok_result(rep.full_text(), [])
+            }
+            if part_opt is .Some(pname) {
+                let .Some(m) = resolve_part_mesh(srv.scene, pname) else {
+                    return err_result("ERR: unknown part '${pname}'")
+                }
+                let inv = scalpta.invariants.compute(m)
+                let feat = scalpta.spatial.extract_features(m, inv)
+                let sheet_s = if feat.is_sheet { "true" } else { "false" }
+                let sym_s = symmetry_label(m, inv)
+                let txt = "${inv.summary_line(pname)}\n  features(${pname}): planes(${feat.planar_regions}): sym=${sym_s} wall_est=${scalpta.math.fmt_f64_trim(feat.wall_thickness_est, 4)} aspect=${scalpta.math.fmt_f64_trim(feat.aspect_ratio, 2)} diag=${scalpta.math.fmt_f64_trim(feat.bbox_diag, 3)} sheet=${sheet_s}"
+                return ok_result(txt, [])
+            }
+            return ok_result(srv.scene.observe().to_text(), [])
+        }
+        "tx" => {
+            let action_opt = opt_raw_str(args_opt, "action")?
+            let action: str = if action_opt is .Some(s) { s } else { "" }
+            let tag_opt = opt_nonempty_str(args_opt, "tag")?
+            match scalpta.units.to_ascii_lower(action) {
+                "checkpoint" => {
+                    let tag: str = if tag_opt is .Some(t) { t } else { "default" }
+                    srv.scene.checkpoint(tag)
+                    record_checkpoint(mut srv, tag)
+                    let parts_n = srv.scene.parts.len()
+                    let rev = srv.scene.op_counter
+                    return ok_result("OK checkpoint '${tag}' saved (parts=${parts_n}, rev=r${rev})", [])
+                }
+                "rollback" => {
+                    let tag_used: str = ""
+                    if tag_opt is .Some(t) {
+                        tag_used = t
+                    } else {
+                        if srv.scene.checkpoints.len() == 0 {
+                            return err_result("ERR: no checkpoints saved (save one with tx checkpoint, or use undo)")
+                        }
+                        if latest_checkpoint_tag(srv) is .Some(latest) {
+                            tag_used = latest
+                        } else {
+                            return err_result("ERR: no checkpoints saved (save one with tx checkpoint, or use undo)")
+                        }
+                    }
+                    if !srv.scene.checkpoints.contains(tag_used.clone()) {
+                        let names: Vec<str> = []
+                        let kv = srv.scene.checkpoints.keys_view()
+                        let ki: u64 = 0
+                        while ki < kv.len() {
+                            names.push(kv[ki].clone())
+                            ki += 1
+                        }
+                        let avail = if names.is_empty() {
+                            ""
+                        } else {
+                            let joined = std.text.join(names, ", ")
+                            " (existing checkpoints: ${joined})"
+                        }
+                        return err_result("ERR: unknown checkpoint '${tag_used}'${avail}")
+                    }
+                    srv.scene.push_undo()
+                    srv.scene.rollback(tag_used) catch {
+                        e => return err_result("ERR: ${e.message}")
+                    }
+                    return ok_result("OK rolled back to '${tag_used}'\n${srv.scene.observe().to_text()}", [])
+                }
+                "undo" => {
+                    srv.scene.undo() catch {
+                        e => return err_result("ERR: ${e.message}")
+                    }
+                    return ok_result("OK undo\n${srv.scene.observe().to_text()}", [])
+                }
+                "reset" => {
+                    srv.scene.reset()
+                    srv.checkpoint_order = []
+                    return ok_result("OK scene reset", [])
+                }
+                _ => return err_result("ERR: unknown tx action '${action}' (valid: checkpoint, rollback, undo, reset)")
+            }
+        }
+        "export" => {
+            let paths = collect_export_paths(args_opt)?
+            if check_out_paths(srv.roots, paths) is .Some(err) {
+                fail McpError { message: err }
+            }
+            let opts = parse_export_options(args_opt, paths)?
+            let lines: Vec<str> = []
+            return export_paths(srv, paths, opts, mut lines, false)
+        }
+        other => fail McpError { message: "ERR: unknown tool '${other}' (valid: eval, inspect, tx, export)" }
     }
-    std.sys.Fs.write(path, bytes) catch {
-        e => fail scalpta.convert.ConvertError { message: "failed to write '$path': ${e.path}" }
+}
+
+priv fn handle_tool_call(
+    mut srv: McpServer
+    tname: str
+    args_opt: Option<std.json.DocNode>
+) -> str needs { std.sys.Fs } {
+    let res = handle_tool_call_result(mut srv, tname, args_opt) catch {
+        e => err_result(e.message)
     }
-    "wrote $path (${bytes.len()} bytes)"
+    if srv.log_path is .Some(path) {
+        srv.sequence += 1
+        let retry = srv.last_failure is .Some(prev) && prev == tname
+        srv.log_failed = (try append_call(path, srv.sequence, tname, args_opt, res, retry, "scalpta-mcp")).is_err()
+        srv.last_failure = if res.is_error { .Some(tname.clone()) } else { .None }
+    }
+    tool_result_json(res.is_error, res.text, res.images)
 }
 
 /// Process a single JSON-RPC 2.0 request line and return an optional JSON-RPC response line.
@@ -172,43 +1125,37 @@ pub fn handle_request(mut srv: McpServer, line: str) -> Option<str> needs { std.
         return .None
     }
 
+    if srv.companion == "fem" { return .Some(fem_request(root,id_raw,method,srv.roots)) }
     match method {
         "initialize" => {
-            let res = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{},\"resources\":{},\"prompts\":{}},\"serverInfo\":{\"name\":\"scalpta-mcp\",\"version\":\"0.1.0\"}}"
+            let res = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{},\"resources\":{},\"prompts\":{}},\"serverInfo\":{\"name\":\"scalpta-mcp\",\"version\":\"0.2.0\"}}"
             .Some(json_rpc_ok(id_raw, res))
         }
         "ping" => .Some(json_rpc_ok(id_raw, "{}"))
         "tools/list" => .Some(json_rpc_ok(id_raw, tools_list_json()))
         "resources/list" => .Some(json_rpc_ok(id_raw, resources_list_json()))
         "resources/read" => {
-            let uri = if root.get("params") is .Some(p) && p.get("uri") is .Some(u) { u.as_str() ?? "" } else { "" }
-            let text_opt: Option<str> = if uri == "scalpta://spec" || uri == "sculta://spec" {
-                .Some(scalpta.spec.spec_pipe())
-            } else if uri.starts_with("scalpta://spec/") {
-                scalpta.spec.spec_topic(uri[15..].clone())
-            } else if uri.starts_with("sculta://spec/") {
-                scalpta.spec.spec_topic(uri[14..].clone())
-            } else {
-                .None
+            let uri_opt: Option<str> = .None
+            if root.get("params") is .Some(p) && p.is_object() {
+                if p.get("uri") is .Some(u) && u.as_str() is .Some(s) {
+                    uri_opt = .Some(s.clone())
+                }
             }
-            if text_opt is .Some(txt) {
-                let res = "{\"contents\":[{\"uri\":${scalpta.scene.json_escape(uri)},\"mimeType\":\"text/plain\",\"text\":${scalpta.scene.json_escape(txt)}}]}"
+            let uri: str = if uri_opt is .Some(u) { u } else { "" }
+            if resource_text(uri) is .Some(txt) {
+                let res = "{\"contents\":[{\"uri\":${json_quote(uri)},\"mimeType\":\"text/plain\",\"text\":${json_quote(txt)}}]}"
                 .Some(json_rpc_ok(id_raw, res))
             } else {
-                .Some(json_rpc_err(id_raw, -32602, "unknown resource URI '$uri'"))
+                .Some(json_rpc_err(id_raw, -32602, "unknown resource; use one of: ${resource_names_list()}"))
             }
         }
         "prompts/list" => .Some(json_rpc_ok(id_raw, prompts_list_json()))
         "prompts/get" => {
-            let pname = if root.get("params") is .Some(p) && p.get("name") is .Some(n) { n.as_str() ?? "" } else { "" }
-            let prompt_txt = match pname {
-                "print-ready-part" => "Design the part in Scalpta-Pipe using units(\"mm\"), enforce strict=true, check inspect(lint=true), and export .3mf + .png in eval(out=[...])."
-                "visual-review" => "Inspect invariants with inspect(lint=true) and render quad + section previews via export(paths=[...], mode=\"section\", inline=true)."
-                "assembly-check" => "Verify grounded(), connected(), and clearance() assertions across all parts, run inspect(lint=true), and export with scene=true."
-                _ => return .Some(json_rpc_err(id_raw, -32602, "unknown prompt '$pname'"))
+            if prompt_get_result(root.get("params")) is .Some(res) {
+                .Some(json_rpc_ok(id_raw, res))
+            } else {
+                .Some(json_rpc_err(id_raw, -32602, "unknown prompt; use one of: print-ready-part, visual-review, assembly-check"))
             }
-            let res = "{\"description\":${scalpta.scene.json_escape(pname)},\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":${scalpta.scene.json_escape(prompt_txt)}}}]}"
-            .Some(json_rpc_ok(id_raw, res))
         }
         "tools/call" => {
             let params_opt = root.get("params")
@@ -224,187 +1171,9 @@ pub fn handle_request(mut srv: McpServer, line: str) -> Option<str> needs { std.
     }
 }
 
-priv fn handle_tool_call(
-    mut srv: McpServer
-    tname: str
-    args_opt: Option<std.json.DocNode>
-) -> str needs { std.sys.Fs } {
-    match tname {
-        "eval" => {
-            let code = if args_opt is .Some(a) && a.get("code") is .Some(c) { c.as_str() ?? "" } else { "" }
-            let strict = if args_opt is .Some(a) && a.get("strict") is .Some(s) { s.as_bool() ?? true } else { true }
-            let dialect_s = if args_opt is .Some(a) && a.get("dialect") is .Some(d) { d.as_str() ?? "pipe" } else { "pipe" }
-            let unit_opt: Option<scalpta.units.Unit> = if args_opt is .Some(a) && a.get("unit") is .Some(u) {
-                let us = u.as_str() ?? ""
-                if us.is_empty() { .None } else {
-                    match try scalpta.units.Unit.parse(us) {
-                        .Ok(parsed) => .Some(parsed)
-                        .Err(_) => return tool_result_json(true, "ERR: unknown unit '$us'", [])
-                    }
-                }
-            } else { .None }
-            let dialect = scalpta.lang.parse_dialect(dialect_s) catch {
-                e => return tool_result_json(true, "ERR: ${e.message}", [])
-            }
-            srv.scene.strict = strict
-            let obs = scalpta.lang.eval_script(mut srv.scene, dialect, code, unit_opt) catch {
-                e => return tool_result_json(true, "ERR: ${e.message}", [])
-            }
-            let txt = obs.to_text()
-            let images: Vec<Vec<u8>> = []
-            if args_opt is .Some(a) && a.get("out") is .Some(outs) && outs.is_array() {
-                let is_scene = if a.get("scene") is .Some(sv) { sv.as_bool() ?? false } else { false }
-                let size = if a.get("size") is .Some(szv) { szv.as_u64() ?? 512 } else { 512 }
-                let view = if a.get("view") is .Some(vv) { vv.as_str() ?? "quad" } else { "quad" }
-                for i in 0..outs.len() {
-                    if outs.at(i) is .Some(po) && po.as_str() is .Some(p) {
-                        let msg = write_export_target(srv.scene, srv.roots, p, .None, is_scene, size, view, .Shaded, true, mut images) catch {
-                            e => return tool_result_json(true, "$txt\nERR: ${e.message}", images)
-                        }
-                        txt.push("$msg\n")
-                    }
-                }
-            }
-            tool_result_json(false, txt, images)
-        }
-        "inspect" => {
-            if args_opt is .Some(a) && a.get("topic") is .Some(tv) && tv.as_str() is .Some(topic) {
-                if !topic.is_empty() {
-                    if scalpta.spec.spec_topic(topic) is .Some(spec_txt) {
-                        return tool_result_json(false, spec_txt, [])
-                    }
-                    return tool_result_json(true, "ERR: unknown topic '$topic' (valid: patterns, deform, curves, uv, remesh, scene, stdlib)", [])
-                }
-            }
-            let out_b = std.bytes.Bytes.new()
-            if args_opt is .Some(a) && a.get("part") is .Some(pv) && pv.as_str() is .Some(pname) {
-                if !pname.is_empty() {
-                    let m = srv.scene.get_part(pname) catch {
-                        e => return tool_result_json(true, "ERR: ${e.message}", [])
-                    }
-                    let inv = scalpta.invariants.compute(m)
-                    let feat = scalpta.spatial.extract_features(m, inv)
-                    out_b.push_str(inv.summary_line(pname))
-                    out_b.push_str("\n  features: planes=${feat.planar_regions} wall_est=${scalpta.math.fmt_f64_trim(feat.wall_thickness_est, 4)} aspect=${scalpta.math.fmt_f64_trim(feat.aspect_ratio, 2)}\n")
-                }
-            } else {
-                out_b.push_str(srv.scene.observe().to_text())
-            }
-            let do_lint = if args_opt is .Some(a) && a.get("lint") is .Some(lv) { lv.as_bool() ?? false } else { false }
-            if do_lint {
-                let prof_s = if args_opt is .Some(a) && a.get("profile") is .Some(pv) { pv.as_str() ?? "general" } else { "general" }
-                let (names, meshes) = srv.scene.all_parts()
-                let invs: Vec<scalpta.invariants.MeshInvariants> = []
-                for m in meshes { invs.push(scalpta.invariants.compute(m)) }
-                let rep = scalpta.spatial.lint_parts(names, meshes, invs, scalpta.spatial.parse_lint_profile(prof_s), false, false)
-                out_b.push_str(scalpta.scene.lint_report_to_text(rep))
-            }
-            tool_result_json(false, out_b.to_str() ?? "", [])
-        }
-        "tx" => {
-            let action = if args_opt is .Some(a) && a.get("action") is .Some(av) { av.as_str() ?? "" } else { "" }
-            let tag = if args_opt is .Some(a) && a.get("tag") is .Some(tv) { tv.as_str() ?? "default" } else { "default" }
-            match scalpta.units.to_ascii_lower(action) {
-                "checkpoint" => {
-                    srv.scene.checkpoint(tag)
-                    tool_result_json(false, "OK checkpoint '$tag' saved\n${srv.scene.observe().to_text()}", [])
-                }
-                "rollback" => {
-                    srv.scene.rollback(tag) catch {
-                        e => return tool_result_json(true, "ERR: ${e.message}", [])
-                    }
-                    tool_result_json(false, "OK rolled back to '$tag'\n${srv.scene.observe().to_text()}", [])
-                }
-                "undo" => {
-                    srv.scene.undo() catch {
-                        e => return tool_result_json(true, "ERR: ${e.message}", [])
-                    }
-                    tool_result_json(false, "OK undone\n${srv.scene.observe().to_text()}", [])
-                }
-                "reset" => {
-                    srv.scene.reset()
-                    tool_result_json(false, "OK scene reset", [])
-                }
-                _ => tool_result_json(true, "ERR: unknown tx action '$action' (use checkpoint|rollback|undo|reset)", [])
-            }
-        }
-        "export" => {
-            let paths: Vec<str> = []
-            if args_opt is .Some(a) {
-                if a.get("path") is .Some(pv) && pv.as_str() is .Some(p) && !p.is_empty() {
-                    paths.push(p)
-                }
-                if a.get("paths") is .Some(psv) && psv.is_array() {
-                    for i in 0..psv.len() {
-                        if psv.at(i) is .Some(item) && item.as_str() is .Some(p) && !p.is_empty() {
-                            paths.push(p)
-                        }
-                    }
-                }
-            }
-            if paths.is_empty() {
-                return tool_result_json(true, "ERR: export requires 'path' or 'paths'", [])
-            }
-            let part_opt: Option<str> = if args_opt is .Some(a) && a.get("part") is .Some(pv) { pv.as_str() } else { .None }
-            let is_scene = if args_opt is .Some(a) && a.get("scene") is .Some(sv) { sv.as_bool() ?? false } else { false }
-            let size = if args_opt is .Some(a) && a.get("size") is .Some(szv) { szv.as_u64() ?? 512 } else { 512 }
-            let view = if args_opt is .Some(a) && a.get("view") is .Some(vv) { vv.as_str() ?? "quad" } else { "quad" }
-            let mode_s = if args_opt is .Some(a) && a.get("mode") is .Some(mv) { mv.as_str() ?? "shaded" } else { "shaded" }
-            let inline = if args_opt is .Some(a) && a.get("inline") is .Some(iv) { iv.as_bool() ?? false } else { false }
-            let mode = scalpta.render.parse_render_mode(mode_s)
-
-            let msgs = std.bytes.Bytes.new()
-            let images: Vec<Vec<u8>> = []
-            for p in paths {
-                let m = write_export_target(srv.scene, srv.roots, p, part_opt, is_scene, size, view, mode, inline, mut images) catch {
-                    e => return tool_result_json(true, "ERR: ${e.message}", images)
-                }
-                msgs.push_str("$m\n")
-            }
-            tool_result_json(false, msgs.to_str() ?? "OK", images)
-        }
-        _ => tool_result_json(true, "ERR: unknown tool '$tname'", [])
-    }
-}
-
 /// Run the stdio MCP JSON-RPC 2.0 loop until EOF.
 pub fn run_stdio(move roots: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let srv = McpServer.new(move roots)
-    let buf = std.bytes.Bytes.new()
-    let pending = std.bytes.Bytes.new()
-    loop {
-        buf.clear()
-        let n = std.sys.Stdio.read_in(mut buf)?
-        if n == 0 {
-            if !pending.is_empty() {
-                let tail = pending.to_str() ?? ""
-                if handle_request(mut srv, tail) is .Some(resp) {
-                    std.sys.Stdio.write_out(resp)?
-                }
-            }
-            break
-        }
-        pending.push_bytes(buf.view_of())
-        // Drain complete lines
-        loop {
-            let nl_pos: Option<u64> = .None
-            for i in 0..pending.len() {
-                if pending.byte(i) == '\n' {
-                    nl_pos = .Some(i)
-                    break
-                }
-            }
-            if nl_pos is .Some(pos) {
-                let line = pending.to_str_range(0, pos) ?? ""
-                pending.consume(pos + 1)
-                if handle_request(mut srv, line) is .Some(resp) {
-                    std.sys.Stdio.write_out(resp)?
-                }
-            } else {
-                break
-            }
-        }
-    }
+    serve(move roots, .None)?
 }
 
 test "mcp initialize, tools/list, eval, inspect, and tx" {

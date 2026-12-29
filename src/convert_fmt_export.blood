@@ -1,0 +1,603 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scalpta contributors, 2026-12-28: native export writers for USD/USDZ/DAE/AMF/X3D/WRL/VOX.
+
+namespace scalpta.convert_fmt
+
+pub fn write_usda_scene(
+    names: Vec<str>,
+    meshes: Vec<scalpta.mesh.PolyMesh>,
+    unit: scalpta.units.Unit,
+    yup: bool
+) -> Vec<u8> fails { CodecError } {
+    let count: u64 = 0
+    for i in 0..meshes.len() {
+        if !meshes[i].verts.is_empty() && !meshes[i].faces.is_empty() { count += 1 }
+    }
+    if count == 0 { fail codec_error("cannot export empty scene to USDA") }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("#usda 1.0\n(\n    defaultPrim = \"Scene\"\n    metersPerUnit = ")
+    push_f64_prec(mut out, unit.meters_per_unit(), 8)
+    out.push_str("\n    upAxis = \"")
+    if yup { out.push_str("Y") } else { out.push_str("Z") }
+    out.push_str("\"\n)\n\ndef Xform \"Scene\"\n{\n")
+    for i in 0..meshes.len() {
+        let m = meshes[i]
+        if m.verts.is_empty() || m.faces.is_empty() { continue }
+        let nm = xml_escape(names[i])
+        out.push_str("    def Mesh \"")
+        out.push_str(nm)
+        out.push_str("\"\n    {\n        int[] faceVertexCounts = [")
+        for fi in 0..m.faces.len() {
+            if fi > 0 { out.push_str(", ") }
+            out.push_u64(m.faces[fi].verts.len())
+        }
+        out.push_str("]\n        int[] faceVertexIndices = [")
+        let first_idx = true
+        for f in m.faces {
+            for vi in f.verts {
+                if !first_idx { out.push_str(", ") }
+                first_idx = false
+                out.push_u64(vi)
+            }
+        }
+        out.push_str("]\n        point3f[] points = [")
+        for vi in 0..m.verts.len() {
+            if vi > 0 { out.push_str(", ") }
+            let v = m.verts[vi]
+            let p = if yup { scalpta.math.Vec3.new(v.x, v.z, -v.y) } else { v }
+            out.push_byte('(')
+            push_f64_prec(mut out, p.x, 8)
+            out.push_str(", ")
+            push_f64_prec(mut out, p.y, 8)
+            out.push_str(", ")
+            push_f64_prec(mut out, p.z, 8)
+            out.push_byte(')')
+        }
+        out.push_str("]\n")
+        let col = rep_color(m)
+        out.push_str("        color3f[] primvars:displayColor = [(")
+        push_f64_prec(mut out, scalpta.math.srgb_to_linear(col[0]), 6)
+        out.push_str(", ")
+        push_f64_prec(mut out, scalpta.math.srgb_to_linear(col[1]), 6)
+        out.push_str(", ")
+        push_f64_prec(mut out, scalpta.math.srgb_to_linear(col[2]), 6)
+        out.push_str(")]\n    }\n")
+    }
+    out.push_str("}\n")
+    out.into_vec()
+}
+
+pub fn write_usdz_scene(
+    names: Vec<str>,
+    meshes: Vec<scalpta.mesh.PolyMesh>,
+    unit: scalpta.units.Unit,
+    yup: bool
+) -> Vec<u8> fails { CodecError } {
+    let usda = write_usda_scene(names, meshes, unit, yup)?
+    let entries: Vec<(str, Vec<u8>)> = [("scene.usda", usda)]
+    write_zip_stored(entries)
+}
+
+pub fn write_dae_scene(
+    names: Vec<str>,
+    meshes: Vec<scalpta.mesh.PolyMesh>,
+    unit: scalpta.units.Unit,
+    yup: bool
+) -> Vec<u8> fails { CodecError } {
+    let count: u64 = 0
+    for i in 0..meshes.len() {
+        if !meshes[i].verts.is_empty() && !meshes[i].faces.is_empty() { count += 1 }
+    }
+    if count == 0 { fail codec_error("cannot export empty scene to DAE") }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<COLLADA xmlns=\"http://www.collada.org/2005/11/COLLADASchema\" version=\"1.4.1\">\n  <asset>\n    <contributor><authoring_tool>scalpta</authoring_tool></contributor>\n    <unit name=\"")
+    out.push_str(unit.threemf_name())
+    out.push_str("\" meter=\"")
+    push_f64_prec(mut out, unit.meters_per_unit(), 8)
+    out.push_str("\"/>\n    <up_axis>")
+    if yup { out.push_str("Y_UP") } else { out.push_str("Z_UP") }
+    out.push_str("</up_axis>\n  </asset>\n  <library_effects>\n")
+    let slot: u64 = 0
+    for i in 0..meshes.len() {
+        let m = meshes[i]
+        if m.verts.is_empty() || m.faces.is_empty() { continue }
+        let col = rep_color(m)
+        out.push_str("    <effect id=\"eff_${slot}\">\n      <profile_COMMON><technique sid=\"common\"><lambert>\n        <diffuse><color>")
+        push_f64_prec(mut out, col[0], 5)
+        out.push_byte(' ')
+        push_f64_prec(mut out, col[1], 5)
+        out.push_byte(' ')
+        push_f64_prec(mut out, col[2], 5)
+        out.push_byte(' ')
+        push_f64_prec(mut out, col[3], 5)
+        out.push_str("</color></diffuse>\n      </lambert></technique></profile_COMMON>\n    </effect>\n")
+        slot += 1
+    }
+    out.push_str("  </library_effects>\n  <library_materials>\n")
+    for s in 0..slot {
+        out.push_str("    <material id=\"mat_${s}\" name=\"mat_${s}\"><instance_effect url=\"#eff_${s}\"/></material>\n")
+    }
+    out.push_str("  </library_materials>\n  <library_geometries>\n")
+    slot = 0
+    for i in 0..meshes.len() {
+        let m = meshes[i]
+        if m.verts.is_empty() || m.faces.is_empty() { continue }
+        let tris: Vec<(u64, u64, u64)> = []
+        for fi in 0..m.faces.len() {
+            let fts = scalpta.mesh.triangulate_face_indices(m, fi)
+            for t in fts { tris.push((t.0, t.1, t.2)) }
+        }
+        out.push_str("    <geometry id=\"geo_${slot}\" name=\"")
+        out.push_str(xml_escape(names[i]))
+        out.push_str("\"><mesh>\n      <source id=\"pos_${slot}\"><float_array id=\"pos_arr_${slot}\" count=\"")
+        out.push_u64(m.verts.len() * 3)
+        out.push_str("\">")
+        for vi in 0..m.verts.len() {
+            if vi > 0 { out.push_byte(' ') }
+            let v = m.verts[vi]
+            let p = if yup { scalpta.math.Vec3.new(v.x, v.z, -v.y) } else { v }
+            push_f64_prec(mut out, p.x, 8)
+            out.push_byte(' ')
+            push_f64_prec(mut out, p.y, 8)
+            out.push_byte(' ')
+            push_f64_prec(mut out, p.z, 8)
+        }
+        out.push_str("</float_array>\n        <technique_common><accessor source=\"#pos_arr_${slot}\" count=\"")
+        out.push_u64(m.verts.len())
+        out.push_str("\" stride=\"3\"><param name=\"X\" type=\"float\"/><param name=\"Y\" type=\"float\"/><param name=\"Z\" type=\"float\"/></accessor></technique_common></source>\n      <vertices id=\"verts_${slot}\"><input semantic=\"POSITION\" source=\"#pos_${slot}\"/></vertices>\n      <triangles material=\"mat_${slot}\" count=\"")
+        out.push_u64(tris.len())
+        out.push_str("\"><input semantic=\"VERTEX\" source=\"#verts_${slot}\" offset=\"0\"/><p>")
+        for ti in 0..tris.len() {
+            if ti > 0 { out.push_byte(' ') }
+            let t = tris[ti]
+            out.push_u64(t.0)
+            out.push_byte(' ')
+            out.push_u64(t.1)
+            out.push_byte(' ')
+            out.push_u64(t.2)
+        }
+        out.push_str("</p></triangles>\n    </mesh></geometry>\n")
+        slot += 1
+    }
+    out.push_str("  </library_geometries>\n  <library_visual_scenes>\n    <visual_scene id=\"Scene\" name=\"Scene\">\n")
+    slot = 0
+    for i in 0..meshes.len() {
+        let m = meshes[i]
+        if m.verts.is_empty() || m.faces.is_empty() { continue }
+        out.push_str("      <node id=\"node_${slot}\" name=\"")
+        out.push_str(xml_escape(names[i]))
+        out.push_str("\"><instance_geometry url=\"#geo_${slot}\"><bind_material><technique_common><instance_material symbol=\"mat_${slot}\" target=\"#mat_${slot}\"/></technique_common></bind_material></instance_geometry></node>\n")
+        slot += 1
+    }
+    out.push_str("    </visual_scene>\n  </library_visual_scenes>\n  <scene><instance_visual_scene url=\"#Scene\"/></scene>\n</COLLADA>\n")
+    out.into_vec()
+}
+
+pub fn write_amf_scene(
+    names: Vec<str>,
+    meshes: Vec<scalpta.mesh.PolyMesh>,
+    unit: scalpta.units.Unit,
+    yup: bool
+) -> Vec<u8> fails { CodecError } {
+    let count: u64 = 0
+    for i in 0..meshes.len() {
+        if !meshes[i].verts.is_empty() && !meshes[i].faces.is_empty() { count += 1 }
+    }
+    if count == 0 { fail codec_error("cannot export empty scene to AMF") }
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<amf unit=\"")
+    out.push_str(unit.threemf_name())
+    out.push_str("\" version=\"1.1\">\n  <metadata type=\"producer\">scalpta</metadata>\n")
+    let slot: u64 = 0
+    for i in 0..meshes.len() {
+        let m = meshes[i]
+        if m.verts.is_empty() || m.faces.is_empty() { continue }
+        let col = rep_color(m)
+        out.push_str("  <object id=\"${slot + 1}\">\n    <metadata type=\"name\">")
+        out.push_str(xml_escape(names[i]))
+        out.push_str("</metadata>\n    <mesh>\n      <vertices>\n")
+        for v in m.verts {
+            let p = if yup { scalpta.math.Vec3.new(v.x, v.z, -v.y) } else { v }
+            out.push_str("        <vertex><coordinates><x>")
+            push_f64_prec(mut out, p.x, 8)
+            out.push_str("</x><y>")
+            push_f64_prec(mut out, p.y, 8)
+            out.push_str("</y><z>")
+            push_f64_prec(mut out, p.z, 8)
+            out.push_str("</z></coordinates></vertex>\n")
+        }
+        out.push_str("      </vertices>\n      <volume>\n        <color><r>")
+        push_f64_prec(mut out, col[0], 5)
+        out.push_str("</r><g>")
+        push_f64_prec(mut out, col[1], 5)
+        out.push_str("</g><b>")
+        push_f64_prec(mut out, col[2], 5)
+        out.push_str("</b><a>")
+        push_f64_prec(mut out, col[3], 5)
+        out.push_str("</a></color>\n")
+        for fi in 0..m.faces.len() {
+            let fts = scalpta.mesh.triangulate_face_indices(m, fi)
+            for t in fts {
+                out.push_str("        <triangle><v1>")
+                out.push_u64(t.0)
+                out.push_str("</v1><v2>")
+                out.push_u64(t.1)
+                out.push_str("</v2><v3>")
+                out.push_u64(t.2)
+                out.push_str("</v3></triangle>\n")
+            }
+        }
+        out.push_str("      </volume>\n    </mesh>\n  </object>\n")
+        slot += 1
+    }
+    out.push_str("</amf>\n")
+    out.into_vec()
+}
+
+pub fn write_x3d_scene(
+    names: Vec<str>,
+    meshes: Vec<scalpta.mesh.PolyMesh>,
+    yup: bool
+) -> Vec<u8> fails { CodecError } {
+    let count: u64 = 0
+    for i in 0..meshes.len() {
+        if !meshes[i].verts.is_empty() && !meshes[i].faces.is_empty() { count += 1 }
+    }
+    if count == 0 { fail codec_error("cannot export empty scene to X3D") }
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<X3D profile=\"Interchange\" version=\"3.3\" xmlns:xsd=\"http://www.w3.org/2001/XMLSchema-instance\">\n  <head><meta name=\"generator\" content=\"scalpta\"/></head>\n  <Scene>\n")
+    for i in 0..meshes.len() {
+        let m = meshes[i]
+        if m.verts.is_empty() || m.faces.is_empty() { continue }
+        let col = rep_color(m)
+        out.push_str("    <Group DEF=\"")
+        out.push_str(xml_escape(names[i]))
+        out.push_str("\">\n      <Shape>\n        <Appearance><Material diffuseColor=\"")
+        push_f64_prec(mut out, col[0], 5)
+        out.push_byte(' ')
+        push_f64_prec(mut out, col[1], 5)
+        out.push_byte(' ')
+        push_f64_prec(mut out, col[2], 5)
+        out.push_str("\" transparency=\"")
+        push_f64_prec(mut out, scalpta.math.clamp_f64(1.0 - col[3], 0.0, 1.0), 5)
+        out.push_str("\"/></Appearance>\n        <IndexedFaceSet solid=\"true\" coordIndex=\"")
+        let first = true
+        for f in m.faces {
+            for vi in f.verts {
+                if !first { out.push_byte(' ') }
+                first = false
+                out.push_u64(vi)
+            }
+            out.push_str(" -1")
+        }
+        out.push_str("\">\n          <Coordinate point=\"")
+        for vi in 0..m.verts.len() {
+            if vi > 0 { out.push_byte(' ') }
+            let v = m.verts[vi]
+            let p = if yup { scalpta.math.Vec3.new(v.x, v.z, -v.y) } else { v }
+            push_f64_prec(mut out, p.x, 8)
+            out.push_byte(' ')
+            push_f64_prec(mut out, p.y, 8)
+            out.push_byte(' ')
+            push_f64_prec(mut out, p.z, 8)
+        }
+        out.push_str("\"/>\n        </IndexedFaceSet>\n      </Shape>\n    </Group>\n")
+    }
+    out.push_str("  </Scene>\n</X3D>\n")
+    out.into_vec()
+}
+
+pub fn sanitize_wrl_name(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 1)
+    let first = true
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if ok {
+            if first && c >= '0' && c <= '9' { out.push_byte('_') }
+            out.push_byte(c)
+            first = false
+        } else {
+            out.push_byte('_')
+            first = false
+        }
+    }
+    if out.len() == 0 { "_mesh" } else { out.to_str() ?? "_mesh" }
+}
+
+pub fn write_wrl_scene(
+    names: Vec<str>,
+    meshes: Vec<scalpta.mesh.PolyMesh>,
+    yup: bool
+) -> Vec<u8> fails { CodecError } {
+    let count: u64 = 0
+    for i in 0..meshes.len() {
+        if !meshes[i].verts.is_empty() && !meshes[i].faces.is_empty() { count += 1 }
+    }
+    if count == 0 { fail codec_error("cannot export empty scene to VRML") }
+    let out = std.bytes.Bytes.new()
+    out.push_str("#VRML V2.0 utf8\n# Exported by scalpta\n")
+    let used: Set<str> = Set.new()
+    for i in 0..meshes.len() {
+        let m = meshes[i]
+        if m.verts.is_empty() || m.faces.is_empty() { continue }
+        let clean = sanitize_wrl_name(names[i])
+        let def_name = unique_name(clean, mut used)
+        let col = rep_color(m)
+        out.push_str("DEF ")
+        out.push_str(def_name)
+        out.push_str(" Shape {\n  appearance Appearance {\n    material Material { diffuseColor ")
+        push_f64_prec(mut out, col[0], 5)
+        out.push_byte(' ')
+        push_f64_prec(mut out, col[1], 5)
+        out.push_byte(' ')
+        push_f64_prec(mut out, col[2], 5)
+        out.push_str(" transparency ")
+        push_f64_prec(mut out, scalpta.math.clamp_f64(1.0 - col[3], 0.0, 1.0), 5)
+        out.push_str(" }\n  }\n  geometry IndexedFaceSet {\n    solid TRUE\n    coord Coordinate {\n      point [ ")
+        for vi in 0..m.verts.len() {
+            if vi > 0 { out.push_str(", ") }
+            let v = m.verts[vi]
+            let p = if yup { scalpta.math.Vec3.new(v.x, v.z, -v.y) } else { v }
+            push_f64_prec(mut out, p.x, 8)
+            out.push_byte(' ')
+            push_f64_prec(mut out, p.y, 8)
+            out.push_byte(' ')
+            push_f64_prec(mut out, p.z, 8)
+        }
+        out.push_str(" ]\n    }\n    coordIndex [ ")
+        let first = true
+        for f in m.faces {
+            for vi in f.verts {
+                if !first { out.push_str(", ") }
+                first = false
+                out.push_u64(vi)
+            }
+            out.push_str(", -1")
+        }
+        out.push_str(" ]\n  }\n}\n")
+    }
+    out.into_vec()
+}
+
+@derive(Copy)
+pub struct Rgba8 {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8
+}
+
+priv fn vox_default_palette() -> Vec<Rgba8> {
+    let pal: Vec<Rgba8> = Vec.with_capacity(256)
+    for i in 0..256u64 {
+        if i == 0 { pal.push(Rgba8 { r: 0, g: 0, b: 0, a: 0 }) }
+        else { pal.push(Rgba8 { r: 200, g: 200, b: 200, a: 255 }) }
+    }
+    let idx: u64 = 1
+    for rr in 0..6u64 {
+        for gg in 0..6u64 {
+            for bb in 0..6u64 {
+                if idx < 217 {
+                    let r = (5 - rr) * 51
+                    let g = (5 - gg) * 51
+                    let b = (5 - bb) * 51
+                    pal[idx] = Rgba8 { r: r.to_u8(), g: g.to_u8(), b: b.to_u8(), a: 255 }
+                    idx += 1
+                }
+            }
+        }
+    }
+    for i in 217..256u64 {
+        let g = (((i - 217) * 255) / 38).to_u8()
+        pal[i] = Rgba8 { r: g, g, b: g, a: 255 }
+    }
+    pal
+}
+
+pub fn rgba_key(c: Rgba8) -> u64 {
+    (c.r.to_u64() << 24) | (c.g.to_u64() << 16) | (c.b.to_u64() << 8) | c.a.to_u64()
+}
+
+pub fn color_to_rgba8(col: [f64; 4]) -> Rgba8 {
+    Rgba8 {
+        r: std.num.clamp(col[0], 0.0, 1.0).to_u8()
+        g: std.num.clamp(col[1], 0.0, 1.0).to_u8()
+        b: std.num.clamp(col[2], 0.0, 1.0).to_u8()
+        a: std.num.clamp(col[3], 0.0, 1.0).to_u8()
+    }
+}
+
+priv struct VoxTri {
+    pub a: scalpta.math.Vec3
+    pub b: scalpta.math.Vec3
+    pub c: scalpta.math.Vec3
+    pub ci: u8
+}
+
+priv struct VoxHit {
+    pub z: f64
+    pub ci: u8
+}
+
+priv fn ray_tri_z_hit(px: f64, py: f64, a: scalpta.math.Vec3, b: scalpta.math.Vec3, c: scalpta.math.Vec3) -> Option<f64> {
+    let ax = a.x - px
+    let ay = a.y - py
+    let bx = b.x - px
+    let by = b.y - py
+    let cx = c.x - px
+    let cy = c.y - py
+    let u = bx * cy - by * cx
+    let v = cx * ay - cy * ax
+    let w = ax * by - ay * bx
+    let denom = u + v + w
+    if std.f64.abs(denom) < 1e-12 { return .None }
+    let inv = 1.0 / denom
+    let bu = u * inv
+    let bv = v * inv
+    let bw = w * inv
+    if bu >= -1e-9 && bv >= -1e-9 && bw >= -1e-9 {
+        .Some(bu * a.z + bv * b.z + bw * c.z)
+    } else {
+        .None
+    }
+}
+
+pub fn write_vox_scene(
+    names: Vec<str>,
+    meshes: Vec<scalpta.mesh.PolyMesh>,
+    voxel_res: u64
+) -> Vec<u8> fails { CodecError } {
+    let merged = scalpta.mesh.PolyMesh.new()
+    for m in meshes { merged.merge_from(m) }
+    if merged.verts.is_empty() || merged.faces.is_empty() {
+        fail codec_error("cannot export empty mesh to VOX")
+    }
+    let bb = merged.aabb()
+    if !bb.is_valid() { fail codec_error("cannot voxelize mesh with invalid bounds") }
+    let size = bb.size()
+    let longest = scalpta.math.max_f64(size.x, scalpta.math.max_f64(size.y, size.z))
+    if longest <= 1e-12 || !std.f64.is_finite(longest) {
+        fail codec_error("cannot voxelize degenerate zero-size mesh")
+    }
+    let res = std.num.clamp(voxel_res, 4u64, 128u64)
+    let step = longest / res.to_f64()
+    let nx = std.num.clamp(std.f64.ceil(size.x / step).to_u64(), 1u64, res)
+    let ny = std.num.clamp(std.f64.ceil(size.y / step).to_u64(), 1u64, res)
+    let nz = std.num.clamp(std.f64.ceil(size.z / step).to_u64(), 1u64, res)
+
+    let pal = vox_default_palette()
+    let pal_used: u64 = 0
+    let pal_map: Map<u64, u8> = Map.new()
+    let fallback = color_to_rgba8(rep_color(merged))
+    let tris: Vec<VoxTri> = []
+    for fi in 0..merged.faces.len() {
+        let rgba = color_to_rgba8(face_color(merged, fi))
+        let key = rgba_key(rgba)
+        let ci = if pal_map.lookup(key) is .Some(existing) {
+            existing
+        } else if pal_used < 255 {
+            pal_used += 1
+            let idx = pal_used.to_u8()
+            pal[pal_used] = rgba
+            pal_map.insert(key, idx)
+            idx
+        } else {
+            let best_idx: u8 = 1
+            let best_d: u64 = 0xFFFFFFFFFFFFFFFFu64
+            for i in 1..256u64 {
+                let p = pal[i]
+                let dr = if p.r > rgba.r { (p.r - rgba.r).to_u64() } else { (rgba.r - p.r).to_u64() }
+                let dg = if p.g > rgba.g { (p.g - rgba.g).to_u64() } else { (rgba.g - p.g).to_u64() }
+                let db = if p.b > rgba.b { (p.b - rgba.b).to_u64() } else { (rgba.b - p.b).to_u64() }
+                let d = dr * dr + dg * dg + db * db
+                if d < best_d { best_d = d; best_idx = i.to_u8() }
+            }
+            best_idx
+        }
+        let fts = scalpta.mesh.triangulate_face_indices(merged, fi)
+        for t in fts {
+            tris.push(VoxTri { a: merged.verts[t.0], b: merged.verts[t.1], c: merged.verts[t.2], ci })
+        }
+    }
+
+    let voxels: Vec<(u8, u8, u8, u8)> = []
+    let hits: Vec<VoxHit> = []
+    for ix in 0..nx {
+        let px = bb.min.x + (ix.to_f64() + 0.5) * step + 1.37e-7 * step
+        for iy in 0..ny {
+            let py = bb.min.y + (iy.to_f64() + 0.5) * step + 2.11e-7 * step
+            hits.clear()
+            for t in tris {
+                let min_x = scalpta.math.min_f64(t.a.x, scalpta.math.min_f64(t.b.x, t.c.x))
+                let max_x = scalpta.math.max_f64(t.a.x, scalpta.math.max_f64(t.b.x, t.c.x))
+                if px < min_x || px > max_x { continue }
+                let min_y = scalpta.math.min_f64(t.a.y, scalpta.math.min_f64(t.b.y, t.c.y))
+                let max_y = scalpta.math.max_f64(t.a.y, scalpta.math.max_f64(t.b.y, t.c.y))
+                if py < min_y || py > max_y { continue }
+                if ray_tri_z_hit(px, py, t.a, t.b, t.c) is .Some(zh) {
+                    hits.push(VoxHit { z: zh, ci: t.ci })
+                }
+            }
+            hits.sort_by { a, b => if a.z < b.z { .Less } else if a.z > b.z { .Greater } else { .Equal } }
+            for iz in 0..nz {
+                let pz = bb.min.z + (iz.to_f64() + 0.5) * step
+                let below: u64 = 0
+                for h in hits {
+                    if h.z < pz { below += 1 }
+                }
+                if below % 2 == 1 && below > 0 {
+                    let ci = if below < hits.len() {
+                        let d_lo = scalpta.math.abs_f64(pz - hits[below - 1].z)
+                        let d_hi = scalpta.math.abs_f64(hits[below].z - pz)
+                        if d_hi < d_lo { hits[below].ci } else { hits[below - 1].ci }
+                    } else {
+                        hits[below - 1].ci
+                    }
+                    voxels.push((ix.to_u8(), iy.to_u8(), iz.to_u8(), ci))
+                }
+            }
+        }
+    }
+
+    if voxels.is_empty() {
+        let seen: Set<(u8, u8, u8)> = Set.new()
+        for t in tris {
+            let mid = t.a.add(t.b).add(t.c).scale(1.0 / 3.0)
+            let corners = [t.a, t.b, t.c, mid]
+            for p in corners {
+                let ix = std.num.clamp(std.f64.floor((p.x - bb.min.x) / step).to_i64(), 0i64, nx.to_i64() - 1).to_u8()
+                let iy = std.num.clamp(std.f64.floor((p.y - bb.min.y) / step).to_i64(), 0i64, ny.to_i64() - 1).to_u8()
+                let iz = std.num.clamp(std.f64.floor((p.z - bb.min.z) / step).to_i64(), 0i64, nz.to_i64() - 1).to_u8()
+                if seen.insert((ix, iy, iz)) {
+                    voxels.push((ix, iy, iz, t.ci))
+                }
+            }
+        }
+    }
+
+    let children = std.bytes.Bytes.new()
+    children.push_str("SIZE")
+    children.push_u32_le(12u32)
+    children.push_u32_le(0u32)
+    children.push_u32_le(nx.to_u32())
+    children.push_u32_le(ny.to_u32())
+    children.push_u32_le(nz.to_u32())
+
+    children.push_str("XYZI")
+    children.push_u32_le((4 + voxels.len() * 4).to_u32())
+    children.push_u32_le(0u32)
+    children.push_u32_le(voxels.len().to_u32())
+    for v in voxels {
+        children.push_byte(v.0)
+        children.push_byte(v.1)
+        children.push_byte(v.2)
+        children.push_byte(v.3)
+    }
+
+    children.push_str("RGBA")
+    children.push_u32_le(1024u32)
+    children.push_u32_le(0u32)
+    for i in 1..256u64 {
+        let c = pal[i]
+        children.push_byte(c.r)
+        children.push_byte(c.g)
+        children.push_byte(c.b)
+        children.push_byte(c.a)
+    }
+    children.push_byte(0)
+    children.push_byte(0)
+    children.push_byte(0)
+    children.push_byte(0)
+
+    let out = std.bytes.Bytes.with_capacity(20 + children.len())
+    out.push_str("VOX ")
+    out.push_u32_le(150u32)
+    out.push_str("MAIN")
+    out.push_u32_le(0u32)
+    out.push_u32_le(children.len().to_u32())
+    out.push_bytes(children.view_of())
+    out.into_vec()
+}

@@ -47,6 +47,7 @@ pub enum LintProfile {
     General
     Mechanical
     Print
+    Visual
 }
 
 @derive(Copy, Eq, Show)
@@ -85,7 +86,8 @@ pub struct LintReport {
 pub fn parse_lint_profile(s: str) -> LintProfile {
     match scalpta.units.to_ascii_lower(s.trim()) {
         "mechanical" | "mech" => .Mechanical
-        "print" | "3dp" => .Print
+        "print" | "3dp" | "dfm" => .Print
+        "visual" | "prop" | "asset" => .Visual
         _ => .General
     }
 }
@@ -662,6 +664,19 @@ pub fn lint_parts(
     raw_box: bool
     report_disjoint: bool
 ) -> LintReport {
+    lint_parts_with_tolerance(names, meshes, invs, profile, raw_box, report_disjoint, .None)
+}
+
+/// Deterministic Layer A craftsmanship lint with an optional absolute contact-gap tolerance.
+pub fn lint_parts_with_tolerance(
+    names: Vec<str>
+    meshes: Vec<scalpta.mesh.PolyMesh>
+    invs: Vec<scalpta.invariants.MeshInvariants>
+    profile: LintProfile
+    raw_box: bool
+    report_disjoint: bool
+    tolerance: Option<f64>
+) -> LintReport {
     let findings: Vec<LintFinding> = []
     let contacts: Vec<PartContact> = []
     let n = names.len()
@@ -680,21 +695,25 @@ pub fn lint_parts(
         .General => 0.005
         .Mechanical => 0.005
         .Print => 0.01
+        .Visual => 0.003
     }
     let max_aspect = match profile {
         .General => 45.0
         .Mechanical => 25.0
         .Print => 20.0
+        .Visual => 80.0
     }
     let max_sheet_aspect = match profile {
         .General => 200.0
         .Mechanical => 100.0
         .Print => 80.0
+        .Visual => 300.0
     }
     let grazing_ratio = match profile {
         .General => 0.0003
         .Mechanical => 0.0005
         .Print => 0.0005
+        .Visual => 0.0003
     }
 
     for i in 0..n {
@@ -762,7 +781,11 @@ pub fn lint_parts(
             let joint = bb_i
             joint.include_aabb(bb_j)
             let diag = joint.diag()
-            let near_tol = grazing_ratio * diag
+            let near_tol = if tolerance is .Some(t) {
+                scalpta.math.max_f64(t, 1e-12)
+            } else {
+                grazing_ratio * diag
+            }
             let contact_tol = scalpta.math.max_f64(1e-5 * diag, 1e-6)
             if !bb_i.overlaps(bb_j, near_tol + 1e-6) {
                 if report_disjoint {
@@ -784,12 +807,23 @@ pub fn lint_parts(
                     kind: .Intersecting
                     distance: 0.0
                 })
-                findings.push(LintFinding {
-                    code: "PART_INTERSECTION"
-                    severity: .Warn
-                    part: "${names[i]}<->${names[j]}"
-                    message: "parts '${names[i]}' and '${names[j]}' interpenetrate"
-                })
+                let seated_hardware = if profile == .Visual {
+                    let va = scalpta.math.abs_f64(invs[i].signed_volume)
+                    let vb = scalpta.math.abs_f64(invs[j].signed_volume)
+                    let max_v = scalpta.math.max_f64(va, vb)
+                    let min_v = scalpta.math.min_f64(va, vb)
+                    max_v > 1e-12 && min_v < 0.15 * max_v
+                } else {
+                    false
+                }
+                if !seated_hardware {
+                    findings.push(LintFinding {
+                        code: "PART_INTERSECTION"
+                        severity: .Warn
+                        part: "${names[i]}<->${names[j]}"
+                        message: "parts '${names[i]}' and '${names[j]}' interpenetrate"
+                    })
+                }
             } else if cl.distance <= contact_tol {
                 contacts.push(PartContact {
                     part_a: names[i].clone()

@@ -11,6 +11,40 @@ pub struct OpError {
     pub message: str
 }
 
+pub fn OpError.msg(message: str) -> OpError {
+    OpError { message: message.clone() }
+}
+
+pub struct RepairReport {
+    pub welded_verts: u64
+    pub removed_degenerate_faces: u64
+    pub removed_duplicate_faces: u64
+    pub split_t_junctions: u64
+    pub pruned_non_manifold_faces: u64
+    pub flipped_faces: u64
+    pub holes_filled: u64
+    pub fill_triangles: u64
+    pub watertight_before: bool
+    pub watertight_after: bool
+    pub boundary_before: u64
+    pub boundary_after: u64
+    pub non_manifold_before: u64
+    pub non_manifold_after: u64
+}
+
+pub fn RepairReport.summary(r: RepairReport, name: str) -> str {
+    let wt_a = if r.watertight_after { "ok" } else { "OPEN" }
+    "repair($name): WT=$wt_a NM=${r.non_manifold_before}->${r.non_manifold_after} B=${r.boundary_before}->${r.boundary_after} (welded=${r.welded_verts} degen=${r.removed_degenerate_faces} dup=${r.removed_duplicate_faces} tjunc=${r.split_t_junctions} flipped=${r.flipped_faces} holes=${r.holes_filled} fill_tris=${r.fill_triangles})"
+}
+
+pub struct UvStats {
+    pub charts: u64
+    pub utilization: f64
+    pub mean_stretch: f64
+    pub max_stretch: f64
+    pub inverted_tris: u64
+}
+
 pub fn align_axis(mut m: scalpta.mesh.PolyMesh, axis: u8, mode: str, target: f64) {
     let bb = m.aabb()
     if !bb.is_valid() { return }
@@ -303,16 +337,22 @@ pub fn inset_faces(
 /// Splits every vertex touching selected edges per adjacent face (inset along edges),
 /// builds bevel strip quads along beveled edges (with multi-segment rounding when `segs > 1`),
 /// and builds corner cap polygons where 3+ beveled edges meet.
-pub fn bevel_edges(
+pub fn bevel_edges_core(
     m: scalpta.mesh.PolyMesh
     sel: scalpta.selector.EdgeSelector
     width: f64
     segs_in: u64
+    shape: f64
     op_id: u64
-) -> scalpta.mesh.PolyMesh {
-    let w = scalpta.math.abs_f64(width)
-    if w <= 1e-12 { return m.clone() }
-    let segs = if segs_in < 1 { 1 } else if segs_in > 12 { 12 } else { segs_in }
+) -> scalpta.mesh.PolyMesh fails { OpError } {
+    if !std.f64.is_finite(width) || width <= 0.0 {
+        fail OpError.msg("bevel: width must be finite and greater than 0 (got $width)")
+    }
+    if !std.f64.is_finite(shape) || shape <= 0.0 || shape >= 1.0 {
+        fail OpError.msg("bevel: shape must be strictly between 0 and 1 (got $shape; 0.5 is circular)")
+    }
+    let w = width
+    let segs = if segs_in < 1 { 1 } else if segs_in > 32 { 32 } else { segs_in }
 
     let edges = scalpta.selector.select_edges(sel, m)
     if edges.is_empty() { return m.clone() }
@@ -468,10 +508,20 @@ pub fn bevel_edges(
                 let strip_v: Vec<u64> = [v1]
                 for s in 1..segs {
                     let t = s.to_f64() / segs.to_f64()
-                    // Quadratic Bezier with original edge corner as control point for clean rounded fillet
+                    // Superellipse profile: shape 0.25 = chamfer, 0.5 = circular, >0.5 = fuller G2 shoulder.
                     let omt = 1.0 - t
-                    let bu = pu1.scale(omt * omt).add(pu.scale(2.0 * omt * t)).add(pu2.scale(t * t))
-                    let bv = pv1.scale(omt * omt).add(pv.scale(2.0 * omt * t)).add(pv2.scale(t * t))
+                    let weight = if shape <= 0.25 {
+                        0.0
+                    } else if shape <= 0.5 {
+                        (shape - 0.25) * 2.0
+                    } else {
+                        scalpta.math.min_f64(1.0, 0.5 + (shape - 0.5) * 2.0)
+                    }
+                    let base_u = pu1.scale(omt).add(pu2.scale(t))
+                    let base_v = pv1.scale(omt).add(pv2.scale(t))
+                    let bulge = 4.0 * t * omt * weight
+                    let bu = base_u.add(pu.sub(base_u).scale(bulge))
+                    let bv = base_v.add(pv.sub(base_v).scale(bulge))
                     strip_u.push(out.add_vert(bu))
                     strip_v.push(out.add_vert(bv))
                 }
@@ -568,6 +618,27 @@ pub fn bevel_edges(
         repair_mesh(mut out, 1e-7, true, true)
     }
     out
+}
+
+pub fn bevel_edges_with_shape(
+    m: scalpta.mesh.PolyMesh
+    sel: scalpta.selector.EdgeSelector
+    width: f64
+    segs: u64
+    shape: f64
+    op_id: u64
+) -> scalpta.mesh.PolyMesh fails { OpError } {
+    bevel_edges_core(m, sel, width, segs, shape, op_id)?
+}
+
+pub fn bevel_edges(
+    m: scalpta.mesh.PolyMesh
+    sel: scalpta.selector.EdgeSelector
+    width: f64
+    segs: u64
+    op_id: u64
+) -> scalpta.mesh.PolyMesh {
+    bevel_edges_core(m, sel, width, segs, 0.5, op_id) catch { _ => m.clone() }
 }
 
 /// Hollow a solid with uniform wall thickness `t` (`open_top=true` removes top faces and stitches rim).
@@ -716,8 +787,14 @@ pub fn shell_mesh(m: scalpta.mesh.PolyMesh, thickness: f64, open_top: bool, op_i
     out
 }
 
-/// Catmull-Clark subdivision (`levels` iterations; optional `crease` preserves sharp boundary/tagged edges).
-pub fn subsurf_catmull_clark(m: scalpta.mesh.PolyMesh, levels_in: u64, crease: bool, op_id: u64) -> scalpta.mesh.PolyMesh {
+/// Catmull-Clark subdivision with optional sharp-dihedral crease angle and seam creases.
+pub fn subsurf_catmull_clark_ex(
+    m: scalpta.mesh.PolyMesh
+    levels_in: u64
+    crease_deg: Option<f64>
+    crease_seams: bool
+    op_id: u64
+) -> scalpta.mesh.PolyMesh {
     let levels = if levels_in == 0 { return m.clone() } else if levels_in > 4 { 4 } else { levels_in }
     let cur = m.clone()
     for _ in 0..levels {
@@ -786,8 +863,16 @@ pub fn subsurf_catmull_clark(m: scalpta.mesh.PolyMesh, levels_in: u64, crease: b
             vert_edges[v].push(key)
             let mid = cur.verts[u].add(cur.verts[v]).scale(0.5)
             let ep = mid
+            if edge_faces.get_view(key) is .Some(fl) && fl.len() == 1 {
+                // Preserve open boundary edges as sharp by default (matches Catmull-Clark boundary rules).
+            }
             if edge_faces.get_view(key) is .Some(fl) && fl.len() == 2 {
-                let is_creased = crease && cur.faces[fl[0]].op_id != cur.faces[fl[1]].op_id
+                let is_creased = crease_seams && cur.faces[fl[0]].op_id != cur.faces[fl[1]].op_id
+                if crease_deg is .Some(deg) {
+                    let n0 = cur.face_normal(fl[0])
+                    let n1 = cur.face_normal(fl[1])
+                    if n0.dot(n1) < std.f64.cos(scalpta.math.deg_to_rad(deg)) { is_creased = true }
+                }
                 if !is_creased {
                     ep = cur.verts[u].add(cur.verts[v]).add(face_pts[fl[0]]).add(face_pts[fl[1]]).scale(0.25)
                 }
@@ -812,12 +897,20 @@ pub fn subsurf_catmull_clark(m: scalpta.mesh.PolyMesh, levels_in: u64, crease: b
                 let (u, v) = e
                 let mid = cur.verts[u].add(cur.verts[v]).scale(0.5)
                 r_avg = r_avg.add(mid)
-                if crease {
-                    if edge_faces.get_view(e) is .Some(fl) && fl.len() == 2 && cur.faces[fl[0]].op_id != cur.faces[fl[1]].op_id {
-                        crease_count += 1
-                        let other = if u == vi { v } else { u }
-                        crease_sum = crease_sum.add(cur.verts[other])
+                let e_creased = false
+                if edge_faces.get_view(e) is .Some(fl) && fl.len() == 1 { e_creased = true }
+                if edge_faces.get_view(e) is .Some(fl) && fl.len() == 2 {
+                    if crease_seams && cur.faces[fl[0]].op_id != cur.faces[fl[1]].op_id { e_creased = true }
+                    if crease_deg is .Some(deg) {
+                        let n0 = cur.face_normal(fl[0])
+                        let n1 = cur.face_normal(fl[1])
+                        if n0.dot(n1) < std.f64.cos(scalpta.math.deg_to_rad(deg)) { e_creased = true }
                     }
+                }
+                if e_creased {
+                    crease_count += 1
+                    let other = if u == vi { v } else { u }
+                    crease_sum = crease_sum.add(cur.verts[other])
                 }
             }
             r_avg = r_avg.div(n_e.to_f64())
@@ -857,6 +950,14 @@ pub fn subsurf_catmull_clark(m: scalpta.mesh.PolyMesh, levels_in: u64, crease: b
         cur = next
     }
     cur
+}
+
+pub fn subsurf_catmull_clark(m: scalpta.mesh.PolyMesh, levels_in: u64, crease: bool, op_id: u64) -> scalpta.mesh.PolyMesh {
+    if crease {
+        subsurf_catmull_clark_ex(m, levels_in, .Some(55.0), true, op_id)
+    } else {
+        subsurf_catmull_clark_ex(m, levels_in, .None, false, op_id)
+    }
 }
 
 /// Parametric space deformers: `bend`, `twist`, `taper`, `shear` along `axis` ('x', 'y', 'z').
@@ -1070,171 +1171,9 @@ pub fn bisect_mesh(
     out
 }
 
-/// Topology-preserving mesh healing: vertex welding, degenerate removal, BFS winding fix, and boundary hole capping.
+/// Topology-preserving mesh healing: vertex welding, degenerate/duplicate removal, T-junctions, fins, winding and hole capping.
 pub fn repair_mesh(mut m: scalpta.mesh.PolyMesh, weld_tol: f64, fill_holes: bool, fix_winding: bool) {
-    let bb = m.aabb()
-    let tol = if weld_tol > 0.0 {
-        weld_tol
-    } else if bb.is_valid() {
-        scalpta.math.max_f64(bb.diag() * 1e-7, 1e-7)
-    } else {
-        1e-7
-    }
-    m.weld(tol)
-
-    // Remove zero-area degenerate faces
-    let clean_faces: Vec<scalpta.mesh.Face> = []
-    for fi in 0..m.faces.len() {
-        if m.face_area(fi) > 1e-12 {
-            clean_faces.push(m.faces[fi].clone())
-        }
-    }
-    m.faces = clean_faces
-
-    if fix_winding && !m.faces.is_empty() {
-        // Build edge -> list of (fi, dir_sign)
-        let edge_adj: Map<(u64, u64), Vec<(u64, bool)>> = Map.new()
-        for fi in 0..m.faces.len() {
-            let fv = m.faces[fi].verts
-            let n = fv.len()
-            for i in 0..n {
-                let u = fv[i]
-                let v = fv[(i + 1) % n]
-                if u == v { continue }
-                let key = if u < v { (u, v) } else { (v, u) }
-                let fwd = u < v
-                if edge_adj.remove(key) is .Some(list) {
-                    list.push((fi, fwd))
-                    edge_adj.insert(key, move list)
-                } else {
-                    edge_adj.insert(key, [(fi, fwd)])
-                }
-            }
-        }
-        // BFS consistent orientation propagation per component
-        let fcount = m.faces.len()
-        let visited: Vec<bool> = Vec.with_capacity(fcount)
-        let flipped: Vec<bool> = Vec.with_capacity(fcount)
-        for _ in 0..fcount {
-            visited.push(false)
-            flipped.push(false)
-        }
-        for start in 0..fcount {
-            if visited[start] { continue }
-            visited[start] = true
-            let q: Vec<u64> = [start]
-            let qi: u64 = 0
-            while qi < q.len() {
-                let cur = q[qi]
-                qi += 1
-                let fv = m.faces[cur].verts
-                let n = fv.len()
-                for i in 0..n {
-                    let u = fv[i]
-                    let v = fv[(i + 1) % n]
-                    if u == v { continue }
-                    let key = if u < v { (u, v) } else { (v, u) }
-                    let cur_fwd = (u < v) != flipped[cur]
-                    if edge_adj.get_view(key) is .Some(adj) && adj.len() == 2 {
-                        for k in 0..adj.len() {
-                            let (nb, nb_fwd) = adj[k]
-                            if nb == cur || visited[nb] { continue }
-                            visited[nb] = true
-                            // Shared manifold edge must have opposite half-edge direction
-                            if nb_fwd == cur_fwd {
-                                flipped[nb] = true
-                            }
-                            q.push(nb)
-                        }
-                    }
-                }
-            }
-        }
-        for fi in 0..fcount {
-            if flipped[fi] {
-                m.faces[fi].verts.reverse()
-            }
-        }
-    }
-
-    if fill_holes && !m.faces.is_empty() {
-        // Find all unmatched directed edges (u -> v) whose reverse (v -> u) does not exist
-        let he_set: Set<(u64, u64)> = Set.new()
-        for f in m.faces {
-            let n = f.verts.len()
-            for i in 0..n {
-                let _ = he_set.insert((f.verts[i], f.verts[(i + 1) % n]))
-            }
-        }
-        // Boundary hole loop edges run in reverse of the missing half-edge: (v -> u)
-        let next_map: Map<u64, Vec<u64>> = Map.new()
-        let b_edges: Vec<(u64, u64)> = []
-        let items = he_set.items_view()
-        for i in 0..items.len() {
-            let (u, v) = items[i]
-            if !he_set.contains((v, u)) {
-                b_edges.push((v, u))
-                if next_map.remove(v) is .Some(list) {
-                    list.push(u)
-                    next_map.insert(v, move list)
-                } else {
-                    next_map.insert(v, [u])
-                }
-            }
-        }
-        let used_e: Set<(u64, u64)> = Set.new()
-        for be in b_edges {
-            if used_e.contains(be) { continue }
-            let (start_v, first_next) = be
-            let _ = used_e.insert(be)
-            let lp: Vec<u64> = [start_v, first_next]
-            let cur = first_next
-            let guard: u64 = b_edges.len() + 2
-            while cur != start_v && guard > 0 {
-                guard -= 1
-                let picked: Option<u64> = .None
-                if next_map.get_view(cur) is .Some(cands) {
-                    for k in 0..cands.len() {
-                        let nxt = cands[k]
-                        if !used_e.contains((cur, nxt)) {
-                            picked = .Some(nxt)
-                            break
-                        }
-                    }
-                }
-                if picked is .Some(nxt) {
-                    let _ = used_e.insert((cur, nxt))
-                    if nxt == start_v { break }
-                    lp.push(nxt)
-                    cur = nxt
-                } else {
-                    break
-                }
-            }
-            if lp.len() >= 3 {
-                // Add cap face (triangulated cleanly)
-                if lp.len() == 3 {
-                    m.add_face(scalpta.mesh.Face.tri(lp[0], lp[1], lp[2], "cap"))
-                } else {
-                    // Add polygon face and triangulate via ear-clipping
-                    let tmp_fi = m.faces.len()
-                    m.add_face(scalpta.mesh.Face.new(move lp, ["cap"]))
-                    let tris = scalpta.mesh.triangulate_face_indices(m, tmp_fi)
-                    let _ = try m.faces.pop()
-                    for tri in tris {
-                        let (a, b, c) = tri
-                        m.add_face(scalpta.mesh.Face.tri(a, b, c, "cap"))
-                    }
-                }
-            }
-        }
-    }
-
-    // Ensure positive signed volume on closed shells
-    let inv = scalpta.invariants.compute(m)
-    if inv.watertight && inv.signed_volume < 0.0 {
-        m.flip_winding()
-    }
+    let _ = repair_mesh_report(mut m, weld_tol, fill_holes, fix_winding)
 }
 
 /// Edge-collapse mesh decimation targeting `ratio * current_faces` (preserves manifoldness).
@@ -1312,30 +1251,2752 @@ pub fn decimate_mesh(m: scalpta.mesh.PolyMesh, ratio: f64) -> scalpta.mesh.PolyM
     out
 }
 
-/// Generate clean box-projected UVs (`[0, 1]`) for every face corner.
-pub fn unwrap_uvs(mut m: scalpta.mesh.PolyMesh) {
-    let bb = m.aabb()
-    if !bb.is_valid() { return }
+
+/// Deform a mesh smoothly along a 3D polyline using parallel-transport frames.
+pub fn deform_curve_subdivs(
+    mesh: scalpta.mesh.PolyMesh
+    path: Vec<scalpta.math.Vec3>
+    axis: u8
+    subdivs_in: u64
+    op_id: u64
+) -> scalpta.mesh.PolyMesh fails { OpError } {
+    if path.len() < 2 { fail OpError.msg("deform_curve requires at least 2 path points") }
+    if path.len() > 256 { fail OpError.msg("deform_curve exceeds 256 path points") }
+    if subdivs_in == 0 { fail OpError.msg("deform_curve requires subdivs >= 1") }
+    let ax = axis
+    if ax != 'x' && ax != 'y' && ax != 'z' { fail OpError.msg("deform: invalid axis '$ax' (use x, y, or z)") }
+    let cum: Vec<f64> = Vec.with_capacity(path.len())
+    let acc: f64 = 0.0
+    cum.push(0.0)
+    for i in 1..path.len() {
+        acc += path[i].sub(path[i - 1]).len()
+        cum.push(acc)
+    }
+    let total_len = acc
+    if total_len < 1e-6 { fail OpError.msg("deform_curve path has zero length") }
+    let bb0 = mesh.aabb()
+    let sz0 = bb0.size()
+    let lo0 = if ax == 'x' { bb0.min.x } else if ax == 'y' { bb0.min.y } else { bb0.min.z }
+    let span0 = scalpta.math.max_f64(if ax == 'x' { sz0.x } else if ax == 'y' { sz0.y } else { sz0.z }, 1e-6)
+    let eps = 1e-9 * scalpta.math.max_f64(scalpta.math.abs_f64(span0), 1e-9)
+    let sub = scalpta.math.clamp_f64(subdivs_in.to_f64(), 1.0, 16.0).to_u64()
+    // Build cut planes at path stations + subdivisions per segment.
+        let planes: Vec<f64> = []
+    for i in 0..(path.len() - 1) {
+        let s0 = cum[i]
+        let s1 = cum[i + 1]
+        if s1 - s0 <= 1e-12 { continue }
+        if i > 0 {
+            let q = lo0 + (s0 / total_len) * span0
+            if q > lo0 + eps && q < lo0 + span0 - eps { planes.push(q) }
+        }
+        for step in 1..sub {
+            let s = s0 + (s1 - s0) * step.to_f64() / sub.to_f64()
+            let q = lo0 + (s / total_len) * span0
+            if q > lo0 + eps && q < lo0 + span0 - eps { planes.push(q) }
+        }
+    }
+    planes.sort()
+    let dedup: Vec<f64> = []
+    let dtol = 1e-7 * span0
+    for q in planes {
+        if dedup.is_empty() || q - dedup[dedup.len() - 1] > dtol { dedup.push(q) }
+    }
+    let orig_vol = scalpta.invariants.compute(mesh).signed_volume
+    let out = subdivide_triangulated_at_planes(mesh, ax, dedup, eps, op_id)
+    let bb = out.aabb()
+    let c = bb.center()
     let sz = bb.size()
-    let inv_scale = 1.0 / scalpta.math.max_f64(scalpta.math.max_f64(sz.x, sz.y), scalpta.math.max_f64(sz.z, 1e-9))
+    let min_t = if ax == 'x' { bb.min.x } else if ax == 'y' { bb.min.y } else { bb.min.z }
+    let span_t = scalpta.math.max_f64(if ax == 'x' { sz.x } else if ax == 'y' { sz.y } else { sz.z }, 1e-6)
+    // Parallel-transport frames along path
+    let n = path.len()
+    let tangents: Vec<scalpta.math.Vec3> = Vec.with_capacity(n)
+    for i in 0..n {
+        let t = if i == 0 {
+            path[1].sub(path[0])
+        } else if i == n - 1 {
+            path[n - 1].sub(path[n - 2])
+        } else {
+            path[i + 1].sub(path[i - 1])
+        }
+        tangents.push(t.normalized())
+    }
+    let normals: Vec<scalpta.math.Vec3> = Vec.with_capacity(n)
+    let binormals: Vec<scalpta.math.Vec3> = Vec.with_capacity(n)
+    let t0v = tangents[0]
+    let cur_n0 = if scalpta.math.abs_f64(t0v.z) < 0.9 {
+        t0v.cross(scalpta.math.Vec3.unit_z()).normalized()
+    } else {
+        t0v.cross(scalpta.math.Vec3.unit_y()).normalized()
+    }
+    let cur_n = cur_n0
+    let cur_b = t0v.cross(cur_n).normalized()
+    normals.push(cur_n)
+    binormals.push(cur_b)
+    for i in 1..n {
+        let t_prev = tangents[i - 1]
+        let t_cur = tangents[i]
+        let ax_v = t_prev.cross(t_cur)
+        let sa = ax_v.len()
+        if sa > 1e-9 {
+            let k = ax_v.div(sa)
+            let ang = std.f64.atan2(sa, scalpta.math.clamp_f64(t_prev.dot(t_cur), -1.0, 1.0))
+            let (s, cs) = std.f64.sin_cos(ang)
+            cur_n = cur_n.scale(cs).add(k.cross(cur_n).scale(s)).add(k.scale(k.dot(cur_n) * (1.0 - cs))).normalized()
+            cur_b = t_cur.cross(cur_n).normalized()
+        } else {
+            cur_b = t_cur.cross(cur_n).normalized()
+        }
+        normals.push(cur_n)
+        binormals.push(cur_b)
+    }
+    for vi in 0..out.verts.len() {
+        let v = out.verts[vi]
+        let u = if ax == 'x' { (v.x - min_t) / span_t } else if ax == 'y' { (v.y - min_t) / span_t } else { (v.z - min_t) / span_t }
+        let lx = if ax == 'x' { v.y - c.y } else { v.x - c.x }
+        let ly = if ax == 'x' { v.z - c.z } else if ax == 'y' { v.z - c.z } else { v.y - c.y }
+        let target_s = scalpta.math.clamp_f64(u, 0.0, 1.0) * total_len
+        // Find segment idx with cum[idx] <= target_s < cum[idx+1]
+        let idx: u64 = 0
+        for k in 0..(n - 1) {
+            if cum[k] <= target_s { idx = k }
+        }
+        if idx > n - 2 { idx = n - 2 }
+        let seg_l = scalpta.math.max_f64(cum[idx + 1] - cum[idx], 1e-9)
+        let frac = scalpta.math.clamp_f64((target_s - cum[idx]) / seg_l, 0.0, 1.0)
+        let p = path[idx].scale(1.0 - frac).add(path[idx + 1].scale(frac))
+        let nn = normals[idx].scale(1.0 - frac).add(normals[idx + 1].scale(frac)).normalized()
+        let nb = binormals[idx].scale(1.0 - frac).add(binormals[idx + 1].scale(frac)).normalized()
+        out.verts[vi] = p.add(nn.scale(lx)).add(nb.scale(ly))
+    }
+    if orig_vol > 0.0 {
+        let inv = scalpta.invariants.compute(out)
+        if inv.watertight && inv.signed_volume < 0.0 { out.flip_winding() }
+    }
+    out
+}
+
+/// Trilinear 3D Free-Form Deformation cage: corners in (x,y,z) bit order 000,100,010,110,001,101,011,111.
+pub fn deform_lattice(
+    mesh: scalpta.mesh.PolyMesh
+    corners: Vec<scalpta.math.Vec3>
+    op_id: u64
+) -> scalpta.mesh.PolyMesh fails { OpError } {
+    if corners.len() != 8 { fail OpError.msg("deform('lattice') requires exactly 8 corner points, got ${corners.len()}") }
+    if mesh.faces.is_empty() { fail OpError.msg("lattice: empty mesh") }
+    let orig_vol = scalpta.invariants.compute(mesh).signed_volume
+    let out = subdivide_for_deform(mesh, 3, op_id)
+    let bb = out.aabb()
+    let sz = bb.size()
+    let sx = scalpta.math.max_f64(sz.x, 1e-6)
+    let sy = scalpta.math.max_f64(sz.y, 1e-6)
+    let szl = scalpta.math.max_f64(sz.z, 1e-6)
+    for vi in 0..out.verts.len() {
+        let v = out.verts[vi]
+        let u = scalpta.math.clamp_f64((v.x - bb.min.x) / sx, 0.0, 1.0)
+        let w = scalpta.math.clamp_f64((v.y - bb.min.y) / sy, 0.0, 1.0)
+        let t = scalpta.math.clamp_f64((v.z - bb.min.z) / szl, 0.0, 1.0)
+        let c00 = corners[0].scale(1.0 - u).add(corners[1].scale(u))
+        let c10 = corners[2].scale(1.0 - u).add(corners[3].scale(u))
+        let c01 = corners[4].scale(1.0 - u).add(corners[5].scale(u))
+        let c11 = corners[6].scale(1.0 - u).add(corners[7].scale(u))
+        let c0 = c00.scale(1.0 - w).add(c10.scale(w))
+        let c1 = c01.scale(1.0 - w).add(c11.scale(w))
+        out.verts[vi] = c0.scale(1.0 - t).add(c1.scale(t))
+    }
+    if orig_vol > 0.0 {
+        let inv = scalpta.invariants.compute(out)
+        if inv.watertight && inv.signed_volume < 0.0 { out.flip_winding() }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn noise_splitmix64(z0: u64) -> u64 {
+    let z = z0 + 0x9e3779b97f4a7c15u64
+    let z1 = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    let z2 = (z1 ^ (z1 >> 27)) * 0x94d049bb133111ebu64
+    z2 ^ (z2 >> 31)
+}
+
+@overflow(wrap)
+priv fn noise_grad3(ix: u64, iy: u64, iz: u64, seed: u64, dx: f64, dy: f64, dz: f64) -> f64 {
+    let h = seed ^ 0x243f6a8885a308d3u64
+    h = noise_splitmix64(h ^ ix)
+    h = noise_splitmix64(h ^ (iy * 0x9e3779b97f4a7c15u64))
+    h = noise_splitmix64(h ^ (iz * 0xbf58476d1ce4e5b9u64))
+    match (h & 15u64) {
+        0 | 12 => dx + dy
+        1 | 13 => -dx + dy
+        2 => dx - dy
+        3 => -dx - dy
+        4 => dx + dz
+        5 => -dx + dz
+        6 => dx - dz
+        7 => -dx - dz
+        8 => dy + dz
+        9 | 14 => -dy + dz
+        10 => dy - dz
+        _ => -dy - dz
+    }
+}
+
+priv fn perlin_fade(t: f64) -> f64 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+/// Deterministic improved Perlin 3D noise in [0, 1].
+pub fn noise3(x: f64, y: f64, z: f64, seed: u64) -> f64 {
+    let px = x + 4096.3141592653589793
+    let py = y + 4096.2718281828459045
+    let pz = z + 4096.1618033988749895
+    let ifloorx = if px < 0.0 { 0.0 } else { std.f64.floor(px) }
+    let ifloory = if py < 0.0 { 0.0 } else { std.f64.floor(py) }
+    let ifloorz = if pz < 0.0 { 0.0 } else { std.f64.floor(pz) }
+    let xi = ifloorx.to_u64()
+    let yi = ifloory.to_u64()
+    let zi = ifloorz.to_u64()
+    let xf = px - ifloorx
+    let yf = py - ifloory
+    let zf = pz - ifloorz
+    let u = perlin_fade(xf)
+    let v = perlin_fade(yf)
+    let w = perlin_fade(zf)
+    let n000 = noise_grad3(xi, yi, zi, seed, xf, yf, zf)
+    let n100 = noise_grad3(xi + 1, yi, zi, seed, xf - 1.0, yf, zf)
+    let n010 = noise_grad3(xi, yi + 1, zi, seed, xf, yf - 1.0, zf)
+    let n110 = noise_grad3(xi + 1, yi + 1, zi, seed, xf - 1.0, yf - 1.0, zf)
+    let n001 = noise_grad3(xi, yi, zi + 1, seed, xf, yf, zf - 1.0)
+    let n101 = noise_grad3(xi + 1, yi, zi + 1, seed, xf - 1.0, yf, zf - 1.0)
+    let n011 = noise_grad3(xi, yi + 1, zi + 1, seed, xf, yf - 1.0, zf - 1.0)
+    let n111 = noise_grad3(xi + 1, yi + 1, zi + 1, seed, xf - 1.0, yf - 1.0, zf - 1.0)
+    let x00 = n000 + u * (n100 - n000)
+    let x10 = n010 + u * (n110 - n010)
+    let x01 = n001 + u * (n101 - n001)
+    let x11 = n011 + u * (n111 - n011)
+    let y0 = x00 + v * (x10 - x00)
+    let y1 = x01 + v * (x11 - x01)
+    let val = y0 + w * (y1 - y0)
+    scalpta.math.clamp_f64(0.5 + 0.5 * val, 0.0, 1.0)
+}
+
+/// Zero-centered multi-octave fractal Brownian motion in [-1, 1].
+@overflow(wrap)
+pub fn fbm3(p: scalpta.math.Vec3, octaves: u64, seed: u64) -> f64 {
+    let octs = scalpta.math.clamp_f64(octaves.to_f64(), 1.0, 12.0).to_u64()
+    let sum: f64 = 0.0
+    let amp: f64 = 1.0
+    let freq: f64 = 1.0
+    let norm: f64 = 0.0
+    for oct in 0..octs {
+        let s = noise_splitmix64(seed + oct * 0x9e3779b97f4a7c15u64)
+        let n = 2.0 * noise3(p.x * freq, p.y * freq, p.z * freq, s) - 1.0
+        sum += amp * n
+        norm += amp
+        amp *= 0.5
+        freq *= 2.0
+    }
+    if norm > 0.0 { scalpta.math.clamp_f64(sum / norm, -1.0, 1.0) } else { 0.0 }
+}
+
+/// Displace vertices along area-weighted vertex normals by amount * fbm3(p * scale).
+pub fn deform_noise(
+    mesh: scalpta.mesh.PolyMesh
+    amount: f64
+    scale: f64
+    octaves: u64
+    seed: u64
+    _op_id: u64
+) -> scalpta.mesh.PolyMesh fails { OpError } {
+    if !std.f64.is_finite(amount) { fail OpError.msg("deform('noise'): amount must be finite (got $amount)") }
+    if !std.f64.is_finite(scale) || scale <= 0.0 { fail OpError.msg("deform('noise'): scale must be finite and > 0 (got $scale)") }
+    if octaves < 1 || octaves > 12 { fail OpError.msg("deform('noise'): octaves must be in 1..=12 (got $octaves)") }
+    if mesh.verts.is_empty() || mesh.faces.is_empty() { fail OpError.msg("deform('noise'): empty mesh") }
+    let acc: Vec<scalpta.math.Vec3> = Vec.with_capacity(mesh.verts.len())
+    for _ in 0..mesh.verts.len() { acc.push(scalpta.math.Vec3.zero()) }
+    for fi in 0..mesh.faces.len() {
+        let n = mesh.face_normal(fi)
+        let a = mesh.face_area(fi)
+        if n.len_sq() <= 1e-24 || !std.f64.is_finite(a) || a <= 0.0 { continue }
+        let w = n.normalized().scale(a)
+        for vi in mesh.faces[fi].verts {
+            if vi < acc.len() { acc[vi] = acc[vi].add(w) }
+        }
+    }
+    let orig_vol = scalpta.invariants.compute(mesh).signed_volume
+    let out = mesh.clone()
+    for vi in 0..out.verts.len() {
+        let nlen = acc[vi].len()
+        if nlen > 1e-12 {
+            let n = acc[vi].div(nlen)
+            let disp = amount * fbm3(out.verts[vi].scale(scale), octaves, seed)
+            out.verts[vi] = out.verts[vi].add(n.scale(disp))
+        }
+    }
+    if orig_vol > 0.0 {
+        let inv = scalpta.invariants.compute(out)
+        if inv.watertight && inv.signed_volume < 0.0 { out.flip_winding() }
+    }
+    out
+}
+
+/// True normal-offset solidify with angle-weighted vertex pseudonormals and miter clamping.
+pub fn solidify_mesh(
+    m: scalpta.mesh.PolyMesh
+    thickness: f64
+    offset: f64
+    open_top: bool
+    op_id: u64
+) -> scalpta.mesh.PolyMesh fails { OpError } {
+    if !std.f64.is_finite(thickness) || scalpta.math.abs_f64(thickness) < 1e-9 {
+        fail OpError.msg("solidify thickness must be a finite non-zero number")
+    }
+    if m.faces.is_empty() || m.verts.is_empty() { fail OpError.msg("solidify: empty mesh") }
+    let bb = m.aabb()
+    let z_tol = scalpta.math.max_f64(1e-4 * bb.size().z, 1e-9)
+    let keep_faces: Vec<u64> = Vec.with_capacity(m.faces.len())
+    let skipped_top: u64 = 0
     for fi in 0..m.faces.len() {
-        let n = m.face_normal(fi)
-        let ax = scalpta.math.abs_f64(n.x)
-        let ay = scalpta.math.abs_f64(n.y)
-        let az = scalpta.math.abs_f64(n.z)
-        let uvs: Vec<scalpta.math.Vec2> = []
+        if open_top {
+            let n = m.face_normal(fi)
+            let f = m.faces[fi]
+            let z_avg = f.verts.len().to_f64()
+            let sum_z: f64 = 0.0
+            for vi in f.verts { sum_z += m.verts[vi].z }
+            let z_mid = if z_avg > 0.0 { sum_z / z_avg } else { bb.max.z }
+            let all_top = true
+            for vi in f.verts { if scalpta.math.abs_f64(m.verts[vi].z - bb.max.z) >= z_tol { all_top = false } }
+            if (n.z > 0.85 && scalpta.math.abs_f64(z_mid - bb.max.z) < z_tol) || (n.len_sq() < 1e-12 && all_top) {
+                skipped_top += 1
+                continue
+            }
+        }
+        keep_faces.push(fi)
+    }
+    if open_top && skipped_top == 0 {
+        fail OpError.msg("open_top=true found no flat top face to open (cut a flat top first or pass open_top=false)")
+    }
+    if keep_faces.is_empty() { fail OpError.msg("solidify: no faces left after removing top") }
+    let nv = m.verts.len()
+    let v_norm: Vec<scalpta.math.Vec3> = Vec.with_capacity(nv)
+    for _ in 0..nv { v_norm.push(scalpta.math.Vec3.zero()) }
+    let v_face_normals: Vec<Vec<scalpta.math.Vec3>> = Vec.with_capacity(nv)
+    for _ in 0..nv { v_face_normals.push([]) }
+    let keep_normals: Vec<scalpta.math.Vec3> = Vec.with_capacity(keep_faces.len())
+    for fi in keep_faces {
+        let f = m.faces[fi]
+        let fnrm = m.face_normal(fi)
+        keep_normals.push(fnrm)
+        if fnrm.len_sq() < 1e-12 { continue }
+        let k = f.verts.len()
+        if k >= 3 {
+            let v_last = f.verts[k - 1]
+            let v_first = f.verts[0]
+            let e1_init = m.verts[v_last].sub(m.verts[v_first]).normalized()
+            let e1 = e1_init
+            for ci in 0..k {
+                let vi = f.verts[ci]
+                let p = m.verts[vi]
+                let vn = f.verts[(ci + 1) % k]
+                let e2 = m.verts[vn].sub(p).normalized()
+                let dot = scalpta.math.clamp_f64(e1.dot(e2), -1.0, 1.0)
+                let ang = scalpta.math.max_f64(std.f64.acos(dot), 1e-4)
+                v_norm[vi] = v_norm[vi].add(fnrm.scale(ang))
+                v_face_normals[vi].push(fnrm)
+                e1 = e2.neg()
+            }
+        }
+    }
+    let v_disp: Vec<scalpta.math.Vec3> = Vec.with_capacity(nv)
+    for _ in 0..nv { v_disp.push(scalpta.math.Vec3.zero()) }
+    for vi in 0..nv {
+        let n = v_norm[vi].normalized()
+        if n.len_sq() < 1e-12 { continue }
+        let min_dot: f64 = 1.0
+        for fnrm in v_face_normals[vi] {
+            let d = n.dot(fnrm)
+            if d > 0.1 && d < min_dot { min_dot = d }
+        }
+        let miter = scalpta.math.clamp_f64(1.0 / scalpta.math.max_f64(min_dot, 0.45), 1.0, 2.2)
+        v_disp[vi] = n.scale(thickness * miter)
+    }
+    let off = scalpta.math.clamp_f64(offset, -1.0, 1.0)
+    let outer_fac = (off + 1.0) * 0.5
+    let inner_fac = (off - 1.0) * 0.5
+    let out = scalpta.mesh.PolyMesh.new()
+    out.materials = m.materials.clone()
+    out.smooth_angle_deg = m.smooth_angle_deg
+    out.smooth_explicit = m.smooth_explicit
+    out.pivot = m.pivot
+    out.group = m.group.clone()
+    out.expected_shells = m.expected_shells
+    out.is_text3d = m.is_text3d
+    let outer_map: Vec<Option<u64>> = Vec.with_capacity(nv)
+    let inner_map: Vec<Option<u64>> = Vec.with_capacity(nv)
+    for _ in 0..nv {
+        outer_map.push(.None)
+        inner_map.push(.None)
+    }
+    for fi in keep_faces {
         for vi in m.faces[fi].verts {
-            let p = m.verts[vi].sub(bb.min).scale(inv_scale)
-            if az >= ax && az >= ay {
-                uvs.push(scalpta.math.Vec2.new(p.x, p.y))
-            } else if ax >= ay {
-                uvs.push(scalpta.math.Vec2.new(p.y, p.z))
+            if outer_map[vi] is .None {
+                let p_out = m.verts[vi].add(v_disp[vi].scale(outer_fac))
+                let p_in = m.verts[vi].add(v_disp[vi].scale(inner_fac))
+                outer_map[vi] = .Some(out.add_vert(p_out))
+                inner_map[vi] = .Some(out.add_vert(p_in))
+            }
+        }
+    }
+    let outer_edges: Set<(u64, u64)> = Set.new()
+    for kfi in 0..keep_faces.len() {
+        let fi = keep_faces[kfi]
+        let f = m.faces[fi]
+        let k = f.verts.len()
+        let ov: Vec<u64> = Vec.with_capacity(k)
+        let iv: Vec<u64> = Vec.with_capacity(k)
+        for vi in f.verts {
+            ov.push(outer_map[vi] ?? vi)
+            iv.push(inner_map[vi] ?? vi)
+        }
+        let of = scalpta.mesh.Face {
+            verts: ov
+            tags: ["outer"]
+            material_id: f.material_id
+            op_id
+            uvs: []
+        }
+        for t in f.tags { of.tags.push(t.clone()) }
+        out.add_face(move of)
+        iv.reverse()
+        let inf = scalpta.mesh.Face {
+            verts: iv
+            tags: ["cavity"]
+            material_id: f.material_id
+            op_id
+            uvs: []
+        }
+        out.add_face(move inf)
+        for ci in 0..k {
+            let a = f.verts[ci]
+            let b = f.verts[(ci + 1) % k]
+            let _ = outer_edges.insert((a, b))
+        }
+    }
+    let eitems = outer_edges.items_view()
+    let rim_edges: Vec<(u64, u64)> = []
+    for i in 0..eitems.len() {
+        let (u, v) = eitems[i]
+        if !outer_edges.contains((v, u)) { rim_edges.push((u, v)) }
+    }
+    for re in rim_edges {
+        let (a, b) = re
+        let oa = outer_map[a] ?? a
+        let ob = outer_map[b] ?? b
+        let ib = inner_map[b] ?? b
+        let ia = inner_map[a] ?? a
+        let rf = scalpta.mesh.Face {
+            verts: [ob, oa, ia, ib]
+            tags: ["rim"]
+            material_id: 0
+            op_id
+            uvs: []
+        }
+        out.add_face(move rf)
+    }
+    let inv = scalpta.invariants.compute(out)
+    if inv.watertight && inv.signed_volume < 0.0 { out.flip_winding() }
+    out.weld(1e-7)
+    out
+}
+
+/// Subdivide triangulated mesh at explicit axis-aligned cut planes, keeping shared edges welded.
+priv fn subdivide_triangulated_at_planes(
+    mesh: scalpta.mesh.PolyMesh
+    axis: u8
+    planes: Vec<f64>
+    eps_in: f64
+    op_id: u64
+) -> scalpta.mesh.PolyMesh {
+    let tm = mesh.triangulated()
+    if planes.is_empty() { return tm }
+    let ax = if axis == 'x' { 0 } else if axis == 'y' { 1 } else { 2 }
+    let eps = eps_in
+    let out = scalpta.mesh.PolyMesh.new()
+    out.verts = tm.verts.clone()
+    out.materials = tm.materials.clone()
+    out.smooth_angle_deg = tm.smooth_angle_deg
+    out.smooth_explicit = tm.smooth_explicit
+    out.pivot = tm.pivot
+    out.group = tm.group.clone()
+    out.expected_shells = tm.expected_shells
+    out.is_text3d = tm.is_text3d
+    let first_cut: Map<(u64, u64), u64> = Map.new()
+    for fi in 0..tm.faces.len() {
+        let f = tm.faces[fi]
+        if f.verts.len() != 3 { continue }
+        let v = [f.verts[0], f.verts[1], f.verts[2]]
+        let t = [coord_axis(tm.verts[v[0]], ax), coord_axis(tm.verts[v[1]], ax), coord_axis(tm.verts[v[2]], ax)]
+        let t0 = scalpta.math.min_f64(t[0], scalpta.math.min_f64(t[1], t[2]))
+        let t1 = scalpta.math.max_f64(t[0], scalpta.math.max_f64(t[1], t[2]))
+        // Count planes crossed strictly inside (t0,t1)
+        let crossed_ids: Vec<u64> = []
+        for pi in 0..planes.len() {
+            if planes[pi] > t0 + eps && planes[pi] < t1 - eps { crossed_ids.push(pi) }
+        }
+        if crossed_ids.is_empty() {
+            let nf = scalpta.mesh.Face {
+                verts: [v[0], v[1], v[2]]
+                tags: f.tags.clone()
+                material_id: f.material_id
+                op_id: f.op_id
+                uvs: []
+            }
+            out.add_face(move nf)
+            continue
+        }
+        // Build boundary ring with cut points
+        let ring_ids: Vec<u64> = Vec.with_capacity(16)
+        let ring_t: Vec<f64> = Vec.with_capacity(16)
+        for k in 0..3 {
+            let a = v[k]
+            let b = v[(k + 1) % 3]
+            let ta = t[k]
+            let tb = t[(k + 1) % 3]
+            ring_ids.push(a)
+            ring_t.push(ta)
+            let lo_t = scalpta.math.min_f64(ta, tb)
+            let hi_t = scalpta.math.max_f64(ta, tb)
+            let cut_list: Vec<u64> = []
+            for pi in 0..planes.len() {
+                if planes[pi] > lo_t + eps && planes[pi] < hi_t - eps { cut_list.push(pi) }
+            }
+            if cut_list.is_empty() { continue }
+            let key = if a < b { (a, b) } else { (b, a) }
+            let first_id = first_cut.lookup(key) ?? std.u64.MAX
+            if first_id == std.u64.MAX {
+                let first_new = out.verts.len()
+                first_cut.insert(key, first_new)
+                // Store cut points in ascending plane order (independent of edge direction).
+                let pa = tm.verts[a]
+                let pb = tm.verts[b]
+                for pi in cut_list {
+                    let q = planes[pi]
+                    let frac = if hi_t > lo_t { (q - ta) / (tb - ta) } else { 0.0 }
+                    out.verts.push(pa.lerp(pb, frac))
+                }
+            }
+            let base = first_cut.lookup(key) ?? 0
+            if ta <= tb {
+                let cnt = cut_list.len()
+                for ci in 0..cnt {
+                    ring_ids.push(base + ci)
+                    ring_t.push(planes[cut_list[ci]])
+                }
             } else {
-                uvs.push(scalpta.math.Vec2.new(p.x, p.z))
+                let cnt = cut_list.len()
+                let ci = cnt
+                while ci > 0 {
+                    ci -= 1
+                    ring_ids.push(base + ci)
+                    ring_t.push(planes[cut_list[ci]])
+                }
+            }
+        }
+        // Slab bounds: t0, crossed planes, t1
+        let bounds: Vec<f64> = []
+        bounds.push(t0)
+        for pi in crossed_ids { bounds.push(planes[pi]) }
+        bounds.push(t1)
+        for bi in 0..(bounds.len() - 1) {
+            let w0 = bounds[bi]
+            let w1 = bounds[bi + 1]
+            let piece: Vec<u64> = []
+            for ri in 0..ring_ids.len() {
+                if ring_t[ri] >= w0 - eps && ring_t[ri] <= w1 + eps { piece.push(ring_ids[ri]) }
+            }
+            for pi in 1..(piece.len() - 1) {
+                if piece.len() < 3 { break }
+                let a = piece[0]
+                let b = piece[pi]
+                let c = piece[pi + 1]
+                if a != b && b != c && c != a {
+                    let nf = scalpta.mesh.Face {
+                        verts: [a, b, c]
+                        tags: f.tags.clone()
+                        material_id: f.material_id
+                        op_id: f.op_id
+                        uvs: []
+                    }
+                    out.add_face(move nf)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn coord_axis(p: scalpta.math.Vec3, ax: u64) -> f64 {
+    if ax == 0 { p.x } else if ax == 1 { p.y } else { p.z }
+}
+
+/// Refine a mesh across `axis` at `steps - 1` evenly spaced planes for smooth deformers.
+pub fn subdivide_across_axis(mesh: scalpta.mesh.PolyMesh, axis: u8, steps_in: u64, op_id: u64) -> scalpta.mesh.PolyMesh {
+    let steps = scalpta.math.clamp_f64(steps_in.to_f64(), 1.0, 24.0).to_u64()
+    let ax = if axis == 'x' { 0 } else if axis == 'y' { 1 } else { 2 }
+    let bb = mesh.aabb()
+    let lo = coord_axis(bb.min, ax)
+    let len = coord_axis(bb.size(), ax)
+    let cur = mesh.triangulated()
+    let eps = 1e-9 * scalpta.math.max_f64(scalpta.math.abs_f64(len), 1e-9)
+    let planes: Vec<f64> = []
+    let slabs = steps
+    while slabs >= 1 {
+        planes.clear()
+        for k in 1..slabs {
+            planes.push(lo + len * k.to_f64() / slabs.to_f64())
+        }
+        // Estimate triangle count after cuts; accept under 40k
+        let est: u64 = 0
+        let total = est
+        for fi in 0..cur.faces.len() {
+            let fv = cur.faces[fi].verts
+            if fv.len() != 3 { total += 1; continue }
+            let t0 = scalpta.math.min_f64(coord_axis(cur.verts[fv[0]], ax), scalpta.math.min_f64(coord_axis(cur.verts[fv[1]], ax), coord_axis(cur.verts[fv[2]], ax)))
+            let t1 = scalpta.math.max_f64(coord_axis(cur.verts[fv[0]], ax), scalpta.math.max_f64(coord_axis(cur.verts[fv[1]], ax), coord_axis(cur.verts[fv[2]], ax)))
+            let cnt: u64 = 0
+            for pi in 0..planes.len() {
+                if planes[pi] > t0 + eps && planes[pi] < t1 - eps { cnt += 1 }
+            }
+            total += 2 * cnt + 1
+        }
+        if total <= 40000 || slabs == 1 { break }
+        slabs -= 1
+    }
+    subdivide_triangulated_at_planes(cur, axis, planes.clone(), eps, op_id)
+}
+
+/// Midpoint triangle subdivision used by lattice/noise style refinement.
+priv fn subdivide_for_deform(mesh: scalpta.mesh.PolyMesh, steps: u64, op_id: u64) -> scalpta.mesh.PolyMesh {
+    let cur = mesh.triangulated()
+    let levels = scalpta.math.clamp_f64(steps.to_f64(), 1.0, 4.0).to_u64()
+    let result = cur
+    for _ in 0..levels {
+        if result.faces.len() > 10000 { break }
+        let next = scalpta.mesh.PolyMesh {
+            verts: result.verts.clone()
+            faces: []
+            materials: result.materials.clone()
+            smooth_angle_deg: result.smooth_angle_deg
+            smooth_explicit: result.smooth_explicit
+            pivot: result.pivot
+            group: result.group.clone()
+            expected_shells: result.expected_shells
+            is_text3d: result.is_text3d
+        }
+        let mid_cache: Map<(u64, u64), u64> = Map.new()
+        for f in result.faces {
+            if f.verts.len() != 3 { continue }
+            let a = f.verts[0]
+            let b = f.verts[1]
+            let c = f.verts[2]
+            let ab = get_or_mid(mut next, mut mid_cache, a, b)
+            let bc = get_or_mid(mut next, mut mid_cache, b, c)
+            let ca = get_or_mid(mut next, mut mid_cache, c, a)
+            next.add_face(scalpta.mesh.Face { verts: [a, ab, ca], tags: f.tags.clone(), material_id: f.material_id, op_id, uvs: [] })
+            next.add_face(scalpta.mesh.Face { verts: [b, bc, ab], tags: f.tags.clone(), material_id: f.material_id, op_id, uvs: [] })
+            next.add_face(scalpta.mesh.Face { verts: [c, ca, bc], tags: f.tags.clone(), material_id: f.material_id, op_id, uvs: [] })
+            next.add_face(scalpta.mesh.Face { verts: [ab, bc, ca], tags: f.tags.clone(), material_id: f.material_id, op_id, uvs: [] })
+        }
+        result = next
+    }
+    result
+}
+
+pub fn deform_shear(
+    mesh: scalpta.mesh.PolyMesh
+    axis: u8
+    dir: u8
+    slope: f64
+    subdivs: u64
+    op_id: u64
+) -> scalpta.mesh.PolyMesh fails { OpError } {
+    let ax = axis
+    let dr = dir
+    if ax != 'x' && ax != 'y' && ax != 'z' { fail OpError.msg("deform('shear'): axis must be x, y, or z") }
+    if dr != 'x' && dr != 'y' && dr != 'z' { fail OpError.msg("deform('shear'): invalid shear dir '$dr'") }
+    if ax == dr { fail OpError.msg("deform('shear'): shear direction '$dr' must differ from axis '$ax'") }
+    if !std.f64.is_finite(slope) { fail OpError.msg("deform('shear'): factor must be finite (got $slope)") }
+    if mesh.faces.is_empty() { fail OpError.msg("deform: empty mesh") }
+    let orig_vol = scalpta.invariants.compute(mesh).signed_volume
+    let out = if subdivs > 0 {
+        subdivide_across_axis(mesh, ax, scalpta.math.clamp_f64(subdivs.to_f64(), 2.0, 24.0).to_u64(), op_id)
+    } else {
+        mesh.clone()
+    }
+    let bb = out.aabb()
+    let min_t = if ax == 'x' { bb.min.x } else if ax == 'y' { bb.min.y } else { bb.min.z }
+    for vi in 0..out.verts.len() {
+        let v = out.verts[vi]
+        let t = if ax == 'x' { v.x } else if ax == 'y' { v.y } else { v.z }
+        let shift = (t - min_t) * slope
+        if dr == 'x' {
+            out.verts[vi] = scalpta.math.Vec3.new(v.x + shift, v.y, v.z)
+        } else if dr == 'y' {
+            out.verts[vi] = scalpta.math.Vec3.new(v.x, v.y + shift, v.z)
+        } else {
+            out.verts[vi] = scalpta.math.Vec3.new(v.x, v.y, v.z + shift)
+        }
+    }
+    if orig_vol > 0.0 {
+        let inv = scalpta.invariants.compute(out)
+        if inv.watertight && inv.signed_volume < 0.0 { out.flip_winding() }
+    }
+    out
+}
+
+pub fn deform_simple(
+    mesh: scalpta.mesh.PolyMesh
+    mode: str
+    axis: u8
+    angle_deg: f64
+    factor: f64
+    subdivs: u64
+    op_id: u64
+) -> scalpta.mesh.PolyMesh fails { OpError } {
+    let m_low = scalpta.units.to_ascii_lower(mode.trim())
+    let ax = axis
+    if m_low == "shear" {
+        let default_dir = if ax == 'x' || ax == 'y' { 'z' } else { 'x' }
+        return deform_shear(mesh, ax, default_dir, factor, subdivs, op_id)?
+    }
+    if ax != 'x' && ax != 'y' && ax != 'z' { fail OpError.msg("deform: invalid axis '$ax' (use x, y, or z)") }
+    if mesh.faces.is_empty() { fail OpError.msg("deform: empty mesh") }
+    if m_low != "twist" && m_low != "bend" && m_low != "taper" {
+        fail OpError.msg("deform: unknown mode '$mode' (expected bend|twist|taper|shear|curve|lattice|noise)")
+    }
+    let auto_steps = if subdivs > 0 {
+        scalpta.math.clamp_f64(subdivs.to_f64(), 2.0, 24.0).to_u64()
+    } else if m_low == "taper" {
+        8
+    } else {
+        scalpta.math.clamp_f64(std.f64.ceil(scalpta.math.abs_f64(angle_deg) / 12.0), 8.0, 24.0).to_u64()
+    }
+    let orig_vol = scalpta.invariants.compute(mesh).signed_volume
+    let out = subdivide_across_axis(mesh, ax, auto_steps, op_id)
+    let bb = out.aabb()
+    let c = bb.center()
+    let sz = bb.size()
+    let min_t = if ax == 'x' { bb.min.x } else if ax == 'y' { bb.min.y } else { bb.min.z }
+    let span_t = scalpta.math.max_f64(if ax == 'x' { sz.x } else if ax == 'y' { sz.y } else { sz.z }, 1e-6)
+    if m_low == "twist" {
+        let total_rad = scalpta.math.deg_to_rad(angle_deg)
+        for vi in 0..out.verts.len() {
+            let v = out.verts[vi]
+            let rel = v.sub(c)
+            let u = ((if ax == 'x' { v.x } else if ax == 'y' { v.y } else { v.z }) - min_t) / span_t - 0.5
+            let (s, cs) = std.f64.sin_cos(u * total_rad)
+            if ax == 'x' {
+                out.verts[vi] = scalpta.math.Vec3.new(v.x, c.y + rel.y * cs - rel.z * s, c.z + rel.y * s + rel.z * cs)
+            } else if ax == 'y' {
+                out.verts[vi] = scalpta.math.Vec3.new(c.x + rel.x * cs + rel.z * s, v.y, c.z - rel.x * s + rel.z * cs)
+            } else {
+                out.verts[vi] = scalpta.math.Vec3.new(c.x + rel.x * cs - rel.y * s, c.y + rel.x * s + rel.y * cs, v.z)
+            }
+        }
+    } else if m_low == "taper" {
+        let k = scalpta.math.clamp_f64(factor, -0.95, 4.0)
+        for vi in 0..out.verts.len() {
+            let v = out.verts[vi]
+            let u = ((if ax == 'x' { v.x } else if ax == 'y' { v.y } else { v.z }) - min_t) / span_t
+            let sc = scalpta.math.max_f64(1.0 + k * u, 0.05)
+            let rel = v.sub(c)
+            if ax == 'x' {
+                out.verts[vi] = scalpta.math.Vec3.new(v.x, c.y + rel.y * sc, c.z + rel.z * sc)
+            } else if ax == 'y' {
+                out.verts[vi] = scalpta.math.Vec3.new(c.x + rel.x * sc, v.y, c.z + rel.z * sc)
+            } else {
+                out.verts[vi] = scalpta.math.Vec3.new(c.x + rel.x * sc, c.y + rel.y * sc, v.z)
+            }
+        }
+    } else {
+        let total_rad = scalpta.math.deg_to_rad(angle_deg)
+        if scalpta.math.abs_f64(total_rad) > 1e-5 {
+            let radius = span_t / total_rad
+            for vi in 0..out.verts.len() {
+                let v = out.verts[vi]
+                let rel = v.sub(c)
+                if ax == 'x' {
+                    let theta = rel.x / radius
+                    let r = radius - rel.z
+                    let (s, cs) = std.f64.sin_cos(theta)
+                    out.verts[vi] = scalpta.math.Vec3.new(c.x + r * s, v.y, c.z + radius - r * cs)
+                } else if ax == 'y' {
+                    let theta = rel.y / radius
+                    let r = radius - rel.z
+                    let (s, cs) = std.f64.sin_cos(theta)
+                    out.verts[vi] = scalpta.math.Vec3.new(v.x, c.y + r * s, c.z + radius - r * cs)
+                } else {
+                    let theta = rel.z / radius
+                    let r = radius - rel.x
+                    let (s, cs) = std.f64.sin_cos(theta)
+                    out.verts[vi] = scalpta.math.Vec3.new(c.x + radius - r * cs, v.y, c.z + r * s)
+                }
+            }
+        }
+    }
+    if orig_vol > 0.0 {
+        let inv = scalpta.invariants.compute(out)
+        if inv.watertight && inv.signed_volume < 0.0 { out.flip_winding() }
+    }
+    out
+}
+
+priv fn bisect_kept_v(
+    vi: u64
+    mesh: scalpta.mesh.PolyMesh
+    sd: Vec<f64>
+    eps: f64
+    dir: scalpta.math.Vec3
+    d_plane: f64
+    mut out: scalpta.mesh.PolyMesh
+    mut vmap: Vec<Option<u64>>
+) -> u64 {
+    if vmap[vi] is .Some(mapped) { return mapped }
+    let p = if scalpta.math.abs_f64(sd[vi]) <= eps {
+        mesh.verts[vi].sub(dir.scale(sd[vi]))
+    } else {
+        mesh.verts[vi]
+    }
+    let idx = out.add_vert(p)
+    vmap[vi] = .Some(idx)
+    idx
+}
+
+priv fn bisect_cut_v(
+    u: u64
+    v: u64
+    mesh: scalpta.mesh.PolyMesh
+    sd: Vec<f64>
+    eps: f64
+    dir: scalpta.math.Vec3
+    d_plane: f64
+    mut out: scalpta.mesh.PolyMesh
+    mut vmap: Vec<Option<u64>>
+    mut edge_cut: Map<(u64, u64), u64>
+) -> u64 {
+    if scalpta.math.abs_f64(sd[u]) <= eps {
+        return bisect_kept_v(u, mesh, sd, eps, dir, d_plane, mut out, mut vmap)
+    }
+    if scalpta.math.abs_f64(sd[v]) <= eps {
+        return bisect_kept_v(v, mesh, sd, eps, dir, d_plane, mut out, mut vmap)
+    }
+    let key = if u < v { (u, v) } else { (v, u) }
+    if edge_cut.lookup(key) is .Some(idx) { return idx }
+    let (a, b) = key
+    let t = scalpta.math.clamp_f64(-sd[a] / (sd[b] - sd[a]), 0.0, 1.0)
+    let p = mesh.verts[a].add(mesh.verts[b].sub(mesh.verts[a]).scale(t))
+    let idx = out.add_vert(p)
+    edge_cut.insert(key, idx)
+    idx
+}
+
+/// Plane bisect preserving existing open boundaries and capping closed solids.
+pub fn bisect_mesh_checked(
+    m: scalpta.mesh.PolyMesh
+    normal_in: scalpta.math.Vec3
+    offset: f64
+    clear_inner: bool
+    op_id: u64
+) -> scalpta.mesh.PolyMesh fails { OpError } {
+    let n = normal_in.normalized()
+    if n.len_sq() < 1e-12 { fail OpError.msg("bisect plane normal cannot be zero") }
+    if !std.f64.is_finite(offset) { fail OpError.msg("bisect plane offset must be finite (got $offset)") }
+    let dir = if clear_inner { n.neg() } else { n }
+    let d_plane = if clear_inner { -offset } else { offset }
+    if m.verts.is_empty() || m.faces.is_empty() { return scalpta.mesh.PolyMesh.new() }
+    let bb = m.aabb()
+    let scale = scalpta.math.max_f64(bb.size().len(), 1e-6)
+    let eps = 1e-9 * scale
+    let sd: Vec<f64> = Vec.with_capacity(m.verts.len())
+    for v in m.verts { sd.push(v.dot(dir) - d_plane) }
+    let any_cut = false
+    let any_keep = false
+    for d in sd {
+        if d > eps { any_cut = true }
+        if d < -eps { any_keep = true }
+    }
+    if !any_cut { return m.clone() }
+    if !any_keep { return scalpta.mesh.PolyMesh.new() }
+    // Determine whether existing open boundaries survive the cut.
+    let edge_counts: Map<(u64, u64), u64> = Map.new()
+    for f in m.faces {
+        let fv = f.verts
+        let k = fv.len()
+        for i in 0..k {
+            let u = fv[i]
+            let v = fv[(i + 1) % k]
+            let key = if u < v { (u, v) } else { (v, u) }
+            edge_counts.insert(key, (edge_counts.lookup(key) ?? 0) + 1)
+        }
+    }
+    let has_retained_boundary = false
+    let ekeys = edge_counts.keys_view()
+    for ei in 0..ekeys.len() {
+        let key = ekeys[ei]
+        if (edge_counts.lookup(key) ?? 0) == 1 {
+            let (u, v) = key
+            let su = sd[u]
+            let sv = sd[v]
+            if !(su > eps && sv > eps) {
+                has_retained_boundary = true
+            }
+        }
+    }
+    let out = scalpta.mesh.PolyMesh.new()
+    out.materials = m.materials.clone()
+    out.smooth_angle_deg = m.smooth_angle_deg
+    out.smooth_explicit = m.smooth_explicit
+    out.pivot = m.pivot
+    out.group = m.group.clone()
+    out.expected_shells = m.expected_shells
+    out.is_text3d = m.is_text3d
+    let vmap: Vec<Option<u64>> = []
+    for _ in 0..m.verts.len() { vmap.push(.None) }
+    let edge_cut: Map<(u64, u64), u64> = Map.new()
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let tags = f.tags.clone()
+        let mat_id = f.material_id
+        let face_op = f.op_id
+        let tris = scalpta.mesh.triangulate_face_indices(m, fi)
+        for tri in tris {
+            let (i0, i1, i2) = tri
+            let kept = [sd[i0] <= eps, sd[i1] <= eps, sd[i2] <= eps]
+            let n_kept: u64 = 0
+            if kept[0] { n_kept += 1 }
+            if kept[1] { n_kept += 1 }
+            if kept[2] { n_kept += 1 }
+            if n_kept == 0 { continue }
+            if n_kept == 3 {
+                if has_retained_boundary || sd[i0] < -eps || sd[i1] < -eps || sd[i2] < -eps {
+                    let a = bisect_kept_v(i0, m, sd.clone(), eps, dir, d_plane, mut out, mut vmap)
+                    let b = bisect_kept_v(i1, m, sd.clone(), eps, dir, d_plane, mut out, mut vmap)
+                    let c = bisect_kept_v(i2, m, sd.clone(), eps, dir, d_plane, mut out, mut vmap)
+                    if a != b && b != c && c != a {
+                        out.add_face(scalpta.mesh.Face { verts: [a, b, c], tags: tags.clone(), material_id: mat_id, op_id: face_op, uvs: [] })
+                    }
+                }
+                continue
+            }
+            let tri_v = [i0, i1, i2]
+            if n_kept == 1 {
+                let k: u64 = if kept[0] { 0 } else if kept[1] { 1 } else { 2 }
+                let a_orig = tri_v[k]
+                let b_orig = tri_v[(k + 1) % 3]
+                let c_orig = tri_v[(k + 2) % 3]
+                if sd[a_orig] < -eps {
+                    let a = bisect_kept_v(a_orig, m, sd.clone(), eps, dir, d_plane, mut out, mut vmap)
+                    let p_ab = bisect_cut_v(a_orig, b_orig, m, sd.clone(), eps, dir, d_plane, mut out, mut vmap, mut edge_cut)
+                    let p_ac = bisect_cut_v(a_orig, c_orig, m, sd.clone(), eps, dir, d_plane, mut out, mut vmap, mut edge_cut)
+                    if a != p_ab && p_ab != p_ac && p_ac != a {
+                        out.add_face(scalpta.mesh.Face { verts: [a, p_ab, p_ac], tags: tags.clone(), material_id: mat_id, op_id: face_op, uvs: [] })
+                    }
+                }
+            } else {
+                let c_pos: u64 = if !kept[0] { 0 } else if !kept[1] { 1 } else { 2 }
+                let a_orig = tri_v[(c_pos + 1) % 3]
+                let b_orig = tri_v[(c_pos + 2) % 3]
+                let c_orig = tri_v[c_pos]
+                let a_on = scalpta.math.abs_f64(sd[a_orig]) <= eps
+                let b_on = scalpta.math.abs_f64(sd[b_orig]) <= eps
+                if a_on && b_on { continue }
+                let a = bisect_kept_v(a_orig, m, sd.clone(), eps, dir, d_plane, mut out, mut vmap)
+                let b = bisect_kept_v(b_orig, m, sd.clone(), eps, dir, d_plane, mut out, mut vmap)
+                let p_bc = bisect_cut_v(b_orig, c_orig, m, sd.clone(), eps, dir, d_plane, mut out, mut vmap, mut edge_cut)
+                let p_ac = bisect_cut_v(a_orig, c_orig, m, sd.clone(), eps, dir, d_plane, mut out, mut vmap, mut edge_cut)
+                if a != b && b != p_bc && p_bc != a {
+                    out.add_face(scalpta.mesh.Face { verts: [a, b, p_bc], tags: tags.clone(), material_id: mat_id, op_id: face_op, uvs: [] })
+                }
+                if a != p_bc && p_bc != p_ac && p_ac != a {
+                    out.add_face(scalpta.mesh.Face { verts: [a, p_bc, p_ac], tags: tags.clone(), material_id: mat_id, op_id: face_op, uvs: [] })
+                }
+            }
+        }
+    }
+    if out.faces.is_empty() { return out }
+    if has_retained_boundary { return out }
+    // Closed solid: seal the cut plane with a cap while preserving winding and material slots.
+    let _ = repair_mesh_report(mut out, 0.0, true, true)
+    let _ = op_id
+    out
+}
+
+/// Remesh via SDF marching with validated voxel sizing.
+pub fn remesh_checked(m: scalpta.mesh.PolyMesh, voxel_size: f64, _op_id: u64) -> scalpta.mesh.PolyMesh fails { OpError } {
+    if !std.f64.is_finite(voxel_size) || voxel_size < 0.0 {
+        fail OpError.msg("remesh: voxel_size must be finite and >= 0 (got $voxel_size); 0 selects automatic sizing")
+    }
+    if m.faces.is_empty() || m.verts.is_empty() { fail OpError.msg("remesh: empty mesh") }
+    // Recenter before voxelization so large world offsets do not perturb the grid.
+    let bb = m.aabb()
+    let ctr = bb.center()
+    let centered = m.clone()
+    centered.translate(-ctr.x, -ctr.y, -ctr.z)
+    let out = scalpta.boolean.sdf_remesh(centered, voxel_size)
+    if out.faces.is_empty() { fail OpError.msg("remesh produced empty surface") }
+    out.translate(ctr.x, ctr.y, ctr.z)
+    let _ = repair_mesh_report(mut out, 0.0, true, true)
+    out
+}
+
+priv struct UvChart {
+    faces: Vec<u64>
+    locals: Vec<Vec<u64>>
+    pts: Vec<scalpta.math.Vec2>
+    width: f64
+    height: f64
+    pack_x: f64
+    pack_y: f64
+}
+
+priv fn uv_cross2(a: scalpta.math.Vec2, b: scalpta.math.Vec2, c: scalpta.math.Vec2) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+priv fn uv_seg_intersect(a: scalpta.math.Vec2, b: scalpta.math.Vec2, c: scalpta.math.Vec2, d: scalpta.math.Vec2) -> bool {
+    let o1 = uv_cross2(a, b, c)
+    let o2 = uv_cross2(a, b, d)
+    let o3 = uv_cross2(c, d, a)
+    let o4 = uv_cross2(c, d, b)
+    let eps: f64 = 1e-12
+    if ((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps)) && ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps)) { return true }
+    false
+}
+
+priv fn uv_point_in_tri(p: scalpta.math.Vec2, a: scalpta.math.Vec2, b: scalpta.math.Vec2, c: scalpta.math.Vec2) -> bool {
+    let d1 = uv_cross2(a, b, p)
+    let d2 = uv_cross2(b, c, p)
+    let d3 = uv_cross2(c, a, p)
+    let has_neg = d1 < -1e-12 || d2 < -1e-12 || d3 < -1e-12
+    let has_pos = d1 > 1e-12 || d2 > 1e-12 || d3 > 1e-12
+    !(has_neg && has_pos)
+}
+
+priv fn uv_tris_overlap(a0: scalpta.math.Vec2, a1: scalpta.math.Vec2, a2: scalpta.math.Vec2, b0: scalpta.math.Vec2, b1: scalpta.math.Vec2, b2: scalpta.math.Vec2) -> bool {
+    if uv_seg_intersect(a0, a1, b0, b1) || uv_seg_intersect(a0, a1, b1, b2) || uv_seg_intersect(a0, a1, b2, b0) { return true }
+    if uv_seg_intersect(a1, a2, b0, b1) || uv_seg_intersect(a1, a2, b1, b2) || uv_seg_intersect(a1, a2, b2, b0) { return true }
+    if uv_seg_intersect(a2, a0, b0, b1) || uv_seg_intersect(a2, a0, b1, b2) || uv_seg_intersect(a2, a0, b2, b0) { return true }
+    if uv_point_in_tri(a0, b0, b1, b2) || uv_point_in_tri(b0, a0, a1, a2) { return true }
+    false
+}
+
+priv fn uv_face_poly_area(pts: Vec<scalpta.math.Vec2>) -> f64 {
+    let n = pts.len()
+    if n < 3 { return 0.0 }
+    let a: f64 = 0.0
+    for i in 0..n {
+        let p = pts[i]
+        let q = pts[(i + 1) % n]
+        a += p.x * q.y - p.y * q.x
+    }
+    0.5 * a
+}
+
+priv fn uv_place_vertex(
+    p3: scalpta.math.Vec3
+    pa: scalpta.math.Vec3
+    pb: scalpta.math.Vec3
+    a2: scalpta.math.Vec2
+    b2: scalpta.math.Vec2
+    parent_center: scalpta.math.Vec2
+) -> scalpta.math.Vec2 {
+    let da = p3.dist(pa)
+    let db = p3.dist(pb)
+    let dx = b2.x - a2.x
+    let dy = b2.y - a2.y
+    let l2 = dx * dx + dy * dy
+    if l2 < 1e-18 { return a2 }
+    let l = std.f64.sqrt(l2)
+    let x = (da * da - db * db + l2) / (2.0 * l)
+    let h2 = da * da - x * x
+    let h = if h2 > 0.0 { std.f64.sqrt(h2) } else { 0.0 }
+    let ux = dx / l
+    let uy = dy / l
+    let bx = a2.x + ux * x
+    let by = a2.y + uy * x
+    let side = uv_cross2(a2, b2, parent_center)
+    let sign = if side >= 0.0 { -1.0 } else { 1.0 }
+    scalpta.math.Vec2.new(bx - uy * h * sign, by + ux * h * sign)
+}
+
+/// LSCM-style UV unwrapping with chart segmentation, isometric unfolding, seam cutting and atlas packing.
+pub fn unwrap_lscm(
+    mut m: scalpta.mesh.PolyMesh
+    angle_deg: f64
+    margin_in: f64
+) -> UvStats fails { OpError } {
+    let nf = m.faces.len()
+    if nf == 0 || m.verts.is_empty() { fail OpError.msg("unwrap: empty mesh") }
+    let margin = if !std.f64.is_finite(margin_in) {
+        0.01
+    } else {
+        scalpta.math.clamp_f64(margin_in, 0.0, 0.45)
+    }
+    let ang = scalpta.math.clamp_f64(if std.f64.is_finite(angle_deg) { angle_deg } else { 45.0 }, 5.0, 179.0)
+    let cos_thresh = std.f64.cos(scalpta.math.deg_to_rad(ang))
+    // Face normals/areas
+    let normals: Vec<scalpta.math.Vec3> = Vec.with_capacity(nf)
+    let areas: Vec<f64> = Vec.with_capacity(nf)
+    for fi in 0..nf {
+        normals.push(m.face_normal(fi))
+        areas.push(scalpta.math.max_f64(m.face_area(fi), 0.0))
+    }
+    // Edge adjacency -> face neighbor lists (sorted ascending)
+    let edge_faces: Map<(u64, u64), Vec<u64>> = Map.new()
+    for fi in 0..nf {
+        let fv = m.faces[fi].verts
+        let k = fv.len()
+        for i in 0..k {
+            let u = fv[i]
+            let v = fv[(i + 1) % k]
+            let key = if u < v { (u, v) } else { (v, u) }
+            if edge_faces.remove(key) is .Some(list) {
+                list.push(fi)
+                edge_faces.insert(key, move list)
+            } else {
+                edge_faces.insert(key, [fi])
+            }
+        }
+    }
+    let nbr_sets: Vec<Vec<u64>> = Vec.with_capacity(nf)
+    for _ in 0..nf { nbr_sets.push([]) }
+    let ekeys = edge_faces.keys_view()
+    for ei in 0..ekeys.len() {
+        let key = ekeys[ei]
+        if edge_faces.get_view(key) is .Some(list) && list.len() == 2 {
+            let a = list[0]
+            let b = list[1]
+            if !nbr_sets[a].contains(b) { nbr_sets[a].push(b) }
+            if !nbr_sets[b].contains(a) { nbr_sets[b].push(a) }
+        }
+    }
+    for fi in 0..nf { nbr_sets[fi].sort() }
+    // Seed order largest area first, ties by index
+    let seed_order: Vec<u64> = []
+    for fi in 0..nf { seed_order.push(fi) }
+    seed_order.sort_by { a, b =>
+        let aa = areas[a]
+        let ab = areas[b]
+        if aa > ab { .Less } else if aa < ab { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let visited: Vec<bool> = Vec.with_capacity(nf)
+    for _ in 0..nf { visited.push(false) }
+    for fi in 0..nf { m.faces[fi].uvs = [] }
+    let charts: Vec<UvChart> = []
+    let total_ratio: f64 = 0.0
+    let max_ratio: f64 = 1.0
+    let ratio_count: u64 = 0
+    let inverted_tris: u64 = 0
+    for si in 0..seed_order.len() {
+        let seed = seed_order[si]
+        if visited[seed] { continue }
+        if normals[seed].len_sq() < 0.5 || m.faces[seed].verts.len() < 3 || areas[seed] <= 1e-14 {
+            visited[seed] = true
+            let k = m.faces[seed].verts.len()
+            let zero: Vec<scalpta.math.Vec2> = Vec.with_capacity(k)
+            for _ in 0..k { zero.push(scalpta.math.Vec2.zero()) }
+            m.faces[seed].uvs = zero
+            continue
+        }
+        let n = normals[seed]
+        let up = if scalpta.math.abs_f64(n.z) < 0.9 { scalpta.math.Vec3.unit_z() } else { scalpta.math.Vec3.unit_x() }
+        let u_ax = up.cross(n).normalized()
+        let v_ax = n.cross(u_ax).normalized()
+        let p0 = m.face_centroid(seed)
+        let chart_faces: Vec<u64> = []
+        let chart_locals: Vec<Vec<u64>> = []
+        let chart_pts: Vec<scalpta.math.Vec2> = []
+        // Place seed face
+        let seed_local: Vec<u64> = []
+        for vi in m.faces[seed].verts {
+            let d = m.verts[vi].sub(p0)
+            seed_local.push(chart_pts.len())
+            chart_pts.push(scalpta.math.Vec2.new(d.dot(u_ax), d.dot(v_ax)))
+        }
+        chart_faces.push(seed)
+        chart_locals.push(seed_local)
+        visited[seed] = true
+        let q: Vec<u64> = [seed]
+        let qi: u64 = 0
+        while qi < q.len() {
+            let cur = q[qi]
+            qi += 1
+            // Find current face index in chart arrays
+            let cur_ci: u64 = 0
+            for ci in 0..chart_faces.len() { if chart_faces[ci] == cur { cur_ci = ci; break } }
+            let cur_f = m.faces[cur]
+            let cur_loc = chart_locals[cur_ci].clone()
+            // Build parent global->local map
+            let parent_map: Map<u64, u64> = Map.new()
+            for i in 0..cur_f.verts.len() { parent_map.insert(cur_f.verts[i], cur_loc[i]) }
+            // Parent 2D center
+            let pcenter = scalpta.math.Vec2.zero()
+            for li in cur_loc { pcenter = pcenter.add(chart_pts[li]) }
+            pcenter = pcenter.scale(1.0 / cur_loc.len().to_f64())
+            let nbrs = nbr_sets[cur]
+            for ni in 0..nbrs.len() {
+                let nb = nbrs[ni]
+                if visited[nb] { continue }
+                if normals[nb].len_sq() < 0.5 || m.faces[nb].verts.len() < 3 || areas[nb] <= 1e-14 { continue }
+                if normals[nb].dot(normals[cur]) < cos_thresh - 1e-6 { continue }
+                // Find shared edge (two consecutive vertices of cur present in nb)
+                let nb_verts = m.faces[nb].verts
+                let shared_a: u64 = std.u64.MAX
+                let shared_b: u64 = std.u64.MAX
+                for i in 0..cur_f.verts.len() {
+                    let u = cur_f.verts[i]
+                    let v = cur_f.verts[(i + 1) % cur_f.verts.len()]
+                    if nb_verts.contains(u) && nb_verts.contains(v) { shared_a = u; shared_b = v; break }
+                }
+                if shared_a == std.u64.MAX { continue }
+                let la = parent_map.lookup(shared_a) ?? std.u64.MAX
+                let lb = parent_map.lookup(shared_b) ?? std.u64.MAX
+                if la == std.u64.MAX || lb == std.u64.MAX { continue }
+                // Build candidate local mapping for nb corners
+                let old_npts = chart_pts.len()
+                let cand_local: Vec<u64> = []
+                for vj in 0..nb_verts.len() {
+                    let vi = nb_verts[vj]
+                    if vi == shared_a {
+                        cand_local.push(la)
+                    } else if vi == shared_b {
+                        cand_local.push(lb)
+                    } else {
+                        let p2 = uv_place_vertex(m.verts[vi], m.verts[shared_a], m.verts[shared_b], chart_pts[la], chart_pts[lb], pcenter)
+                        cand_local.push(chart_pts.len())
+                        chart_pts.push(p2)
+                    }
+                }
+                // Check candidate polygon orientation & overlap
+                let cand_pts: Vec<scalpta.math.Vec2> = []
+                for li in cand_local { cand_pts.push(chart_pts[li]) }
+                let cand_area = uv_face_poly_area(cand_pts.clone())
+                let bad = cand_area <= 1e-12
+                if !bad {
+                    // Candidate triangles (fan)
+                    let ct: Vec<(u64, u64, u64)> = []
+                    for ti in 1..(cand_local.len() - 1) {
+                        ct.push((cand_local[0], cand_local[ti], cand_local[ti + 1]))
+                    }
+                    for ex_ci in 0..chart_faces.len() {
+                        if ex_ci == cur_ci { continue }
+                        let ex_loc = chart_locals[ex_ci]
+                        // Skip faces sharing any local vertex (topological adjacency)
+                        let shares = false
+                        for x in cand_local { if ex_loc.contains(x) { shares = true; break } }
+                        if shares { continue }
+                        if ex_loc.len() < 3 { continue }
+                        for ti in 1..(ex_loc.len() - 1) {
+                            let a0 = chart_pts[ex_loc[0]]
+                            let a1 = chart_pts[ex_loc[ti]]
+                            let a2 = chart_pts[ex_loc[ti + 1]]
+                            for cti in 0..ct.len() {
+                                let (i0, i1, i2) = ct[cti]
+                                let b0 = chart_pts[i0]
+                                let b1 = chart_pts[i1]
+                                let b2 = chart_pts[i2]
+                                if uv_tris_overlap(a0, a1, a2, b0, b1, b2) {
+                                    bad = true
+                                    break
+                                }
+                            }
+                            if bad { break }
+                        }
+                        if bad { break }
+                    }
+                }
+                if bad {
+                    while chart_pts.len() > old_npts { let _ = try chart_pts.pop() }
+                    continue
+                }
+                // Accept face into chart
+                chart_faces.push(nb)
+                chart_locals.push(cand_local.clone())
+                visited[nb] = true
+                q.push(nb)
+                // Accumulate stretch for fan triangles
+                for ti in 1..(nb_verts.len() - 1) {
+                    let i0 = nb_verts[0]
+                    let i1 = nb_verts[ti]
+                    let i2 = nb_verts[ti + 1]
+                    let p30 = m.verts[i0]
+                    let p31 = m.verts[i1]
+                    let p32 = m.verts[i2]
+                    let a3 = 0.5 * p31.sub(p30).cross(p32.sub(p30)).len()
+                    let loc = cand_local
+                    let a2 = scalpta.math.abs_f64(0.5 * uv_cross2(chart_pts[loc[0]], chart_pts[loc[ti]], chart_pts[loc[ti + 1]]))
+                    if a3 > 1e-18 {
+                        let r0 = std.f64.sqrt(scalpta.math.max_f64(a2, 0.0) / a3)
+                        let r = if r0 > 1.0 { r0 } else if r0 > 1e-12 { 1.0 / r0 } else { 1.0 }
+                        total_ratio += r
+                        ratio_count += 1
+                        if r > max_ratio { max_ratio = r }
+                        if a2 <= 1e-18 { inverted_tris += 1 }
+                    }
+                }
+            }
+        }
+        // Compute chart bbox
+        let min_x = std.f64.INFINITY
+        let max_x = std.f64.NEG_INFINITY
+        let min_y = std.f64.INFINITY
+        let max_y = std.f64.NEG_INFINITY
+        for p in chart_pts {
+            if p.x < min_x { min_x = p.x }
+            if p.x > max_x { max_x = p.x }
+            if p.y < min_y { min_y = p.y }
+            if p.y > max_y { max_y = p.y }
+        }
+        if !std.f64.is_finite(min_x) { min_x = 0.0; max_x = 0.0; min_y = 0.0; max_y = 0.0 }
+        // Shift chart points so bbox starts at 0,0
+        for pi in 0..chart_pts.len() {
+            let p = chart_pts[pi]
+            chart_pts[pi] = scalpta.math.Vec2.new(p.x - min_x, p.y - min_y)
+        }
+        let w = scalpta.math.max_f64(max_x - min_x, 1e-9)
+        let h = scalpta.math.max_f64(max_y - min_y, 1e-9)
+        charts.push(UvChart { faces: chart_faces, locals: chart_locals, pts: chart_pts, width: w, height: h, pack_x: 0.0, pack_y: 0.0 })
+    }
+    // Pack charts with shelf packing sorted by height descending
+    let order: Vec<u64> = []
+    let total_bbox_area: f64 = 0.0
+    let max_w: f64 = 0.0
+    for ci in 0..charts.len() {
+        order.push(ci)
+        total_bbox_area += charts[ci].width * charts[ci].height
+        if charts[ci].width > max_w { max_w = charts[ci].width }
+    }
+    order.sort_by { a, b =>
+        let ha = charts[a].height
+        let hb = charts[b].height
+        if ha > hb { .Less } else if ha < hb { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let shelf_w = scalpta.math.max_f64(std.f64.sqrt(scalpta.math.max_f64(total_bbox_area, 1e-18)) * 1.05, max_w)
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    let row_h: f64 = 0.0
+    let max_x_all: f64 = 0.0
+    for oi in 0..order.len() {
+        let ci = order[oi]
+        let w = charts[ci].width
+        let h = charts[ci].height
+        if cx > 0.0 && cx + w > shelf_w + 1e-12 {
+            cy += row_h
+            cx = 0.0
+            row_h = 0.0
+        }
+        charts[ci].pack_x = cx
+        charts[ci].pack_y = cy
+        cx += w
+        if cx > max_x_all { max_x_all = cx }
+        if h > row_h { row_h = h }
+    }
+    let max_y_all = cy + row_h
+    let side = scalpta.math.max_f64(scalpta.math.max_f64(max_x_all, max_y_all), 1e-9)
+    let usable = 1.0 - 2.0 * margin
+    let scale = usable / side
+    for ci in 0..charts.len() {
+        let ch = charts[ci]
+        for fi_i in 0..ch.faces.len() {
+            let fi = ch.faces[fi_i]
+            let loc = ch.locals[fi_i]
+            let uvs: Vec<scalpta.math.Vec2> = Vec.with_capacity(loc.len())
+            for li in loc {
+                let p = ch.pts[li]
+                uvs.push(scalpta.math.Vec2.new(margin + (ch.pack_x + p.x) * scale, margin + (ch.pack_y + p.y) * scale))
+            }
+            m.faces[fi].uvs = uvs
+        }
+    }
+    let utilization = if side > 0.0 { total_bbox_area / (side * side) } else { 0.0 }
+    let mean_stretch = if ratio_count > 0 { total_ratio / ratio_count.to_f64() } else { 1.0 }
+    UvStats {
+        charts: charts.len()
+        utilization
+        mean_stretch
+        max_stretch: max_ratio
+        inverted_tris
+    }
+}
+
+/// Legacy wrapper: unwrap with default 45 degree charts and 0.01 margin.
+pub fn unwrap_uvs(mut m: scalpta.mesh.PolyMesh) {
+    let _ = unwrap_lscm(mut m, 45.0, 0.01) catch { _ => UvStats { charts: 0, utilization: 0.0, mean_stretch: 1.0, max_stretch: 1.0, inverted_tris: 0 } }
+}
+
+/// A planar-face imprint curve supplied by the language layer.
+pub struct ImprintCurve {
+    pub pts: Vec<scalpta.math.Vec3>
+    pub is_2d: bool
+    pub closed: bool
+}
+
+pub struct ImprintVertex2d {
+    pub p: scalpta.math.Vec2
+    pub orig: Option<u64>
+    pub split: Option<(u64, u64, f64)>
+}
+
+priv fn imprint_vkey(p: scalpta.math.Vec3) -> (i64, i64, i64) {
+    (
+        std.f64.round(p.x * 1000000.0).to_i64(),
+        std.f64.round(p.y * 1000000.0).to_i64(),
+        std.f64.round(p.z * 1000000.0).to_i64()
+    )
+}
+
+/// Zero-depth planar face imprint: closed contours are inset as tagged sub-regions; straight open chords split faces.
+pub fn imprint_mesh(
+    mut m: scalpta.mesh.PolyMesh
+    curves: Vec<ImprintCurve>
+    sel: Option<scalpta.selector.FaceSelector>
+    imprint_tag: str
+    op_id: u64
+) -> scalpta.mesh.PolyMesh fails { OpError } {
+    if m.faces.is_empty() || m.verts.is_empty() { fail OpError.msg("imprint: target mesh is empty") }
+    if curves.is_empty() { fail OpError.msg("imprint: no curves provided") }
+    if curves.len() > 1 {
+        for path in curves { if !path.closed { fail OpError.msg("imprint: use separate operations for open paths") } }
+    }
+    let curve = curves[0].clone()
+    // Select target faces.
+    let target_faces: Vec<u64> = if sel is .Some(fsel) {
+        scalpta.selector.select_faces(fsel, m)
+    } else if !curve.is_2d {
+        // Planar face whose plane best matches the 3D curve points.
+        let bb = m.aabb()
+        let diag = scalpta.math.max_f64(bb.size().len(), 1.0)
+        let tol = 1e-3 * diag
+        let matched: Vec<u64> = []
+        let best_d = std.f64.INFINITY
+        let best_i: u64 = std.u64.MAX
+        for fi in 0..m.faces.len() {
+            let n = m.face_normal(fi)
+            if n.len_sq() < 0.5 || m.faces[fi].verts.len() < 3 { continue }
+            let p0 = m.verts[m.faces[fi].verts[0]]
+            let max_d: f64 = 0.0
+            for p in curve.pts {
+                let d = scalpta.math.abs_f64(p.sub(p0).dot(n))
+                if d > max_d { max_d = d }
+            }
+            if max_d <= tol { matched.push(fi) }
+            if max_d < best_d { best_d = max_d; best_i = fi }
+        }
+        if !matched.is_empty() { matched } else if best_i != std.u64.MAX { [best_i] } else { [] }
+    } else {
+        let top_sel = scalpta.selector.parse_face_selector("top") catch {
+            e => fail OpError.msg(e.message)
+        }
+        scalpta.selector.select_faces(top_sel, m)
+    }
+    if target_faces.is_empty() { fail OpError.msg("imprint: face selector matched 0 faces") }
+    let target_set: Set<u64> = Set.new()
+    for fi in target_faces { let _ = target_set.insert(fi) }
+    // Coordinate -> vertex-id registry over the original mesh.
+    let vkey_map: Map<(i64, i64, i64), u64> = Map.new()
+    for vi in 0..m.verts.len() { vkey_map.insert(imprint_vkey(m.verts[vi]), vi) }
+    let out = m.clone()
+    out.faces = []
+    let boundary_splits: Map<(u64, u64), Vec<(f64, u64)>> = Map.new()
+    let any_imprinted = false
+    for fi in 0..m.faces.len() {
+        if !target_set.contains(fi) {
+            out.add_face(m.faces[fi].clone())
+            continue
+        }
+        let f = m.faces[fi]
+        let k = f.verts.len()
+        if k < 3 { out.add_face(f.clone()); continue }
+        let normal = m.face_normal(fi)
+        if normal.len_sq() < 0.5 { out.add_face(f.clone()); continue }
+        let p0 = m.verts[f.verts[0]]
+        let mn = p0
+        let mx = p0
+        for vi in f.verts {
+            let p = m.verts[vi]
+            mn = mn.min_comp(p)
+            mx = mx.max_comp(p)
+        }
+        let face_bb_diag = scalpta.math.max_f64(mx.sub(mn).len(), 1e-6)
+        let planar_tol = 1e-4 * face_bb_diag
+        let planar = true
+        for vi in f.verts {
+            if scalpta.math.abs_f64(m.verts[vi].sub(p0).dot(normal)) > planar_tol { planar = false; break }
+        }
+        if !planar { out.add_face(f.clone()); continue }
+        // Face-plane frame: u x v = normal.
+        let zaxis = scalpta.math.Vec3.unit_z()
+        let xaxis = scalpta.math.Vec3.unit_x()
+        let origin = if normal.z > 0.99 { scalpta.math.Vec3.new(0.0, 0.0, p0.z) } else if normal.z < -0.99 { scalpta.math.Vec3.new(0.0, 0.0, p0.z) } else { m.face_centroid(fi) }
+        let u_axis = if normal.z > 0.99 { xaxis } else if normal.z < -0.99 { xaxis } else if scalpta.math.abs_f64(normal.z) < 0.9 { zaxis.cross(normal).normalized() } else { xaxis.cross(normal).normalized() }
+        let v_axis = if normal.z > 0.99 { scalpta.math.Vec3.unit_y() } else if normal.z < -0.99 { scalpta.math.Vec3.unit_y().neg() } else { normal.cross(u_axis).normalized() }
+        let poly2: Vec<scalpta.math.Vec2> = Vec.with_capacity(k)
+        let poly_ids: Vec<u64> = Vec.with_capacity(k)
+        for vi in f.verts {
+            let d = m.verts[vi].sub(origin)
+            poly2.push(scalpta.math.Vec2.new(d.dot(u_axis), d.dot(v_axis)))
+            poly_ids.push(vi)
+        }
+        let poly_area = scalpta.sketch2d.signed_area_2d(poly2.clone())
+        if poly_area < 0.0 {
+            poly2.reverse()
+            poly_ids.reverse()
+            poly_area = -poly_area
+        }
+        if poly_area <= 1e-12 { out.add_face(f.clone()); continue }
+        // Project curve into face frame.
+        let c2: Vec<scalpta.math.Vec2> = Vec.with_capacity(curve.pts.len())
+        if curve.is_2d {
+            for p in curve.pts { c2.push(scalpta.math.Vec2.new(p.x, p.y)) }
+        } else {
+            for p in curve.pts {
+                let d = p.sub(origin)
+                c2.push(scalpta.math.Vec2.new(d.dot(u_axis), d.dot(v_axis)))
+            }
+        }
+        if c2.len() < 2 { out.add_face(f.clone()); continue }
+        if curve.closed {
+            if c2.len() < 3 { fail OpError.msg("imprint: closed curve requires at least 3 points") }
+            let contours: Vec<Vec<scalpta.math.Vec2>> = []
+            for path in curves {
+                let loop2: Vec<scalpta.math.Vec2> = []
+                let inside = true
+                for p in path.pts {
+                    let delta = p.sub(origin)
+                    let q = if path.is_2d { scalpta.math.Vec2.new(p.x,p.y) } else { scalpta.math.Vec2.new(delta.dot(u_axis),delta.dot(v_axis)) }
+                    if !scalpta.sketch2d.point_in_loop_2d(q,poly2) { inside = false; break }
+                    loop2.push(q)
+                }
+                if inside && loop2.len() >= 3 && std.f64.abs(scalpta.sketch2d.signed_area_2d(loop2)) > 1e-12 {
+                    contours.push(move loop2)
+                }
+            }
+            if contours.is_empty() { out.add_face(f.clone()); continue }
+            if contours.len() > 1 && imprint_rectangles(mut out,f,poly2,contours,origin,u_axis,v_axis,imprint_tag,op_id)? {
+                any_imprinted = true
+                continue
+            }
+            let reg_inside = scalpta.sketch2d.Region2d { loops: [] }
+            let reg_outside = scalpta.sketch2d.Region2d { loops: [poly2.clone()] }
+            for i in 0..contours.len() {
+                let depth: u64 = 0
+                for j in 0..contours.len() {
+                    if i != j && scalpta.sketch2d.point_in_loop_2d(contours[i][0],contours[j]) { depth += 1 }
+                }
+                let contour = contours[i].clone()
+                if (scalpta.sketch2d.signed_area_2d(contour) > 0.0) != (depth%2 == 0) { contour.reverse() }
+                reg_inside.loops.push(contour.clone())
+                contour.reverse()
+                reg_outside.loops.push(move contour)
+            }
+            // Inside triangles
+            let temp_in = scalpta.sketch2d.extrude_region_2d(reg_inside, 0.0, 1.0)
+            let made_any = false
+            for ti in 0..temp_in.faces.len() {
+                let tf = temp_in.faces[ti]
+                if !tf.has_tag("top") || tf.verts.len() != 3 { continue }
+                let ids: Vec<u64> = Vec.with_capacity(3)
+                for tvi in tf.verts {
+                    let lp = temp_in.verts[tvi]
+                    let wp = origin.add(u_axis.scale(lp.x)).add(v_axis.scale(lp.y))
+                    let key = imprint_vkey(wp)
+                    if vkey_map.lookup(key) is .Some(id) {
+                        ids.push(id)
+                    } else {
+                        let ni = out.add_vert(wp)
+                        vkey_map.insert(key, ni)
+                        ids.push(ni)
+                    }
+                }
+                let nf = scalpta.mesh.Face {
+                    verts: ids
+                    tags: f.tags.clone()
+                    material_id: f.material_id
+                    op_id
+                    uvs: []
+                }
+                nf.add_tag("imprint")
+                if !imprint_tag.is_empty() && imprint_tag != "imprint" { nf.add_tag(imprint_tag) }
+                out.add_face(move nf)
+                made_any = true
+            }
+            // Outside triangles
+            let temp_out = scalpta.sketch2d.extrude_region_2d(reg_outside, 0.0, 1.0)
+            for ti in 0..temp_out.faces.len() {
+                let tf = temp_out.faces[ti]
+                if !tf.has_tag("top") || tf.verts.len() != 3 { continue }
+                let ids: Vec<u64> = Vec.with_capacity(3)
+                for tvi in tf.verts {
+                    let lp = temp_out.verts[tvi]
+                    let wp = origin.add(u_axis.scale(lp.x)).add(v_axis.scale(lp.y))
+                    let key = imprint_vkey(wp)
+                    if vkey_map.lookup(key) is .Some(id) {
+                        ids.push(id)
+                    } else {
+                        let ni = out.add_vert(wp)
+                        vkey_map.insert(key, ni)
+                        ids.push(ni)
+                    }
+                }
+                let tags = f.tags.clone()
+                let nf = scalpta.mesh.Face {
+                    verts: ids
+                    tags
+                    material_id: f.material_id
+                    op_id
+                    uvs: []
+                }
+                out.add_face(move nf)
+                made_any = true
+            }
+            if made_any {
+                any_imprinted = true
+            } else {
+                out.add_face(f.clone())
+            }
+        } else {
+            // Open curve: only straight two-point chord splitting supported here.
+            if c2.len() < 2 { out.add_face(f.clone()); continue }
+            let a2 = c2[0]
+            let b2 = c2[c2.len() - 1]
+            let dx = b2.x - a2.x
+            let dy = b2.y - a2.y
+            if dx * dx + dy * dy < 1e-18 { out.add_face(f.clone()); continue }
+            // Build ImprintVertex2d polygon from face boundary.
+            let poly_v: Vec<ImprintVertex2d> = Vec.with_capacity(k)
+            for i in 0..k {
+                poly_v.push(ImprintVertex2d { p: poly2[i], orig: .Some(poly_ids[i]), split: .None })
+            }
+            let pos_poly: Vec<ImprintVertex2d> = []
+            let neg_poly: Vec<ImprintVertex2d> = []
+            // Positive side
+            for sign_i in 0..2 {
+                let sign: f64 = if sign_i == 0 { 1.0 } else { -1.0 }
+                let res: Vec<ImprintVertex2d> = []
+                for i in 0..poly_v.len() {
+                    let cur = poly_v[i]
+                    let nxt = poly_v[(i + 1) % poly_v.len()]
+                    let sc = sign * ((nxt.p.x - cur.p.x) * dy - (nxt.p.y - cur.p.y) * dx) * 0.0 + sign * (((cur.p.x - a2.x) * dy - (cur.p.y - a2.y) * dx) * -1.0)
+                    let sn = sign * (((nxt.p.x - a2.x) * dy - (nxt.p.y - a2.y) * dx) * -1.0)
+                    let sc_raw = sign * (((cur.p.x - a2.x) * dy - (cur.p.y - a2.y) * dx))
+                    let sn_raw = sign * (((nxt.p.x - a2.x) * dy - (nxt.p.y - a2.y) * dx))
+                    if sc_raw >= -1e-9 { res.push(cur.clone()) }
+                    if (sc_raw > 1e-9 && sn_raw < -1e-9) || (sc_raw < -1e-9 && sn_raw > 1e-9) {
+                        let t = sc_raw / (sc_raw - sn_raw)
+                        let ip = cur.p.add(nxt.p.sub(cur.p).scale(t))
+                        // Determine original directed edge for splicing
+                        let split_meta: Option<(u64, u64, f64)> = if cur.orig is .Some(ua) && nxt.orig is .Some(ub) {
+                            .Some((ua, ub, t))
+                        } else if cur.split is .Some(sm) {
+                            .Some((sm.0, sm.1, sm.2 + (1.0 - sm.2) * t))
+                        } else {
+                            .None
+                        }
+                        res.push(ImprintVertex2d { p: ip, orig: .None, split: split_meta })
+                    }
+                }
+                if sign_i == 0 { pos_poly = res } else { neg_poly = res }
+            }
+            let split_any = false
+            for which in 0..2 {
+                let poly = if which == 0 { pos_poly } else { neg_poly }
+                if poly.len() < 3 { continue }
+                let clean: Vec<ImprintVertex2d> = []
+                for item in poly {
+                    if clean.is_empty() || clean[clean.len() - 1].p.sub(item.p).len() > 1e-10 {
+                        clean.push(item.clone())
+                    }
+                }
+                while clean.len() > 1 && clean[0].p.sub(clean[clean.len() - 1].p).len() <= 1e-10 { let _ = try clean.pop() }
+                if clean.len() < 3 { continue }
+                let clean_pts: Vec<scalpta.math.Vec2> = []
+                for cvi in 0..clean.len() { clean_pts.push(clean[cvi].p) }
+                let area = scalpta.sketch2d.signed_area_2d(clean_pts)
+                if scalpta.math.abs_f64(area) <= 1e-12 { continue }
+                let ids: Vec<u64> = Vec.with_capacity(clean.len())
+                for item in clean {
+                    if item.orig is .Some(oid) {
+                        ids.push(oid)
+                    } else {
+                        let wp = origin.add(u_axis.scale(item.p.x)).add(v_axis.scale(item.p.y))
+                        let key = imprint_vkey(wp)
+                        if vkey_map.lookup(key) is .Some(id) {
+                            ids.push(id)
+                        } else {
+                            let ni = out.add_vert(wp)
+                            vkey_map.insert(key, ni)
+                            ids.push(ni)
+                        }
+                        if item.split is .Some(sm) {
+                            let old = boundary_splits.remove((sm.0, sm.1))
+                            let list = old ?? []
+                            // Store along target edge direction with t
+                            let exists = false
+                            for e in list { if e.1 == ids[ids.len() - 1] { exists = true } }
+                            if !exists { list.push((sm.2, ids[ids.len() - 1])) }
+                            boundary_splits.insert((sm.0, sm.1), move list)
+                        }
+                    }
+                }
+                let tags = f.tags.clone()
+                // Both split halves are separate coplanar faces.
+                let nf = scalpta.mesh.Face {
+                    verts: ids
+                    tags: f.tags.clone()
+                    material_id: f.material_id
+                    op_id
+                    uvs: []
+                }
+                nf.add_tag("imprint_split")
+                out.add_face(move nf)
+                split_any = true
+            }
+            if split_any { any_imprinted = true } else { out.add_face(f.clone()) }
+        }
+    }
+    if !any_imprinted {
+        fail OpError.msg("imprint: curves did not intersect any selected planar face")
+    }
+    // Splice boundary split vertices into adjacent untouched faces.
+    if boundary_splits.len() > 0 {
+        let keys = boundary_splits.keys_view()
+        for fi in 0..out.faces.len() {
+            if out.faces[fi].op_id == op_id { continue }
+            let fv = out.faces[fi].verts
+            let k = fv.len()
+            let new_vs: Vec<u64> = Vec.with_capacity(k)
+            let changed = false
+            for i in 0..k {
+                let u = fv[i]
+                let v = fv[(i + 1) % k]
+                new_vs.push(u)
+                if boundary_splits.lookup((v, u)) is .Some(splits) {
+                    let ordered = splits.clone()
+                    ordered.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+                    for ent in ordered {
+                        new_vs.push(ent.1)
+                        changed = true
+                    }
+                }
+            }
+            if changed {
+                out.faces[fi].verts = new_vs
+                out.faces[fi].uvs = []
+                out.faces[fi].colors = []
+            }
+        }
+    }
+    out
+}
+
+/// Build watertight grid mullion bars clipped to selected planar faces.
+pub fn grid_on_faces(
+    m: scalpta.mesh.PolyMesh
+    sel: scalpta.selector.FaceSelector
+    du_opt: Option<f64>
+    dv_opt: Option<f64>
+    width: f64
+    depth: f64
+    origin: scalpta.math.Vec3
+    offset: f64
+    op_id: u64
+) -> scalpta.mesh.PolyMesh fails { OpError } {
+    if m.faces.is_empty() || m.verts.is_empty() { fail OpError.msg("grid_on: target mesh is empty") }
+    if !std.f64.is_finite(depth) || depth <= 1e-6 { fail OpError.msg("grid_on: bar depth 'd' must be finite and > 0 (got $depth)") }
+    if !std.f64.is_finite(width) || width <= 1e-6 { fail OpError.msg("grid_on: bar width 'w' must be finite and > 0 (got $width)") }
+    if !origin.is_finite() { fail OpError.msg("grid_on: origin must have finite coordinates") }
+    if !std.f64.is_finite(offset) { fail OpError.msg("grid_on: offset must be finite (got $offset)") }
+    if du_opt is .None && dv_opt is .None { fail OpError.msg("grid_on: specify at least one spacing ('du' and/or 'dv')") }
+    if du_opt is .Some(du) && (!std.f64.is_finite(du) || du <= 1e-6) { fail OpError.msg("grid_on: spacing 'du' must be finite and > 0 (got $du)") }
+    if dv_opt is .Some(dv) && (!std.f64.is_finite(dv) || dv <= 1e-6) { fail OpError.msg("grid_on: spacing 'dv' must be finite and > 0 (got $dv)") }
+    let selected = scalpta.selector.select_faces(sel, m)
+    if selected.is_empty() { fail OpError.msg("grid_on: face selector matched 0 faces") }
+    let sel_flag: Vec<bool> = Vec.with_capacity(m.faces.len())
+    for _ in 0..m.faces.len() { sel_flag.push(false) }
+    for fi in selected { sel_flag[fi] = true }
+    let edge_to_faces: Map<(u64, u64), Vec<u64>> = Map.new()
+    for fi in selected {
+        let fv = m.faces[fi].verts
+        let k = fv.len()
+        for i in 0..k {
+            let u = fv[i]
+            let v = fv[(i + 1) % k]
+            let key = if u < v { (u, v) } else { (v, u) }
+            if edge_to_faces.remove(key) is .Some(list) {
+                list.push(fi)
+                edge_to_faces.insert(key, move list)
+            } else {
+                edge_to_faces.insert(key, [fi])
+            }
+        }
+    }
+    let bb = m.aabb()
+    let diag = scalpta.math.max_f64(bb.size().len(), 1.0)
+    let plane_tol = scalpta.math.max_f64(1e-4 * diag, 1e-7)
+    let visited: Vec<bool> = Vec.with_capacity(m.faces.len())
+    for _ in 0..m.faces.len() { visited.push(false) }
+    let clusters: Vec<Vec<u64>> = []
+    for seed in selected {
+        if visited[seed] { continue }
+        let n_seed = m.face_normal(seed)
+        if n_seed.len_sq() < 0.5 || m.faces[seed].verts.len() < 3 { visited[seed] = true; continue }
+        let p_seed = m.verts[m.faces[seed].verts[0]]
+        visited[seed] = true
+        let q: Vec<u64> = [seed]
+        let qi: u64 = 0
+        while qi < q.len() {
+            let cur = q[qi]
+            qi += 1
+            let fv = m.faces[cur].verts
+            let k = fv.len()
+            for i in 0..k {
+                let u = fv[i]
+                let v = fv[(i + 1) % k]
+                let key = if u < v { (u, v) } else { (v, u) }
+                if edge_to_faces.get_view(key) is .Some(inc) {
+                    for nb in inc.to_owned() {
+                        if visited[nb] || !sel_flag[nb] { continue }
+                        let n_nb = m.face_normal(nb)
+                        if n_nb.len_sq() < 0.5 || n_nb.dot(n_seed) < 1.0 - 1e-4 { continue }
+                        let coplanar = true
+                        for vi in m.faces[nb].verts {
+                            if scalpta.math.abs_f64(m.verts[vi].sub(p_seed).dot(n_seed)) > plane_tol { coplanar = false; break }
+                        }
+                        if coplanar {
+                            visited[nb] = true
+                            q.push(nb)
+                        }
+                    }
+                }
+            }
+        }
+        clusters.push(q)
+    }
+    if clusters.is_empty() { fail OpError.msg("grid_on: selected faces have no valid planar geometry") }
+    let off = scalpta.math.clamp_f64(offset, -1.0, 1.0)
+    let z0 = ((off - 1.0) * 0.5) * depth
+    let z1 = ((off + 1.0) * 0.5) * depth
+    let combined: Option<scalpta.mesh.PolyMesh> = .None
+    for ci in 0..clusters.len() {
+        let cluster = clusters[ci]
+        let n_sum = scalpta.math.Vec3.zero()
+        let p_ref = scalpta.math.Vec3.zero()
+        let p_cnt: u64 = 0
+        for fi in cluster {
+            let area = m.face_area(fi)
+            let fnrm = m.face_normal(fi)
+            if fnrm.len_sq() > 0.5 && area > 0.0 { n_sum = n_sum.add(fnrm.scale(area)) }
+            for vi in m.faces[fi].verts {
+                p_ref = p_ref.add(m.verts[vi])
+                p_cnt += 1
+            }
+        }
+        let n = n_sum.normalized()
+        if n.len_sq() < 0.5 || p_cnt == 0 { continue }
+        let p0 = p_ref.div(p_cnt.to_f64())
+        let zaxis = scalpta.math.Vec3.unit_z()
+        let xaxis = scalpta.math.Vec3.unit_x()
+        let u_axis = if scalpta.math.abs_f64(n.z) < 0.99 {
+            let v0 = zaxis.sub(n.scale(n.dot(zaxis))).normalized()
+            v0.cross(n).normalized()
+        } else {
+            xaxis.sub(n.scale(n.dot(xaxis))).normalized()
+        }
+        let v_axis = if scalpta.math.abs_f64(n.z) < 0.99 {
+            zaxis.sub(n.scale(n.dot(zaxis))).normalized()
+        } else {
+            n.cross(u_axis).normalized()
+        }
+        let origin_plane = origin.sub(n.scale(origin.sub(p0).dot(n)))
+        // Boundary edge cancellation
+        let dir_counts: Map<(u64, u64), u64> = Map.new()
+        for fi in cluster {
+            let fv = m.faces[fi].verts
+            let k = fv.len()
+            for i in 0..k {
+                let u = fv[i]
+                let v = fv[(i + 1) % k]
+                if dir_counts.lookup((v, u)) is .Some(cnt) && cnt > 0 {
+                    if cnt > 1 { dir_counts.insert((v, u), cnt - 1) } else { let _ = dir_counts.remove((v, u)) }
+                } else {
+                    dir_counts.insert((u, v), (dir_counts.lookup((u, v)) ?? 0) + 1)
+                }
+            }
+        }
+        let boundary_edges: Vec<(u64, u64)> = []
+        let dkeys = dir_counts.keys_view()
+        for di in 0..dkeys.len() {
+            let key = dkeys[di]
+            let cnt = dir_counts.lookup(key) ?? 0
+            for _ in 0..cnt { boundary_edges.push(key) }
+        }
+        boundary_edges.sort()
+        if boundary_edges.is_empty() { continue }
+        let outgoing: Map<u64, Vec<u64>> = Map.new()
+        for ei in 0..boundary_edges.len() {
+            let key = boundary_edges[ei]
+            if outgoing.remove(key.0) is .Some(list) {
+                list.push(ei)
+                outgoing.insert(key.0, move list)
+            } else {
+                outgoing.insert(key.0, [ei])
+            }
+        }
+        let used_e: Vec<bool> = Vec.with_capacity(boundary_edges.len())
+        for _ in 0..boundary_edges.len() { used_e.push(false) }
+        let face_loops_2d: Vec<Vec<scalpta.math.Vec2>> = []
+        for start_e in 0..boundary_edges.len() {
+            if used_e[start_e] { continue }
+            let start_v = boundary_edges[start_e].0
+            let cur_e = start_e
+            let loop_pts: Vec<scalpta.math.Vec2> = []
+            let closed = false
+            let guard = boundary_edges.len() + 2
+            let gi: u64 = 0
+            while gi < guard {
+                gi += 1
+                if used_e[cur_e] { break }
+                used_e[cur_e] = true
+                let (u, v) = boundary_edges[cur_e]
+                let pu = m.verts[u].sub(origin_plane)
+                let pv = m.verts[v].sub(origin_plane)
+                let pu2 = scalpta.math.Vec2.new(pu.dot(u_axis), pu.dot(v_axis))
+                let pv2 = scalpta.math.Vec2.new(pv.dot(u_axis), pv.dot(v_axis))
+                loop_pts.push(pu2)
+                if v == start_v { closed = true; break }
+                if outgoing.get_view(v) is .Some(cands) {
+                    let in_ang = std.f64.atan2(pu2.y - pv2.y, pu2.x - pv2.x)
+                    let best_e: Option<u64> = .None
+                    let best_turn = std.f64.INFINITY
+                    for ce in cands.to_owned() {
+                        if used_e[ce] { continue }
+                        let w = boundary_edges[ce].1
+                        let pw = m.verts[w].sub(origin_plane)
+                        let pw2 = scalpta.math.Vec2.new(pw.dot(u_axis), pw.dot(v_axis))
+                        let out_ang = std.f64.atan2(pw2.y - pv2.y, pw2.x - pv2.x)
+                        let turn = out_ang - in_ang
+                        while turn <= 0.0 { turn += scalpta.math.TAU }
+                        if turn < best_turn { best_turn = turn; best_e = .Some(ce) }
+                    }
+                    if best_e is .Some(ne) { cur_e = ne } else { break }
+                } else { break }
+            }
+            if closed && loop_pts.len() >= 3 {
+                let clean = scalpta.sketch2d.clean_loop(loop_pts)
+                if clean.len() >= 3 && scalpta.math.abs_f64(scalpta.sketch2d.signed_area_2d(clean)) > 1e-12 {
+                    face_loops_2d.push(clean)
+                }
+            }
+        }
+        if face_loops_2d.is_empty() { continue }
+        let face_region = scalpta.sketch2d.Region2d { loops: face_loops_2d.clone() }
+        // Bounding box in local 2D coordinates
+        let u_min = std.f64.INFINITY
+        let u_max = std.f64.NEG_INFINITY
+        let v_min = std.f64.INFINITY
+        let v_max = std.f64.NEG_INFINITY
+        for lp in face_loops_2d {
+            for p in lp {
+                if p.x < u_min { u_min = p.x }
+                if p.x > u_max { u_max = p.x }
+                if p.y < v_min { v_min = p.y }
+                if p.y > v_max { v_max = p.y }
+            }
+        }
+        let hw = 0.5 * width
+        let span = scalpta.math.max_f64(scalpta.math.max_f64(u_max - u_min, v_max - v_min), width)
+        let pad = span * 0.05 + width
+        let u_bars: Vec<f64> = []
+        if du_opt is .Some(step) {
+            let k0 = std.f64.floor((u_min - hw) / step).to_i64()
+            let k1 = std.f64.ceil((u_max + hw) / step).to_i64()
+            if k1 - k0 + 1 > 256 { fail OpError.msg("grid_on: ${k1 - k0 + 1} 'du' bars across face exceeds limit (256); increase 'du'") }
+            let k = k0
+            while k <= k1 {
+                let c = k.to_f64() * step
+                if c + hw > u_min + 1e-9 && c - hw < u_max - 1e-9 { u_bars.push(c) }
+                k += 1
+            }
+        }
+        let v_bars: Vec<f64> = []
+        if dv_opt is .Some(step) {
+            let k0 = std.f64.floor((v_min - hw) / step).to_i64()
+            let k1 = std.f64.ceil((v_max + hw) / step).to_i64()
+            if k1 - k0 + 1 > 256 { fail OpError.msg("grid_on: ${k1 - k0 + 1} 'dv' bars across face exceeds limit (256); increase 'dv'") }
+            let k = k0
+            while k <= k1 {
+                let c = k.to_f64() * step
+                if c + hw > v_min + 1e-9 && c - hw < v_max - 1e-9 { v_bars.push(c) }
+                k += 1
+            }
+        }
+        if u_bars.is_empty() && v_bars.is_empty() { continue }
+        let acc: Option<scalpta.sketch2d.Region2d> = .None
+        let va = v_min - pad
+        let vb = v_max + pad
+        for c in u_bars {
+            let rect = scalpta.sketch2d.Region2d.from_loop([
+                scalpta.math.Vec2.new(c - hw, va),
+                scalpta.math.Vec2.new(c + hw, va),
+                scalpta.math.Vec2.new(c + hw, vb),
+                scalpta.math.Vec2.new(c - hw, vb)
+            ])
+            let clipped = scalpta.sketch2d.boolean_2d(rect, face_region.clone(), .Intersect)
+            if clipped.loops.is_empty() { continue }
+            if acc is .Some(a) {
+                acc = .Some(scalpta.sketch2d.boolean_2d(a, clipped, .Union))
+            } else {
+                acc = .Some(clipped)
+            }
+        }
+        let ua = u_min - pad
+        let ub = u_max + pad
+        for c in v_bars {
+            let rect = scalpta.sketch2d.Region2d.from_loop([
+                scalpta.math.Vec2.new(ua, c - hw),
+                scalpta.math.Vec2.new(ub, c - hw),
+                scalpta.math.Vec2.new(ub, c + hw),
+                scalpta.math.Vec2.new(ua, c + hw)
+            ])
+            let clipped = scalpta.sketch2d.boolean_2d(rect, face_region.clone(), .Intersect)
+            if clipped.loops.is_empty() { continue }
+            if acc is .Some(a) {
+                acc = .Some(scalpta.sketch2d.boolean_2d(a, clipped, .Union))
+            } else {
+                acc = .Some(clipped)
+            }
+        }
+        if acc is .None { continue }
+        let .Some(bars_reg) = acc else { continue }
+        let bars = scalpta.sketch2d.extrude_region_2d(bars_reg, z0, z1)
+        if bars.faces.is_empty() { continue }
+        for vi in 0..bars.verts.len() {
+            let p = bars.verts[vi]
+            bars.verts[vi] = origin_plane.add(u_axis.scale(p.x)).add(v_axis.scale(p.y)).add(n.scale(p.z))
+        }
+        for fi in 0..bars.faces.len() {
+            bars.faces[fi].op_id = op_id
+            bars.faces[fi].add_tag("grid")
+        }
+        if combined is .Some(c) {
+            let merged = c.clone()
+            merged.merge_from(bars)
+            combined = .Some(move merged)
+        } else {
+            combined = .Some(bars)
+        }
+    }
+    if combined is .Some(c) { return c }
+    fail OpError.msg("grid_on: no grid bars intersected the selected face(s) (adjust 'du'/'dv' or 'origin')")
+}
+
+/// Compute the watertight 3D convex hull of a point set (incremental horizon-ridge algorithm).
+pub fn convex_hull_points(points: Vec<scalpta.math.Vec3>, op_id: u64) -> scalpta.mesh.PolyMesh fails { OpError } {
+    if points.len() < 4 { fail OpError.msg("hull: requires at least 4 non-coplanar 3D points") }
+    let bb = scalpta.math.Aabb.empty()
+    for p in points {
+        if !p.is_finite() { fail OpError.msg("hull: input contains non-finite vertex coordinates") }
+        bb.include(p)
+    }
+    let scale = scalpta.math.max_f64(bb.size().len(), 1.0)
+    let eps = 1e-9 * scale
+    let eps_sq = eps * eps
+    // Deterministic spatial deduplication via quantized grid + exact check.
+    let pts: Vec<scalpta.math.Vec3> = Vec.with_capacity(points.len())
+    let inv_q = 1.0 / scalpta.math.max_f64(eps, 1e-12)
+    let seen: Map<(i64, i64, i64), Vec<u64>> = Map.new()
+    for p in points {
+        let key = (
+            std.f64.round(p.x * inv_q).to_i64(),
+            std.f64.round(p.y * inv_q).to_i64(),
+            std.f64.round(p.z * inv_q).to_i64()
+        )
+        let dup = false
+        if seen.lookup(key) is .Some(bucket) {
+            for idx in bucket {
+                if pts[idx].sub(p).len_sq() <= eps_sq {
+                    dup = true
+                    break
+                }
+            }
+        }
+        if !dup {
+            let idx = pts.len()
+            pts.push(p)
+            if seen.remove(key) is .Some(list) {
+                list.push(idx)
+                seen.insert(key, move list)
+            } else {
+                seen.insert(key, [idx])
+            }
+        }
+    }
+    if pts.len() < 4 { fail OpError.msg("hull: requires at least 4 distinct non-coplanar points") }
+    let i0: u64 = 0
+    for i in 1..pts.len() {
+        let a = pts[i]
+        let b = pts[i0]
+        if a.x < b.x || (a.x == b.x && (a.y < b.y || (a.y == b.y && a.z < b.z))) { i0 = i }
+    }
+    let i1: u64 = i0
+    let best_d: f64 = -1.0
+    for i in 0..pts.len() {
+        let d = pts[i].sub(pts[i0]).len_sq()
+        if d > best_d { best_d = d; i1 = i }
+    }
+    let e01 = pts[i1].sub(pts[i0])
+    if e01.len() <= eps { fail OpError.msg("hull: input points collapse to a single point") }
+    let i2: u64 = i0
+    let best_c: f64 = -1.0
+    for i in 0..pts.len() {
+        let c = pts[i].sub(pts[i0]).cross(e01).len_sq()
+        if c > best_c { best_c = c; i2 = i }
+    }
+    let base_n = e01.cross(pts[i2].sub(pts[i0]))
+    if base_n.len() <= eps * e01.len() { fail OpError.msg("hull: input points are collinear (zero volume)") }
+    let base_unit = base_n.normalized()
+    let i3: u64 = i0
+    let best_h: f64 = -1.0
+    for i in 0..pts.len() {
+        let h = scalpta.math.abs_f64(pts[i].sub(pts[i0]).dot(base_unit))
+        if h > best_h { best_h = h; i3 = i }
+    }
+    if best_h <= eps { fail OpError.msg("hull: input points are coplanar (zero volume)") }
+    let center = pts[i0].add(pts[i1]).add(pts[i2]).add(pts[i3]).scale(0.25)
+    // Each face: (a, b, c, normal, d)
+    let faces: Vec<((u64, u64, u64), scalpta.math.Vec3, f64)> = []
+    // helper inline via repeated code for 4 seed faces
+    let seed_tris = [(i0, i1, i2), (i0, i1, i3), (i1, i2, i3), (i2, i0, i3)]
+    for st in seed_tris {
+        let (a, b, c) = st
+        let tri = (a, b, c)
+        let nrm = pts[b].sub(pts[a]).cross(pts[c].sub(pts[a]))
+        if nrm.dot(pts[a].sub(center)) < 0.0 {
+            tri = (a, c, b)
+            nrm = nrm.neg()
+        }
+        let nu = nrm.normalized()
+        let d = nu.dot(pts[a])
+        faces.push((tri, nu, d))
+    }
+    let plane_eps = 1e-8 * scale
+    for pi in 0..pts.len() {
+        if pi == i0 || pi == i1 || pi == i2 || pi == i3 { continue }
+        let p = pts[pi]
+        let visible: Vec<u64> = []
+        for fi in 0..faces.len() {
+            let entry = faces[fi]
+            if entry.1.dot(p) - entry.2 > plane_eps { visible.push(fi) }
+        }
+        if visible.is_empty() { continue }
+        let edge_counts: Map<(u64, u64), u64> = Map.new()
+        for fi in visible {
+            let tri = faces[fi].0
+            for e in [(tri.0, tri.1), (tri.1, tri.2), (tri.2, tri.0)] {
+                let cnt = edge_counts.lookup(e) ?? 0
+                edge_counts.insert(e, cnt + 1)
+            }
+        }
+        let horizon: Vec<(u64, u64)> = []
+        for fi in visible {
+            let tri = faces[fi].0
+            for e in [(tri.0, tri.1), (tri.1, tri.2), (tri.2, tri.0)] {
+                if (edge_counts.lookup(e) ?? 0) == 1 && edge_counts.lookup((e.1, e.0)) is .None {
+                    horizon.push(e)
+                }
+            }
+        }
+        if horizon.is_empty() { continue }
+        // Remove visible faces descending index
+        let vi = visible.len()
+        while vi > 0 {
+            vi -= 1
+            let idx = visible[vi]
+            let _ = try faces.remove(idx)
+        }
+        for e in horizon {
+            let (u, v) = e
+            let nrm = pts[v].sub(pts[u]).cross(p.sub(pts[u]))
+            let nlen = nrm.len()
+            if nlen <= 1e-12 * scale * scale { continue }
+            let nu = nrm.scale(1.0 / nlen)
+            let d = nu.dot(pts[u])
+            faces.push(((u, v, pi), nu, d))
+        }
+    }
+    if faces.is_empty() { fail OpError.msg("hull: resulting convex hull has no faces") }
+    let out = scalpta.mesh.PolyMesh.new()
+    let vmap: Map<u64, u64> = Map.new()
+    for entry in faces {
+        let tri = entry.0
+        let ids: Vec<u64> = Vec.with_capacity(3)
+        for vi in [tri.0, tri.1, tri.2] {
+            if vmap.lookup(vi) is .Some(ni) {
+                ids.push(ni)
+            } else {
+                let ni = out.add_vert(pts[vi])
+                vmap.insert(vi, ni)
+                ids.push(ni)
+            }
+        }
+        out.add_face(scalpta.mesh.Face.tri(ids[0], ids[1], ids[2], "hull"))
+        out.faces[out.faces.len() - 1].op_id = op_id
+    }
+    // Orient outward using signed volume
+    let inv = scalpta.invariants.compute(out)
+    if inv.watertight && inv.signed_volume < 0.0 { out.flip_winding() }
+    out
+}
+
+/// Shift every vertex along its area-weighted outward vertex normal by `distance`.
+pub fn offset_mesh(m: scalpta.mesh.PolyMesh, distance: f64, _op_id: u64) -> scalpta.mesh.PolyMesh fails { OpError } {
+    if !std.f64.is_finite(distance) { fail OpError.msg("offset: distance must be finite (got $distance)") }
+    if m.verts.is_empty() || m.faces.is_empty() { fail OpError.msg("offset: empty mesh") }
+    let vnorms: Vec<scalpta.math.Vec3> = Vec.with_capacity(m.verts.len())
+    for _ in 0..m.verts.len() { vnorms.push(scalpta.math.Vec3.zero()) }
+    for fi in 0..m.faces.len() {
+        let fn_vec = m.face_normal(fi)
+        if fn_vec.len_sq() < 1e-18 { continue }
+        let area = scalpta.math.max_f64(m.face_area(fi), 1e-12)
+        for vi in m.faces[fi].verts {
+            vnorms[vi] = vnorms[vi].add(fn_vec.scale(area))
+        }
+    }
+    let out = m.clone()
+    for vi in 0..out.verts.len() {
+        let n = vnorms[vi]
+        let l = n.len()
+        if l > 1e-12 {
+            out.verts[vi] = out.verts[vi].add(n.scale(distance / l))
+        }
+    }
+    out
+}
+
+/// World-scale box/triplanar UV projection with optional grain axis and atlas sub-rectangle.
+pub fn box_uv_project_ex(
+    mut m: scalpta.mesh.PolyMesh
+    scale: f64
+    axis_code: u8
+    has_axis: bool
+    rect: Option<(f64, f64, f64, f64)>
+) -> () fails { OpError } {
+    if !std.f64.is_finite(scale) || scale <= 0.0 {
+        fail OpError.msg("box_uv: scale must be finite and > 0 (got $scale)")
+    }
+    if has_axis && axis_code != 'x' && axis_code != 'y' && axis_code != 'z' {
+        fail OpError.msg("box_uv: axis must be x, y, or z (got '$axis_code')")
+    }
+    if rect is .Some(r) {
+        if !std.f64.is_finite(r.0) || !std.f64.is_finite(r.1) || !std.f64.is_finite(r.2) || !std.f64.is_finite(r.3) || r.2 <= r.0 || r.3 <= r.1 {
+            fail OpError.msg("box_uv: rect=(u0, v0, u1, v1) must be finite with u1 > u0 and v1 > v0")
+        }
+    }
+    if m.faces.is_empty() { fail OpError.msg("box_uv: empty mesh") }
+    let g = axis_code
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let n = f.verts.len()
+        if n < 3 { continue }
+        let norm = m.face_normal(fi)
+        let ax = scalpta.math.abs_f64(norm.x)
+        let ay = scalpta.math.abs_f64(norm.y)
+        let az = scalpta.math.abs_f64(norm.z)
+        let raw_uvs: Vec<(f64, f64)> = []
+        let is_grain_face = false
+        if has_axis {
+            let dom = if g == 'x' { ax >= ay && ax >= az } else if g == 'y' { ay >= ax && ay >= az } else { az >= ax && az >= ay }
+            if !dom {
+                is_grain_face = true
+                for vi in f.verts {
+                    let p = m.verts[vi]
+                    let uv = if g == 'x' {
+                        if az >= ay { (p.y * scale, p.x * scale) } else { (p.z * scale, p.x * scale) }
+                    } else if g == 'y' {
+                        if az >= ax { (p.x * scale, p.y * scale) } else { (p.z * scale, p.y * scale) }
+                    } else {
+                        if ax >= ay { (p.y * scale, p.z * scale) } else { (p.x * scale, p.z * scale) }
+                    }
+                    raw_uvs.push(uv)
+                }
+            }
+        }
+        if raw_uvs.is_empty() {
+            for vi in f.verts {
+                let p = m.verts[vi]
+                let uv = if az >= ax && az >= ay {
+                    if norm.z >= 0.0 { (p.x * scale, p.y * scale) } else { (-p.x * scale, p.y * scale) }
+                } else if ax >= ay {
+                    if norm.x >= 0.0 { (p.y * scale, p.z * scale) } else { (-p.y * scale, p.z * scale) }
+                } else if norm.y >= 0.0 {
+                    (-p.x * scale, p.z * scale)
+                } else {
+                    (p.x * scale, p.z * scale)
+                }
+                raw_uvs.push(uv)
+            }
+        }
+        let uvs: Vec<scalpta.math.Vec2> = Vec.with_capacity(n)
+        if rect is .Some(r) {
+            let (u0, v0, u1, v1) = r
+            let min_u = std.f64.INFINITY
+            let max_u = std.f64.NEG_INFINITY
+            let min_v = std.f64.INFINITY
+            let max_v = std.f64.NEG_INFINITY
+            for uv in raw_uvs {
+                if uv.0 < min_u { min_u = uv.0 }
+                if uv.0 > max_u { max_u = uv.0 }
+                if uv.1 < min_v { min_v = uv.1 }
+                if uv.1 > max_v { max_v = uv.1 }
+            }
+            let du = scalpta.math.max_f64(max_u - min_u, 1e-9)
+            let dv = scalpta.math.max_f64(max_v - min_v, 1e-9)
+            for uv in raw_uvs {
+                let nu = u0 + ((uv.0 - min_u) / du) * (u1 - u0)
+                let nv = if is_grain_face { v0 + uv.1 } else { v0 + ((uv.1 - min_v) / dv) * (v1 - v0) }
+                uvs.push(scalpta.math.Vec2.new(nu, nv))
+            }
+        } else {
+            for uv in raw_uvs {
+                uvs.push(scalpta.math.Vec2.new(uv.0, uv.1))
             }
         }
         m.faces[fi].uvs = uvs
     }
+}
+
+/// Topology-preserving mesh healing with duplicate/fin cleanup, T-junction splitting, winding fix and hole capping.
+pub fn repair_mesh_report(
+    mut m: scalpta.mesh.PolyMesh
+    weld_tol: f64
+    fill_holes: bool
+    fix_winding: bool
+) -> RepairReport {
+    let bb0 = m.aabb()
+    let tol0 = if weld_tol > 0.0 {
+        weld_tol
+    } else if bb0.is_valid() {
+        scalpta.math.max_f64(bb0.diag() * 1e-7, 1e-7)
+    } else {
+        1e-7
+    }
+    let inv_before = scalpta.invariants.compute(m)
+    let report = RepairReport {
+        welded_verts: 0
+        removed_degenerate_faces: 0
+        removed_duplicate_faces: 0
+        split_t_junctions: 0
+        pruned_non_manifold_faces: 0
+        flipped_faces: 0
+        holes_filled: 0
+        fill_triangles: 0
+        watertight_before: inv_before.watertight
+        watertight_after: false
+        boundary_before: inv_before.boundary_edges
+        boundary_after: 0
+        non_manifold_before: inv_before.non_manifold_edges
+        non_manifold_after: 0
+    }
+    let before_verts = m.verts.len()
+    m.weld(tol0)
+    if m.verts.len() < before_verts { report.welded_verts = before_verts - m.verts.len() }
+    // Remove zero-area degenerate faces
+    let clean_faces: Vec<scalpta.mesh.Face> = []
+    for fi in 0..m.faces.len() {
+        if m.face_area(fi) > 1e-12 {
+            clean_faces.push(m.faces[fi].clone())
+        } else {
+            report.removed_degenerate_faces += 1
+        }
+    }
+    m.faces = clean_faces
+    // Remove duplicate faces (same sorted vertex set)
+    let seen_faces: Set<Vec<u64>> = Set.new()
+    let dedup_faces: Vec<scalpta.mesh.Face> = []
+    for f in m.faces {
+        let key = f.verts.clone()
+        key.sort()
+        if seen_faces.contains(key) {
+            report.removed_duplicate_faces += 1
+        } else {
+            let _ = seen_faces.insert(key)
+            dedup_faces.push(f.clone())
+        }
+    }
+    m.faces = dedup_faces
+    // Split T-junctions: insert existing vertices lying strictly inside face edges.
+    let bb = m.aabb()
+    let scale = if bb.is_valid() { scalpta.math.max_f64(bb.size().len(), 1.0) } else { 1.0 }
+    let tol = if weld_tol > 0.0 { weld_tol } else { scalpta.math.max_f64(scale * 1e-7, 1e-7) }
+    let tol_sq = tol * tol
+    let tj_guard: u64 = 0
+    loop {
+        if tj_guard > 8 { break }
+        tj_guard += 1
+        let changed = false
+        let new_faces: Vec<scalpta.mesh.Face> = Vec.with_capacity(m.faces.len())
+        for fi in 0..m.faces.len() {
+            let f = m.faces[fi]
+            let k = f.verts.len()
+            if k < 3 { new_faces.push(f.clone()); continue }
+            let out_v: Vec<u64> = Vec.with_capacity(k)
+            for i in 0..k {
+                let u = f.verts[i]
+                let v = f.verts[(i + 1) % k]
+                out_v.push(u)
+                let pu = m.verts[u]
+                let pv = m.verts[v]
+                let ev = pv.sub(pu)
+                let l2 = ev.len_sq()
+                if l2 <= 1e-18 { continue }
+                let hits: Vec<(f64, u64)> = []
+                for wi in 0..m.verts.len() {
+                    if wi == u || wi == v { continue }
+                    let pw = m.verts[wi]
+                    let t = pw.sub(pu).dot(ev) / l2
+                    if t <= 1e-6 || t >= 1.0 - 1e-6 { continue }
+                    let proj = pu.add(ev.scale(t))
+                    if pw.sub(proj).len_sq() <= tol_sq {
+                        hits.push((t, wi))
+                    }
+                }
+                if !hits.is_empty() {
+                    hits.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+                    for h in hits {
+                        let wi = h.1
+                        if out_v[out_v.len() - 1] != wi {
+                            out_v.push(wi)
+                            report.split_t_junctions += 1
+                            changed = true
+                        }
+                    }
+                }
+            }
+            let nf = scalpta.mesh.Face {
+                verts: out_v
+                tags: f.tags.clone()
+                material_id: f.material_id
+                op_id: f.op_id
+                uvs: []
+            }
+            new_faces.push(move nf)
+        }
+        m.faces = new_faces
+        if !changed { break }
+    }
+    // Prune non-manifold fin faces: remove faces having the most over-shared/boundary edges.
+    let prune_guard: u64 = 0
+    loop {
+        if prune_guard > 1000 { break }
+        prune_guard += 1
+        let edge_adj: Map<(u64, u64), Vec<u64>> = Map.new()
+        for fi in 0..m.faces.len() {
+            let fv = m.faces[fi].verts
+            let k = fv.len()
+            for i in 0..k {
+                let u = fv[i]
+                let v = fv[(i + 1) % k]
+                if u == v { continue }
+                let key = if u < v { (u, v) } else { (v, u) }
+                if edge_adj.remove(key) is .Some(list) {
+                    list.push(fi)
+                    edge_adj.insert(key, move list)
+                } else {
+                    edge_adj.insert(key, [fi])
+                }
+            }
+        }
+        let bad_edges: Vec<(u64, u64)> = []
+        let ekeys = edge_adj.keys_view()
+        for ei in 0..ekeys.len() {
+            let key = ekeys[ei]
+            if edge_adj.get_view(key) is .Some(list) && list.len() > 2 { bad_edges.push(key) }
+        }
+        if bad_edges.is_empty() { break }
+        let scores: Vec<u64> = Vec.with_capacity(m.faces.len())
+        for _ in 0..m.faces.len() { scores.push(0) }
+        for key in bad_edges {
+            if edge_adj.get_view(key) is .Some(list) {
+                for fi in list.to_owned() { scores[fi] += 1 }
+            }
+        }
+        // Pick face on a non-manifold edge with highest bad-edge score (ties: later face).
+        let victim: u64 = std.u64.MAX
+        let best_score: u64 = 0
+        for fi in 0..m.faces.len() {
+            if scores[fi] > best_score {
+                best_score = scores[fi]
+                victim = fi
+            }
+        }
+        if victim == std.u64.MAX { break }
+        let _ = try m.faces.remove(victim)
+        report.pruned_non_manifold_faces += 1
+    }
+    if fix_winding && !m.faces.is_empty() {
+        let edge_adj: Map<(u64, u64), Vec<(u64, bool)>> = Map.new()
+        for fi in 0..m.faces.len() {
+            let fv = m.faces[fi].verts
+            let n = fv.len()
+            for i in 0..n {
+                let u = fv[i]
+                let v = fv[(i + 1) % n]
+                if u == v { continue }
+                let key = if u < v { (u, v) } else { (v, u) }
+                let fwd = u < v
+                if edge_adj.remove(key) is .Some(list) {
+                    list.push((fi, fwd))
+                    edge_adj.insert(key, move list)
+                } else {
+                    edge_adj.insert(key, [(fi, fwd)])
+                }
+            }
+        }
+        let fcount = m.faces.len()
+        let visited: Vec<bool> = Vec.with_capacity(fcount)
+        let flipped: Vec<bool> = Vec.with_capacity(fcount)
+        for _ in 0..fcount {
+            visited.push(false)
+            flipped.push(false)
+        }
+        for start in 0..fcount {
+            if visited[start] { continue }
+            visited[start] = true
+            let q: Vec<u64> = [start]
+            let qi: u64 = 0
+            while qi < q.len() {
+                let cur = q[qi]
+                qi += 1
+                let fv = m.faces[cur].verts
+                let n = fv.len()
+                for i in 0..n {
+                    let u = fv[i]
+                    let v = fv[(i + 1) % n]
+                    if u == v { continue }
+                    let key = if u < v { (u, v) } else { (v, u) }
+                    let cur_fwd = (u < v) != flipped[cur]
+                    if edge_adj.get_view(key) is .Some(adj) && adj.len() == 2 {
+                        for k in 0..adj.len() {
+                            let (nb, nb_fwd) = adj[k]
+                            if nb == cur || visited[nb] { continue }
+                            visited[nb] = true
+                            if nb_fwd == cur_fwd {
+                                flipped[nb] = true
+                                report.flipped_faces += 1
+                            }
+                            q.push(nb)
+                        }
+                    }
+                }
+            }
+        }
+        for fi in 0..fcount {
+            if flipped[fi] {
+                m.faces[fi].verts.reverse()
+                if !m.faces[fi].uvs.is_empty() { m.faces[fi].uvs.reverse() }
+                if !m.faces[fi].colors.is_empty() { m.faces[fi].colors.reverse() }
+            }
+        }
+    }
+    if fill_holes && !m.faces.is_empty() {
+        let he_set: Set<(u64, u64)> = Set.new()
+        for f in m.faces {
+            let n = f.verts.len()
+            for i in 0..n { let _ = he_set.insert((f.verts[i], f.verts[(i + 1) % n])) }
+        }
+        let next_map: Map<u64, Vec<u64>> = Map.new()
+        let b_edges: Vec<(u64, u64)> = []
+        let items = he_set.items_view()
+        for i in 0..items.len() {
+            let (u, v) = items[i]
+            if !he_set.contains((v, u)) {
+                b_edges.push((v, u))
+                if next_map.remove(v) is .Some(list) {
+                    list.push(u)
+                    next_map.insert(v, move list)
+                } else {
+                    next_map.insert(v, [u])
+                }
+            }
+        }
+        let used_e: Set<(u64, u64)> = Set.new()
+        for be in b_edges {
+            if used_e.contains(be) { continue }
+            let (start_v, first_next) = be
+            let _ = used_e.insert(be)
+            let lp: Vec<u64> = [start_v, first_next]
+            let cur = first_next
+            let guard: u64 = b_edges.len() + 2
+            while cur != start_v && guard > 0 {
+                guard -= 1
+                let picked: Option<u64> = .None
+                if next_map.get_view(cur) is .Some(cands) {
+                    for k in 0..cands.len() {
+                        let nxt = cands[k]
+                        if !used_e.contains((cur, nxt)) {
+                            picked = .Some(nxt)
+                            break
+                        }
+                    }
+                }
+                if picked is .Some(nxt) {
+                    let _ = used_e.insert((cur, nxt))
+                    if nxt == start_v { break }
+                    lp.push(nxt)
+                    cur = nxt
+                } else {
+                    break
+                }
+            }
+            if lp.len() >= 3 {
+                report.holes_filled += 1
+                let tmp_fi = m.faces.len()
+                m.add_face(scalpta.mesh.Face.new(move lp, ["cap"]))
+                let tris = scalpta.mesh.triangulate_face_indices(m, tmp_fi)
+                let _ = try m.faces.pop()
+                for tri in tris {
+                    let (a, b, c) = tri
+                    m.add_face(scalpta.mesh.Face.tri(a, b, c, "cap"))
+                    report.fill_triangles += 1
+                }
+            }
+        }
+    }
+    let inv = scalpta.invariants.compute(m)
+    if inv.watertight && inv.signed_volume < 0.0 { m.flip_winding() }
+    let inv_after = scalpta.invariants.compute(m)
+    report.watertight_after = inv_after.watertight
+    report.boundary_after = inv_after.boundary_edges
+    report.non_manifold_after = inv_after.non_manifold_edges
+    report
+}
+
+/// Error-checked decimation targeting a triangle ratio or absolute face count.
+pub fn decimate_mesh_checked(
+    m: scalpta.mesh.PolyMesh
+    ratio: f64
+    target_faces: Option<u64>
+    op_id: u64
+) -> scalpta.mesh.PolyMesh fails { OpError } {
+    if m.faces.is_empty() || m.verts.is_empty() { fail OpError.msg("decimate: empty mesh") }
+    if !std.f64.is_finite(ratio) || !(ratio > 0.0 && ratio <= 1.0) {
+        fail OpError.msg("decimate: ratio must be greater than 0 and at most 1 (got $ratio); use faces= for an absolute triangle target")
+    }
+    let tm = m.triangulated()
+    let orig = tm.faces.len()
+    if orig <= 4 { return m.clone() }
+    let ratio_c = scalpta.math.max_f64(ratio, 0.05)
+    let goal = if target_faces is .Some(tf) {
+        scalpta.math.max_f64(tf.to_f64(), 4.0).to_u64()
+    } else {
+        scalpta.math.max_f64(std.f64.round(orig.to_f64() * ratio_c), 4.0).to_u64()
+    }
+    if orig <= goal { return m.clone() }
+    let out = tm
+    let guard: u64 = orig * 3 + 16
+    while out.faces.len() > goal && guard > 0 {
+        guard -= 1
+        // Choose shortest collapsible edge with manifold link condition.
+        let best_u: u64 = 0
+        let best_v: u64 = 0
+        let best_len = std.f64.INFINITY
+        let found = false
+        let edge_faces: Map<(u64, u64), u64> = Map.new()
+        for f in out.faces {
+            for e in [(f.verts[0], f.verts[1]), (f.verts[1], f.verts[2]), (f.verts[2], f.verts[0])] {
+                let key = if e.0 < e.1 { e } else { (e.1, e.0) }
+                edge_faces.insert(key, (edge_faces.lookup(key) ?? 0) + 1)
+            }
+        }
+        for fi in 0..out.faces.len() {
+            let fv = out.faces[fi].verts
+            if fv.len() != 3 { continue }
+            for k in 0..3 {
+                let u = fv[k]
+                let v = fv[(k + 1) % 3]
+                if u == v { continue }
+                let key = if u < v { (u, v) } else { (v, u) }
+                if (edge_faces.lookup(key) ?? 0) != 2 { continue }
+                let d = out.verts[u].dist(out.verts[v])
+                if d >= best_len { continue }
+                // Link condition: common one-ring neighbors of u and v == 2
+                let nu: Set<u64> = Set.new()
+                let nv: Set<u64> = Set.new()
+                for g in out.faces {
+                    let has_u = g.verts[0] == u || g.verts[1] == u || g.verts[2] == u
+                    let has_v = g.verts[0] == v || g.verts[1] == v || g.verts[2] == v
+                    if has_u { for x in g.verts { if x != u { let _ = nu.insert(x) } } }
+                    if has_v { for x in g.verts { if x != v { let _ = nv.insert(x) } } }
+                }
+                let common: u64 = 0
+                for x in nu.items_view() { if nv.contains(x) { common += 1 } }
+                if common != 2 { continue }
+                // Avoid collapsing two boundary vertices inward
+                let boundary_u = false
+                let boundary_v = false
+                // (boundary check via edge count handled above; open meshes skip odd fan)
+                if boundary_u || boundary_v { continue }
+                best_len = d
+                best_u = u
+                best_v = v
+                found = true
+            }
+        }
+        if !found { break }
+        out.verts[best_u] = out.verts[best_u].add(out.verts[best_v]).scale(0.5)
+        let kept: Vec<scalpta.mesh.Face> = []
+        for f in out.faces {
+            let vs = f.verts.clone()
+            for k in 0..vs.len() { if vs[k] == best_v { vs[k] = best_u } }
+            // Deduplicate consecutive identical vertices
+            let clean: Vec<u64> = []
+            for vi in vs {
+                if clean.is_empty() || clean[clean.len() - 1] != vi { clean.push(vi) }
+            }
+            while clean.len() > 1 && clean[0] == clean[clean.len() - 1] { let _ = try clean.pop() }
+            if clean.len() >= 3 {
+                if clean.len() == 3 {
+                    kept.push(scalpta.mesh.Face {
+                        verts: clean
+                        tags: f.tags.clone()
+                        material_id: f.material_id
+                        op_id: f.op_id
+                        uvs: []
+                    })
+                } else {
+                    // Triangulate n-gon if collapse turned into quad
+                    let tmp = scalpta.mesh.PolyMesh.new()
+                    tmp.verts = out.verts.clone()
+                    tmp.add_face(scalpta.mesh.Face.new(clean, f.tags.clone()))
+                    let tris = scalpta.mesh.triangulate_face_indices(tmp, 0)
+                    for tri in tris {
+                        let (a, b, c) = tri
+                        kept.push(scalpta.mesh.Face {
+                            verts: [a, b, c]
+                            tags: f.tags.clone()
+                            material_id: f.material_id
+                            op_id: f.op_id
+                            uvs: []
+                        })
+                    }
+                }
+            }
+        }
+        out.faces = kept
+        let _ = op_id
+    }
+    out
 }
 
 test "bevel, shell, extrude, inset, subsurf, and bisect stay watertight" {

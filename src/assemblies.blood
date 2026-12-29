@@ -1,0 +1,700 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scalpta contributors, 2026-12-25: Blood rewrite of Sculta by wrong-nebula
+// and the Sculta contributors (https://github.com/wrong-nebula/sculta).
+
+namespace scalpta.assemblies
+
+// Scene assembly metadata: instanced prototypes with TRS arrays, slash-separated
+// group hierarchies, and group export pivots. Pure Blood, shared by the language
+// evaluator, diagnostics, and scene exporters.
+
+@derive(Copy)
+pub struct Trs {
+    pub translation: scalpta.math.Vec3
+    pub rotation: scalpta.math.Mat3
+    pub scale: scalpta.math.Vec3
+}
+
+pub fn Trs.identity() -> Trs {
+    Trs {
+        translation: scalpta.math.Vec3.zero()
+        rotation: scalpta.math.Mat3 {
+            m00: 1.0, m01: 0.0, m02: 0.0
+            m10: 0.0, m11: 1.0, m12: 0.0
+            m20: 0.0, m21: 0.0, m22: 1.0
+        }
+        scale: scalpta.math.Vec3.splat(1.0)
+    }
+}
+
+/// Construct a transform matching Sculta's inst(): scale, then Euler XYZ degrees, then translation.
+pub fn Trs.from_translation_rot_deg_scale(
+    translation: scalpta.math.Vec3
+    rot_deg: scalpta.math.Vec3
+    scale: scalpta.math.Vec3
+) -> Trs {
+    Trs {
+        translation
+        rotation: scalpta.math.Mat3.euler_xyz_deg(rot_deg.x, rot_deg.y, rot_deg.z)
+        scale
+    }
+}
+
+pub fn Trs.apply_point(t: Trs, p: scalpta.math.Vec3) -> scalpta.math.Vec3 {
+    let sp = scalpta.math.Vec3.new(
+        p.x * t.scale.x
+        p.y * t.scale.y
+        p.z * t.scale.z
+    )
+    let rp = t.rotation.mul_vec(sp)
+    scalpta.math.Vec3.new(
+        rp.x + t.translation.x
+        rp.y + t.translation.y
+        rp.z + t.translation.z
+    )
+}
+
+pub fn Trs.transform_aabb(t: Trs, bb: scalpta.math.Aabb) -> scalpta.math.Aabb {
+    let out = scalpta.math.Aabb.empty()
+    if !bb.is_valid() { return out }
+    for xi in 0..2 {
+        for yi in 0..2 {
+            for zi in 0..2 {
+                let x = if xi == 0 { bb.min.x } else { bb.max.x }
+                let y = if yi == 0 { bb.min.y } else { bb.max.y }
+                let z = if zi == 0 { bb.min.z } else { bb.max.z }
+                out.include(t.apply_point(scalpta.math.Vec3.new(x, y, z)))
+            }
+        }
+    }
+    out
+}
+
+pub fn Trs.has_translation(t: Trs) -> bool {
+    scalpta.math.abs_f64(t.translation.x) > 1e-12
+        || scalpta.math.abs_f64(t.translation.y) > 1e-12
+        || scalpta.math.abs_f64(t.translation.z) > 1e-12
+}
+
+pub fn Trs.has_scale(t: Trs) -> bool {
+    scalpta.math.abs_f64(t.scale.x - 1.0) > 1e-12
+        || scalpta.math.abs_f64(t.scale.y - 1.0) > 1e-12
+        || scalpta.math.abs_f64(t.scale.z - 1.0) > 1e-12
+}
+
+pub fn Trs.has_rotation(t: Trs) -> bool {
+    let r = t.rotation
+    scalpta.math.abs_f64(r.m00 - 1.0) > 1e-9
+        || scalpta.math.abs_f64(r.m01) > 1e-9
+        || scalpta.math.abs_f64(r.m02) > 1e-9
+        || scalpta.math.abs_f64(r.m10) > 1e-9
+        || scalpta.math.abs_f64(r.m11 - 1.0) > 1e-9
+        || scalpta.math.abs_f64(r.m12) > 1e-9
+        || scalpta.math.abs_f64(r.m20) > 1e-9
+        || scalpta.math.abs_f64(r.m21) > 1e-9
+        || scalpta.math.abs_f64(r.m22 - 1.0) > 1e-9
+}
+
+pub fn Trs.is_identity(t: Trs) -> bool {
+    !t.has_translation() && !t.has_rotation() && !t.has_scale()
+}
+
+pub fn Trs.is_nonuniform_scale(t: Trs) -> bool {
+    scalpta.math.abs_f64(t.scale.x - t.scale.y) > 1e-9
+        || scalpta.math.abs_f64(t.scale.x - t.scale.z) > 1e-9
+}
+
+/// Unit quaternion (x, y, z, w) of the rotation matrix, in glTF element order.
+pub fn Trs.quaternion(t: Trs) -> (f64, f64, f64, f64) {
+    let m = t.rotation
+    let tr = m.m00 + m.m11 + m.m22
+    if tr > 0.0 {
+        let s = scalpta.math.sqrt_f64(tr + 1.0) * 2.0
+        ((m.m21 - m.m12) / s, (m.m02 - m.m20) / s, (m.m10 - m.m01) / s, 0.25 * s)
+    } else if m.m00 > m.m11 && m.m00 > m.m22 {
+        let s = scalpta.math.sqrt_f64(1.0 + m.m00 - m.m11 - m.m22) * 2.0
+        (0.25 * s, (m.m01 + m.m10) / s, (m.m02 + m.m20) / s, (m.m21 - m.m12) / s)
+    } else if m.m11 > m.m22 {
+        let s = scalpta.math.sqrt_f64(1.0 + m.m11 - m.m00 - m.m22) * 2.0
+        ((m.m01 + m.m10) / s, 0.25 * s, (m.m12 + m.m21) / s, (m.m02 - m.m20) / s)
+    } else {
+        let s = scalpta.math.sqrt_f64(1.0 + m.m22 - m.m00 - m.m11) * 2.0
+        ((m.m02 + m.m20) / s, (m.m12 + m.m21) / s, 0.25 * s, (m.m10 - m.m01) / s)
+    }
+}
+
+/// Convert Z-up model-unit TRS to glTF-space TRS (yup remap C = (x, z, -y)).
+pub fn Trs.to_gltf_space(t: Trs, yup: bool, unit_scale: f64) -> Trs {
+    if !yup {
+        return Trs {
+            translation: t.translation.scale(unit_scale)
+            rotation: t.rotation
+            scale: t.scale
+        }
+    }
+    let r = t.rotation
+    let rot_yup = scalpta.math.Mat3 {
+        m00: r.m00, m01: r.m02, m02: -r.m01
+        m10: r.m20, m11: r.m22, m12: -r.m21
+        m20: -r.m10, m21: -r.m12, m22: r.m11
+    }
+    Trs {
+        translation: scalpta.math.Vec3.new(
+            t.translation.x * unit_scale
+            t.translation.z * unit_scale
+            -t.translation.y * unit_scale
+        )
+        rotation: rot_yup
+        scale: scalpta.math.Vec3.new(t.scale.x, t.scale.z, t.scale.y)
+    }
+}
+
+pub fn Trs.transform_mesh(t: Trs, m: scalpta.mesh.PolyMesh) -> scalpta.mesh.PolyMesh {
+    let out = m.clone()
+    if t.is_identity() { return out }
+    for i in 0..out.verts.len() {
+        out.verts[i] = t.apply_point(out.verts[i])
+    }
+    if t.scale.x * t.scale.y * t.scale.z < 0.0 {
+        out.flip_winding()
+    }
+    out
+}
+
+pub struct Instance {
+    pub name: str
+    pub trs: Trs
+    pub group: Option<str> = .None
+}
+
+pub struct InstanceSet {
+    pub name: str
+    pub proto: scalpta.mesh.PolyMesh
+    pub members: Vec<Instance>
+    pub group: Option<str> = .None
+}
+
+pub struct PendingGroup {
+    pub path: str
+    pub pivot: Option<scalpta.mesh.Pivot> = .None
+}
+
+pub fn normalize_group_path(path: str) -> str {
+    let segs: Vec<str> = []
+    for raw in path.split("/") {
+        let t = raw.trim()
+        if !t.is_empty() { segs.push(t.clone()) }
+    }
+    std.text.join(segs, "/")
+}
+
+pub fn parent_group(path: str) -> Option<str> {
+    let last: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { last = .Some(i) }
+    }
+    if last is .Some(idx) {
+        if idx > 0 { .Some(path[0..idx].clone()) } else { .None }
+    } else {
+        .None
+    }
+}
+
+/// Nearest explicit pivot on `path` or one of its ancestors.
+pub fn group_pivot_for_path(
+    sc: scalpta.scene.Scene
+    group: Option<str>
+) -> Option<scalpta.mesh.Pivot> {
+    if group is .Some(g) {
+        if !g.is_empty() {
+            if sc.group_pivots.get_view(g) is .Some(p) {
+                return .Some(p.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+pub fn group_matches(path: str, prefix: str) -> bool {
+    path == prefix || path.starts_with("${prefix}/")
+}
+
+pub fn scalpta.scene.Scene.instance_node_owner(sc: scalpta.scene.Scene, node: str) -> Option<str> {
+    let owner: Option<str> = .None
+    sc.instances.for_each { set_name, set =>
+        if owner.is_none() {
+            for m in set.members {
+                if m.name == node {
+                    owner = .Some(set_name.clone())
+                    break
+                }
+            }
+        }
+    }
+    owner
+}
+
+pub fn scalpta.scene.Scene.total_instance_count(sc: scalpta.scene.Scene) -> u64 {
+    let total: u64 = 0
+    sc.instances.for_each { _name, set =>
+        total += set.members.len()
+    }
+    total
+}
+
+pub fn scalpta.scene.Scene.instance_set_names(sc: scalpta.scene.Scene) -> Vec<str> {
+    let out: Vec<str> = []
+    sc.instances.for_each { name, _set => out.push(name.clone()) }
+    out
+}
+
+pub fn scalpta.scene.Scene.part_group(sc: scalpta.scene.Scene, name: str) -> Option<str> {
+    if sc.parts.get_view(name) is .Some(m) {
+        return m.group.clone()
+    }
+    if sc.instances.get_view(name) is .Some(set) {
+        return set.group.clone()
+    }
+    .None
+}
+
+pub fn scalpta.scene.Scene.group_bounds(sc: scalpta.scene.Scene, path: str) -> scalpta.math.Aabb {
+    let clean = normalize_group_path(path)
+    let bb = scalpta.math.Aabb.empty()
+    sc.parts.for_each { _name, mesh =>
+        if mesh.group is .Some(g) {
+            if group_matches(g, clean) {
+                bb.include_aabb(mesh.aabb())
+            }
+        }
+    }
+    sc.instances.for_each { _name, set =>
+        if set.group is .Some(g) {
+            if group_matches(g, clean) {
+                for member in set.members {
+                    let world = member.trs.transform_mesh(set.proto)
+                    bb.include_aabb(world.aabb())
+                }
+            }
+        }
+    }
+    bb
+}
+
+/// Resolved world-space origin of a group node, honoring its explicit pivot.
+pub fn scalpta.scene.Scene.group_origin(sc: scalpta.scene.Scene, path: str) -> scalpta.math.Vec3 {
+    let clean = normalize_group_path(path)
+    if sc.group_pivots.get_view(clean) is .Some(p) {
+        return p.resolve(sc.group_bounds(clean))
+    }
+    scalpta.math.Vec3.zero()
+}
+
+pub fn scalpta.scene.Scene.refresh_part_group_pivot(mut sc: scalpta.scene.Scene, name: str) {
+    if sc.parts.get_view(name) is .Some(mesh) {
+        let g = mesh.group.clone()
+        let gp = group_pivot_for_path(sc, g)
+        let old = sc.parts.clone()
+        let next = std.OrderedMap.new()
+        old.for_each { k, m =>
+            let mm = m.clone()
+            if k == name { mm.group_pivot = gp }
+            next.insert(k.clone(), move mm)
+        }
+        sc.parts = next
+    }
+}
+
+fn sync_group_pivots(mut sc: scalpta.scene.Scene) {
+    let old_parts = sc.parts.clone()
+    let next_parts = std.OrderedMap.new()
+    old_parts.for_each { name, mesh =>
+        let m = mesh.clone()
+        m.group_pivot = group_pivot_for_path(sc, m.group.clone())
+        next_parts.insert(name.clone(), move m)
+    }
+    sc.parts = next_parts
+    let old_inst = sc.instances.clone()
+    let next_inst = std.OrderedMap.new()
+    old_inst.for_each { name, set =>
+        let s = set.clone()
+        s.proto.group_pivot = group_pivot_for_path(sc, s.group.clone())
+        next_inst.insert(name.clone(), move s)
+    }
+    sc.instances = next_inst
+}
+
+pub fn scalpta.scene.Scene.set_part_group(
+    mut sc: scalpta.scene.Scene
+    name: str
+    group: str
+) fails { scalpta.scene.SceneError } {
+    let clean = normalize_group_path(group)
+    let group_opt: Option<str> = if clean.is_empty() { .None } else { .Some(clean.clone()) }
+    let found = false
+    if sc.parts.get_view(name) is .Some(_) {
+        found = true
+        let old = sc.parts.clone()
+        let next = std.OrderedMap.new()
+        old.for_each { k, mesh =>
+            let m = mesh.clone()
+            if k == name {
+                m.group = group_opt.clone()
+                m.group_pivot = group_pivot_for_path(sc, group_opt.clone())
+            }
+            next.insert(k.clone(), move m)
+        }
+        sc.parts = next
+    }
+    if sc.instances.get_view(name) is .Some(_) {
+        found = true
+        let old_i = sc.instances.clone()
+        let next_i = std.OrderedMap.new()
+        old_i.for_each { k, set =>
+            let s = set.clone()
+            if k == name {
+                s.group = group_opt.clone()
+                for i in 0..s.members.len() { s.members[i].group = group_opt.clone() }
+                s.proto.group = group_opt.clone()
+                s.proto.group_pivot = group_pivot_for_path(sc, group_opt.clone())
+            }
+            next_i.insert(k.clone(), move s)
+        }
+        sc.instances = next_i
+    }
+    if !found {
+        fail scalpta.scene.SceneError.msg("unknown part '${name}'")
+    }
+    sc.parts_edited = true
+}
+
+pub fn scalpta.scene.Scene.set_group_pivot(
+    mut sc: scalpta.scene.Scene
+    group: str
+    pivot: scalpta.mesh.Pivot
+) fails { scalpta.scene.SceneError } {
+    let path = normalize_group_path(group)
+    if path.is_empty() {
+        fail scalpta.scene.SceneError.msg("group pivot requires a non-empty path")
+    }
+    if pivot is .Point { x_bits, y_bits, z_bits } {
+        let x = std.f64.from_bits(x_bits).to_f32().to_f64()
+        let y = std.f64.from_bits(y_bits).to_f32().to_f64()
+        let z = std.f64.from_bits(z_bits).to_f32().to_f64()
+        if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) {
+            fail scalpta.scene.SceneError.msg("group pivot exceeds glTF coordinate range")
+        }
+    }
+    if pivot is .Origin {
+        let _ = sc.group_pivots.remove(path)
+    } else {
+        sc.group_pivots.insert(path, move pivot)
+    }
+    sync_group_pivots(mut sc)
+    sc.parts_edited = true
+}
+
+pub fn scalpta.scene.Scene.add_instances(
+    mut sc: scalpta.scene.Scene
+    name: str
+    proto: scalpta.mesh.PolyMesh
+    transforms: Vec<Trs>
+    group: Option<str>
+) -> u64 fails { scalpta.scene.SceneError } {
+    if transforms.is_empty() {
+        fail scalpta.scene.SceneError.msg("inst '${name}' requires at least 1 transform")
+    }
+    let pr = proto.clone()
+    let inv = scalpta.invariants.compute(pr)
+    if inv.boundary_edges == 0 && inv.signed_volume < 0.0 {
+        pr.flip_winding()
+        inv = scalpta.invariants.compute(pr)
+    }
+    if sc.strict {
+        if inv.strict_failure() is .Some(reason) {
+            fail scalpta.scene.SceneError.invariant("instance prototype", reason)
+        }
+    }
+    let clean_group: Option<str> = if group is .Some(g) {
+        let s = normalize_group_path(g)
+        if s.is_empty() { .None } else { .Some(s) }
+    } else {
+        .None
+    }
+    let count = transforms.len()
+    let members: Vec<Instance> = Vec.with_capacity(count)
+    for i in 0..count {
+        let node = if count == 1 {
+            name.clone()
+        } else {
+            "${name}_${i}"
+        }
+        members.push(Instance { name: node, trs: transforms[i], group: clean_group.clone() })
+    }
+    // Check every generated node name before replacing any existing set.
+    for member in members {
+        let node = member.name.clone()
+        if sc.parts.get_view(node).is_some() {
+            fail scalpta.scene.SceneError.msg(
+                "inst '${name}' would export a node '${node}', which is already a part. Pick another name= or rename the part"
+            )
+        }
+        if instance_node_owner(sc, node) is .Some(owner) {
+            if owner != name {
+                fail scalpta.scene.SceneError.msg(
+                    "inst '${name}' would export a node '${node}' already in instance set '${owner}'"
+                )
+            }
+        }
+    }
+    pr.group = clean_group.clone()
+    pr.group_pivot = group_pivot_for_path(sc, clean_group.clone())
+    let set = InstanceSet {
+        name: name.clone()
+        proto: move pr
+        members: move members
+        group: clean_group
+    }
+    sc.instances.insert(name.clone(), move set)
+    sc.parts_edited = true
+    count
+}
+
+pub fn scalpta.scene.Scene.delete_instance_set(mut sc: scalpta.scene.Scene, name: str) -> bool {
+    if sc.instances.remove(name).is_some() {
+        sc.parts_edited = true
+        true
+    } else {
+        false
+    }
+}
+
+pub fn scalpta.scene.Scene.part_name_collides_with_instance(sc: scalpta.scene.Scene, name: str) -> Option<str> {
+    instance_node_owner(sc, name)
+}
+
+test "trs arrays transform points and meshes with euler rotation and scale" {
+    let t = Trs.from_translation_rot_deg_scale(
+        scalpta.math.Vec3.new(1.0, 2.0, 3.0)
+        scalpta.math.Vec3.new(0.0, 0.0, 90.0)
+        scalpta.math.Vec3.new(2.0, 1.0, 1.0)
+    )
+    let p = t.apply_point(scalpta.math.Vec3.new(1.0, 0.0, 0.0))
+    assert p.dist(scalpta.math.Vec3.new(1.0, 4.0, 3.0)) < 1e-9
+    let (qx, qy, qz, qw) = t.quaternion()
+    assert scalpta.math.abs_f64(qx * qx + qy * qy + qz * qz + qw * qw - 1.0) < 1e-9
+    let box = scalpta.primitives.make_box(1.0, 1.0, 1.0)
+    let moved = t.transform_mesh(box)
+    let bb = moved.aabb()
+    assert scalpta.math.abs_f64(bb.min.x - 0.5) < 1e-9
+    assert scalpta.math.abs_f64(bb.max.x - 1.5) < 1e-9
+}
+
+test "group normalizes paths and inherits pivots to later descendants" {
+    assert normalize_group_path(" rig / arm / ") == "rig/arm"
+    assert parent_group("rig/arm/head") == .Some("rig/arm")
+    let sc = scalpta.scene.Scene.new()
+    let base = scalpta.primitives.make_box(2.0, 2.0, 2.0)
+    sc.set_part("foot", base.clone())
+    sc.set_part_group("foot", "rig")?
+    sc.set_group_pivot("rig", .Base)?
+    assert sc.group_pivots.get_view("rig") is .Some(.Base)
+    sc.set_part("top", base.clone())
+    sc.set_part_group("top", "rig/arm/head")?
+    assert sc.part_group("foot") == .Some("rig")
+    assert sc.part_group("top") == .Some("rig/arm/head")
+    let top = sc.get_part("top")?
+    assert top.group_pivot is .None
+    sc.set_part("sibling", base.clone())
+    sc.set_part_group("sibling", "rig")?
+    let sibling = sc.get_part("sibling")?
+    assert sibling.group_pivot is .Some(.Base)
+    sc.set_group_pivot("rig/arm/head", scalpta.mesh.Pivot.point(scalpta.math.Vec3.new(4.0, 3.0, 6.0)))?
+    let top2 = sc.get_part("top")?
+    assert top2.group_pivot is .Some(.Point { .. })
+    sc.set_group_pivot("rig", .Origin)?
+    let sibling2 = sc.get_part("sibling")?
+    assert sibling2.group_pivot is .None
+    let top3 = sc.get_part("top")?
+    assert top3.group_pivot is .Some(.Point { .. })
+    let origin = try sc.set_group_pivot("/", .Center)
+    assert origin.is_err()
+}
+
+test "instances handle transform arrays, replacement, and node collisions" {
+    let sc = scalpta.scene.Scene.new()
+    let proto = scalpta.primitives.make_box(1.0, 1.0, 1.0)
+    let ts: Vec<Trs> = [
+        Trs.from_translation_rot_deg_scale(scalpta.math.Vec3.zero(), scalpta.math.Vec3.new(0.0, 0.0, 90.0), scalpta.math.Vec3.splat(2.0))
+        Trs.from_translation_rot_deg_scale(scalpta.math.Vec3.new(4.0, 0.0, 0.0), scalpta.math.Vec3.zero(), scalpta.math.Vec3.splat(1.0))
+    ]
+    assert sc.add_instances("row", proto.clone(), ts, .Some("bank/row"))? == 2
+    assert sc.total_instance_count() == 2
+    assert sc.part_group("row") == .Some("bank/row")
+    let empty: Vec<Trs> = []
+    assert (try sc.add_instances("bad", proto.clone(), empty, .None)).is_err()
+    sc.set_part("row_0", proto.clone())
+    assert sc.part_name_collides_with_instance("row_0") == .Some("row")
+    let one: Vec<Trs> = [Trs.identity()]
+    assert (try sc.add_instances("row_0", proto.clone(), one, .None)).is_err()
+    assert sc.total_instance_count() == 2
+    assert sc.delete_instance_set("row")
+    assert sc.total_instance_count() == 0
+    sc.set_part_group("row_0", "bank")?
+}
+
+test "scripts apply group statements, pipe groups, and rollback invalid pivots" {
+    let sc = scalpta.scene.Scene.new()
+    let script = """
+foot = box(2,2,2,at=(1,2,3)) | pivot("base") | group(" rig /",pivot="base")
+top = box(2,2,2,at=(-5,4,7)) | mirror("x", union=false) | pivot("center")
+group("rig/arm/head", ["top"], pivot=(4,3,6))
+far = box(1,1,1,at=(90,0,0)) | group("rig2")
+"""
+    let obs = scalpta.lang.eval_script(mut sc, .Pipe, script, .None)?
+    assert obs.ok
+    assert sc.part_group("foot") == .Some("rig")
+    assert sc.part_group("top") == .Some("rig/arm/head")
+    assert sc.part_group("far") == .Some("rig2")
+    let foot = sc.get_part("foot")?
+    assert foot.group_pivot is .Some(.Base)
+    let top = sc.get_part("top")?
+    assert top.group_pivot is .Some(.Point { .. })
+    assert sc.group_pivots.get_view("rig") is .Some(.Base)
+    assert sc.group_pivots.get_view("rig/arm/head") is .Some(.Point { .. })
+
+    let invalids = [
+        "group(\"rig\", [\"foot\"], pivot=\"side\")",
+        "group(\"rig\", [\"foot\"], \"base\")",
+        "group(\"rig\", [\"foot\"], pivot=(1e80,0,0))",
+        "top = box(1,1,1) | group(\"g\", pivot=(1,2))",
+        "group(\"/\", \"foot\", pivot=\"center\")",
+        "group(\"rig\", [\"foot\"], pivot=\"center\")\ndel(\"missing\")"
+    ]
+    for code in invalids {
+        let res = try scalpta.lang.eval_script(mut sc, .Pipe, code, .None)
+        assert res.is_err()
+        assert sc.part_group("foot") == .Some("rig")
+        assert sc.part_group("top") == .Some("rig/arm/head")
+        assert sc.group_pivots.get_view("rig") is .Some(.Base)
+        let after = sc.get_part("foot")?
+        assert after.group_pivot is .Some(.Base)
+    }
+    let ok = scalpta.lang.eval_script(mut sc, .Pipe, "group(\"rig\", [\"foot\"], pivot=\"origin\")", .None)?
+    assert ok.ok
+    assert sc.group_pivots.get_view("rig") is .None
+    let foot2 = sc.get_part("foot")?
+    assert foot2.group_pivot is .None
+
+    // A later mesh edit keeps the part's group and exact group pivot metadata.
+    let s2 = scalpta.scene.Scene.new()
+    let _ = scalpta.lang.eval_script(mut s2, .Pipe, "a = box(2,2,2,at=(4,5,6)) | group(\"rig\", pivot=\"base\")\na = a | move(1,0,0)", .None)?
+    let moved = s2.get_part("a")?
+    assert moved.group == .Some("rig")
+    assert moved.group_pivot is .Some(.Base)
+}
+
+test "scripts handle instance transform arrays, default names, groups, and collisions" {
+    let sc = scalpta.scene.Scene.new()
+    let script = """
+_box = box(1,2,3,at=(1,0,0))
+inst(_box, at=[(4*i,1,3) for i in range(8)], rot=(0,0,90), scale=(2,1,1), name="row")
+group("bank", "row", pivot="center")
+_stud = sphere(0.1,segs=8,rings=4)
+instance(_stud, at=[(0,0,0),(2,0,0)], group="bank/studs")
+"""
+    let obs = scalpta.lang.eval_script(mut sc, .Pipe, script, .None)?
+    assert obs.ok
+    assert sc.total_instance_count() == 10
+    assert sc.part_group("row") == .Some("bank")
+    assert sc.part_group("stud") == .Some("bank/studs")
+    if sc.instances.get_view("row") is .Some(set) {
+        assert set.members.len() == 8
+        assert set.proto.group_pivot is .Some(.Center)
+        let p0 = set.members[0].trs.apply_point(scalpta.math.Vec3.zero())
+        assert p0.dist(scalpta.math.Vec3.new(0.0, 1.0, 3.0)) < 1e-9
+        let p1 = set.members[1].trs.apply_point(scalpta.math.Vec3.new(1.0, 0.0, 0.0))
+        assert p1.dist(scalpta.math.Vec3.new(4.0, 3.0, 3.0)) < 1e-9
+    } else {
+        assert false
+    }
+    if sc.instances.get_view("stud") is .Some(set) {
+        assert set.members.len() == 2
+        assert set.members[0].name == "stud_0"
+        assert set.members[1].name == "stud_1"
+        assert set.proto.group_pivot is .None
+    } else {
+        assert false
+    }
+
+    // Default instance set name trims leading underscores from the prototype variable.
+    let s2 = scalpta.scene.Scene.new()
+    let ok2 = scalpta.lang.eval_script(mut s2, .Pipe, "tree = cone(1, 0, 2)\ninst(tree, at=[(3,0,0),(6,0,0)])", .None)?
+    assert ok2.ok
+    assert s2.instances.get_view("tree") is .Some(_)
+    assert s2.parts.get_view("tree").is_some()
+    assert s2.total_instance_count() == 2
+
+    // One member is named after its set and collides with a part.
+    let s3 = scalpta.scene.Scene.new()
+    let cut = "_p = cyl(0.5, 2, segs=8)\ninst(_p, at=[(0, 0, 1.5), (2, 0, 1.5)], name=\"peg\")"
+    let e1 = try scalpta.lang.eval_script(mut s3, .Pipe, "peg_0 = box(1,1,1,at=(5,5,5))\n$cut", .None)
+    let m1 = match e1 { .Ok(_) => "", .Err(e) => e.message.clone() }
+    assert m1.contains("'peg_0'") && m1.contains("is already a part")
+    let s4 = scalpta.scene.Scene.new()
+    let e2 = try scalpta.lang.eval_script(mut s4, .Pipe, "$cut\npeg_1 = box(1,1,1,at=(5,5,5))", .None)
+    let m2 = match e2 { .Ok(_) => "", .Err(e) => e.message.clone() }
+    assert m2.contains("'peg_1'") && m2.contains("instance set 'peg'")
+    assert s4.total_instance_count() == 0
+    let one = "lamp = box(1, 1, 1)\n_q = sphere(0.3, segs=8, rings=4)\ninst(_q, at=[(3, 0, 0)], name=\"lamp\")"
+    let e3 = try scalpta.lang.eval_script(mut s4, .Pipe, one, .None)
+    let m3 = match e3 { .Ok(_) => "", .Err(e) => e.message.clone() }
+    assert m3.contains("'lamp'") && m3.contains("is already a part")
+
+    // Replacing the same set is allowed, but a single member may not collide with another set.
+    let pair = "pin = box(1,1,1)\ninst(pin, at=[(2,0,0),(4,0,0)], name=\"peg\")"
+    let single = "inst(pin, at=[(6,0,0)], name=\"peg_0\")"
+    let s5 = scalpta.scene.Scene.new()
+    let _ = scalpta.lang.eval_script(mut s5, .Pipe, "$pair\n$pair", .None)?
+    assert s5.total_instance_count() == 2
+    let e4 = try scalpta.lang.eval_script(mut s5, .Pipe, single, .None)
+    let m4 = match e4 { .Ok(_) => "", .Err(e) => e.message.clone() }
+    assert m4.contains("peg_0") && m4.contains("instance set")
+    assert s5.total_instance_count() == 2
+
+    // Scale arrays: shared triples, per-instance scalars, ambiguity, and positivity errors.
+    let s6 = scalpta.scene.Scene.new()
+    let base = "_r = box(1,1,1)\ninst(_r, at=[(2*k,0,0) for k in range(3)], scale="
+    let _ = scalpta.lang.eval_script(mut s6, .Pipe, "${base}(2,2,2), name=\"a\")", .None)?
+    if s6.instances.get_view("a") is .Some(set) {
+        for m in set.members { assert m.trs.scale.x == 2.0 && m.trs.scale.y == 2.0 && m.trs.scale.z == 2.0 }
+    }
+    let _ = scalpta.lang.eval_script(mut s6, .Pipe, "${base}[(1,2,3)], name=\"b\")", .None)?
+    if s6.instances.get_view("b") is .Some(set) {
+        for m in set.members { assert m.trs.scale.x == 1.0 && m.trs.scale.y == 2.0 && m.trs.scale.z == 3.0 }
+    }
+    let e5 = try scalpta.lang.eval_script(mut s6, .Pipe, "${base}[0.5,0.75,1.0], name=\"c\")", .None)
+    let m5 = match e5 { .Ok(_) => "", .Err(e) => e.message.clone() }
+    assert m5.contains("ambiguous")
+    let e6 = try scalpta.lang.eval_script(mut s6, .Pipe, "${base}[1,0,2], name=\"d\")", .None)
+    let m6 = match e6 { .Ok(_) => "", .Err(e) => e.message.clone() }
+    assert m6.contains("positive")
+    let s7 = scalpta.scene.Scene.new()
+    let _ = scalpta.lang.eval_script(mut s7, .Pipe, "_r = box(1,1,1)\ninst(_r, at=[(0,0,0),(2,0,0)], scale=[0.5,0.75], name=\"u\")", .None)?
+    if s7.instances.get_view("u") is .Some(set) {
+        assert set.members[0].trs.scale.x == 0.5
+        assert set.members[1].trs.scale.x == 0.75
+    }
+
+    // Deleting an instance set by name removes it; failed edits roll back everything.
+    let del_obs = scalpta.lang.eval_script(mut s6, .Pipe, "del(\"a\")", .None)?
+    assert del_obs.ok
+    assert s6.instances.get_view("a") is .None
+    assert s6.total_instance_count() == 3
+    let before = s6.total_instance_count()
+    let bad_rollback = "inst(box(1,1,1), at=[(9,0,0)], name=\"ghost\")\ngroup(\"g\", \"ghost\", pivot=\"side\")"
+    let e7 = try scalpta.lang.eval_script(mut s6, .Pipe, bad_rollback, .None)
+    assert e7.is_err()
+    assert s6.total_instance_count() == before
+    assert s6.instances.get_view("ghost") is .None
+}

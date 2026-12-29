@@ -1,0 +1,434 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scalpta contributors, 2026-12-28: enhanced 2D DXF/SVG profile extraction (bulges, SVG paths/arcs/transforms).
+
+namespace scalpta.convert_fmt
+
+pub fn read_dxf_loops(raw: [u8]) -> Vec<Vec<scalpta.math.Vec2>> fails { CodecError } {
+    let text = std.text.from_utf8_slice(raw) catch { _ => fail codec_error("invalid UTF-8 in DXF") }
+    let lines = text.lines()
+    let loops: Vec<Vec<scalpta.math.Vec2>> = []
+    let i: u64 = 0
+    while i + 1 < lines.len() {
+        let code = lines[i].trim()
+        let val = lines[i + 1].trim()
+        i += 2
+        if code == "0" && val == "LWPOLYLINE" {
+            let pts: Vec<scalpta.math.Vec2> = []
+            let bulges: Vec<f64> = []
+            let cur_x: Option<f64> = .None
+            while i + 1 < lines.len() {
+                let c = lines[i].trim()
+                let v = lines[i + 1].trim()
+                if c == "0" { break }
+                i += 2
+                if c == "10" {
+                    cur_x = .Some(std.num.parse_f64(v) ?? 0.0)
+                } else if c == "20" && cur_x is .Some(x) {
+                    let y = std.num.parse_f64(v) ?? 0.0
+                    pts.push(scalpta.math.Vec2.new(x, y))
+                    bulges.push(0.0)
+                    cur_x = .None
+                } else if c == "42" && pts.len() > 0 {
+                    let b = std.num.parse_f64(v) ?? 0.0
+                    bulges[pts.len() - 1] = b
+                }
+            }
+            if pts.len() >= 3 {
+                loops.push(dxf_expand_bulges(pts, bulges))
+            }
+        } else if code == "0" && val == "CIRCLE" {
+            let cx: f64 = 0.0
+            let cy: f64 = 0.0
+            let r: f64 = 0.0
+            while i + 1 < lines.len() {
+                let c = lines[i].trim()
+                let v = lines[i + 1].trim()
+                if c == "0" { break }
+                i += 2
+                if c == "10" { cx = std.num.parse_f64(v) ?? 0.0 }
+                else if c == "20" { cy = std.num.parse_f64(v) ?? 0.0 }
+                else if c == "40" { r = std.num.parse_f64(v) ?? 0.0 }
+            }
+            if r > 1e-9 {
+                let reg = scalpta.sketch2d.circle2d(r, cx, cy, 32)
+                loops.push(reg.loops[0].clone())
+            }
+        }
+    }
+    loops
+}
+
+priv fn dxf_expand_bulges(pts: Vec<scalpta.math.Vec2>, bulges: Vec<f64>) -> Vec<scalpta.math.Vec2> {
+    let has_bulge = false
+    for b in bulges {
+        if std.f64.abs(b) > 1e-9 { has_bulge = true }
+    }
+    if !has_bulge { return pts.clone() }
+    let out: Vec<scalpta.math.Vec2> = []
+    let n = pts.len()
+    for i in 0..n {
+        let p0 = pts[i]
+        let p1 = pts[(i + 1) % n]
+        out.push(p0)
+        let b = if i < bulges.len() { bulges[i] } else { 0.0 }
+        if std.f64.abs(b) <= 1e-9 { continue }
+        let dx = p1.x - p0.x
+        let dy = p1.y - p0.y
+        let d = std.f64.sqrt(dx * dx + dy * dy)
+        if d <= 1e-12 { continue }
+        let theta = 4.0 * std.f64.atan(b)
+        let mx = (p0.x + p1.x) * 0.5
+        let my = (p0.y + p1.y) * 0.5
+        let nx = -dy / d
+        let ny = dx / d
+        let h = (d * 0.5) * (1.0 - b * b) / (2.0 * b)
+        let cx = mx + nx * h
+        let cy = my + ny * h
+        let r = std.f64.sqrt((p0.x - cx) * (p0.x - cx) + (p0.y - cy) * (p0.y - cy))
+        let a0 = std.f64.atan2(p0.y - cy, p0.x - cx)
+        let segs_f = std.f64.ceil(std.f64.abs(theta) / (scalpta.math.PI / 16.0))
+        let segs = std.num.clamp(segs_f.to_u64(), 4u64, 64u64)
+        for k in 1..segs {
+            let ang = a0 + theta * k.to_f64() / segs.to_f64()
+            let (s, c) = std.f64.sin_cos(ang)
+            out.push(scalpta.math.Vec2.new(cx + r * c, cy + r * s))
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// SVG
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct Aff2 {
+    pub a: f64
+    pub b: f64
+    pub c: f64
+    pub d: f64
+    pub e: f64
+    pub f: f64
+}
+
+priv fn aff_identity() -> Aff2 {
+    Aff2 { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+}
+
+priv fn aff_apply(m: Aff2, x: f64, y: f64) -> scalpta.math.Vec2 {
+    scalpta.math.Vec2.new(m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f)
+}
+
+/// Compose transforms: result applies right, then left.
+priv fn aff_mul(left: Aff2, right: Aff2) -> Aff2 {
+    Aff2 {
+        a: left.a * right.a + left.c * right.b
+        b: left.b * right.a + left.d * right.b
+        c: left.a * right.c + left.c * right.d
+        d: left.b * right.c + left.d * right.d
+        e: left.a * right.e + left.c * right.f + left.e
+        f: left.b * right.e + left.d * right.f + left.f
+    }
+}
+
+priv fn aff_from_name(name: str, args: Vec<f64>) -> Aff2 {
+    if name == "translate" {
+        let tx = if args.len() > 0 { args[0] } else { 0.0 }
+        let ty = if args.len() > 1 { args[1] } else { 0.0 }
+        Aff2 { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: tx, f: ty }
+    } else if name == "scale" {
+        let sx = if args.len() > 0 { args[0] } else { 1.0 }
+        let sy = if args.len() > 1 { args[1] } else { sx }
+        Aff2 { a: sx, b: 0.0, c: 0.0, d: sy, e: 0.0, f: 0.0 }
+    } else if name == "rotate" {
+        let deg = if args.len() > 0 { args[0] } else { 0.0 }
+        let (s, c) = std.f64.sin_cos(scalpta.math.deg_to_rad(deg))
+        let cx = if args.len() > 2 { args[1] } else { 0.0 }
+        let cy = if args.len() > 2 { args[2] } else { 0.0 }
+        Aff2 {
+            a: c, b: s, c: -s, d: c
+            e: cx - c * cx + s * cy
+            f: cy - s * cx - c * cy
+        }
+    } else if name == "matrix" && args.len() >= 6 {
+        Aff2 { a: args[0], b: args[1], c: args[2], d: args[3], e: args[4], f: args[5] }
+    } else if name == "skewx" {
+        let t = std.f64.tan(scalpta.math.deg_to_rad(if args.len() > 0 { args[0] } else { 0.0 }))
+        Aff2 { a: 1.0, b: 0.0, c: t, d: 1.0, e: 0.0, f: 0.0 }
+    } else if name == "skewy" {
+        let t = std.f64.tan(scalpta.math.deg_to_rad(if args.len() > 0 { args[0] } else { 0.0 }))
+        Aff2 { a: 1.0, b: t, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+    } else {
+        aff_identity()
+    }
+}
+
+priv fn parse_svg_transform(s: str) -> Aff2 {
+    let m = aff_identity()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if is_ws_byte(c) || c == ',' { i += 1; continue }
+        let name_start = i
+        while i < n && s.byte(i) != '(' && !is_ws_byte(s.byte(i)) { i += 1 }
+        let name = scalpta.units.to_ascii_lower(s[name_start..i].clone())
+        while i < n && s.byte(i) != '(' { i += 1 }
+        if i >= n { break }
+        i += 1
+        let args_start = i
+        while i < n && s.byte(i) != ')' { i += 1 }
+        let args_s = s[args_start..i].clone()
+        if i < n { i += 1 }
+        let args = parse_f64_list(args_s)
+        m = aff_mul(m, aff_from_name(name, args))
+    }
+    m
+}
+
+priv fn svg_model_pt(m: Aff2, x: f64, y: f64) -> scalpta.math.Vec2 {
+    let p = aff_apply(m, x, y)
+    scalpta.math.Vec2.new(p.x, -p.y)
+}
+
+pub struct SvgPathTok {
+    pub kind: u8
+    pub ch: str
+    pub num: f64
+}
+
+priv fn tokenize_svg_path(d: str) -> Vec<SvgPathTok> {
+    let out: Vec<SvgPathTok> = []
+    let n = d.len()
+    let i: u64 = 0
+    while i < n {
+        let c = d.byte(i)
+        if is_ws_byte(c) || c == ',' { i += 1; continue }
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+            out.push(SvgPathTok { kind: 0, ch: d[i..(i + 1)].clone(), num: 0.0 })
+            i += 1
+            continue
+        }
+        let starts = (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.'
+        if !starts { i += 1; continue }
+        let start = i
+        if d.byte(i) == '-' || d.byte(i) == '+' { i += 1 }
+        while i < n {
+            let ch = d.byte(i)
+            if (ch >= '0' && ch <= '9') || ch == '.' { i += 1 } else { break }
+        }
+        if i < n && (d.byte(i) == 'e' || d.byte(i) == 'E') {
+            let save = i
+            i += 1
+            if i < n && (d.byte(i) == '+' || d.byte(i) == '-') { i += 1 }
+            let ds = i
+            while i < n && d.byte(i) >= '0' && d.byte(i) <= '9' { i += 1 }
+            if i == ds { i = save }
+        }
+        let tok = d[start..i].clone()
+        let v = std.num.parse_f64(tok) catch { _ => 0.0 }
+        out.push(SvgPathTok { kind: 1, ch: "", num: v })
+    }
+    out
+}
+
+priv fn svg_arc_points(
+    x0: f64, y0: f64, x1: f64, y1: f64,
+    rx_in: f64, ry_in: f64, xrot_deg: f64, large_arc: bool, sweep: bool
+) -> Vec<scalpta.math.Vec2> {
+    let out: Vec<scalpta.math.Vec2> = []
+    let rx = std.f64.abs(rx_in)
+    let ry = std.f64.abs(ry_in)
+    if rx <= 1e-12 || ry <= 1e-12 || (std.f64.abs(x0 - x1) < 1e-12 && std.f64.abs(y0 - y1) < 1e-12) {
+        out.push(scalpta.math.Vec2.new(x1, y1))
+        return out
+    }
+    let phi = scalpta.math.deg_to_rad(xrot_deg)
+    let (sphi, cphi) = std.f64.sin_cos(phi)
+    let dx = (x0 - x1) * 0.5
+    let dy = (y0 - y1) * 0.5
+    let x1p = cphi * dx + sphi * dy
+    let y1p = -sphi * dx + cphi * dy
+    let lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry)
+    if lam > 1.0 {
+        let s = std.f64.sqrt(lam)
+        rx *= s
+        ry *= s
+    }
+    let num = rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p
+    let den = rx * rx * y1p * y1p + ry * ry * x1p * x1p
+    let sq = if den > 1e-18 { num / den } else { 0.0 }
+    if sq < 0.0 { sq = 0.0 }
+    let coef = if large_arc == sweep { -std.f64.sqrt(sq) } else { std.f64.sqrt(sq) }
+    let cxp = coef * (rx * y1p / ry)
+    let cyp = coef * (-ry * x1p / rx)
+    let cx = cphi * cxp - sphi * cyp + (x0 + x1) * 0.5
+    let cy = sphi * cxp + cphi * cyp + (y0 + y1) * 0.5
+    let ux = (x1p - cxp) / rx
+    let uy = (y1p - cyp) / ry
+    let vx = (-x1p - cxp) / rx
+    let vy = (-y1p - cyp) / ry
+    let theta1 = std.f64.atan2(uy, ux)
+    let dtheta = std.f64.atan2(ux * vy - uy * vx, ux * vx + uy * vy)
+    if !sweep && dtheta > 0.0 { dtheta -= scalpta.math.TAU }
+    if sweep && dtheta < 0.0 { dtheta += scalpta.math.TAU }
+    let segs_f = std.f64.ceil(std.f64.abs(dtheta) / (scalpta.math.PI / 16.0))
+    let segs = std.num.clamp(segs_f.to_u64(), 4u64, 64u64)
+    for k in 1..segs {
+        let ang = theta1 + dtheta * k.to_f64() / segs.to_f64()
+        let (sa, ca) = std.f64.sin_cos(ang)
+        let px = cx + cphi * rx * ca - sphi * ry * sa
+        let py = cy + sphi * rx * ca + cphi * ry * sa
+        out.push(scalpta.math.Vec2.new(px, py))
+    }
+    out.push(scalpta.math.Vec2.new(x1, y1))
+    out
+}
+
+priv fn parse_svg_path(d: str, xf: Aff2, mut loops: Vec<Vec<scalpta.math.Vec2>>) {
+    let toks = tokenize_svg_path(d)
+    let idx: u64 = 0
+    let curx: f64 = 0.0
+    let cury: f64 = 0.0
+    let startx: f64 = 0.0
+    let starty: f64 = 0.0
+    let cmd = ""
+    let ring: Vec<scalpta.math.Vec2> = []
+    while idx < toks.len() {
+        if toks[idx].kind == 0 {
+            cmd = toks[idx].ch.clone()
+            idx += 1
+            if cmd == "Z" || cmd == "z" {
+                if ring.len() >= 3 { loops.push(ring.clone()) }
+                ring.clear()
+                curx = startx
+                cury = starty
+                continue
+            }
+        }
+        if cmd == "M" || cmd == "m" {
+            if idx + 2 > toks.len() { break }
+            let rx = toks[idx].num
+            let ry = toks[idx + 1].num
+            idx += 2
+            if ring.len() >= 3 { loops.push(ring.clone()) }
+            ring.clear()
+            if cmd == "M" { curx = rx; cury = ry } else { curx += rx; cury += ry }
+            startx = curx
+            starty = cury
+            ring.push(svg_model_pt(xf, curx, cury))
+            cmd = if cmd == "M" { "L" } else { "l" }
+        } else if cmd == "L" || cmd == "l" {
+            if idx + 2 > toks.len() { break }
+            let rx = toks[idx].num
+            let ry = toks[idx + 1].num
+            idx += 2
+            if cmd == "L" { curx = rx; cury = ry } else { curx += rx; cury += ry }
+            ring.push(svg_model_pt(xf, curx, cury))
+        } else if cmd == "H" || cmd == "h" {
+            if idx + 1 > toks.len() { break }
+            let rx = toks[idx].num
+            idx += 1
+            if cmd == "H" { curx = rx } else { curx += rx }
+            ring.push(svg_model_pt(xf, curx, cury))
+        } else if cmd == "V" || cmd == "v" {
+            if idx + 1 > toks.len() { break }
+            let ry = toks[idx].num
+            idx += 1
+            if cmd == "V" { cury = ry } else { cury += ry }
+            ring.push(svg_model_pt(xf, curx, cury))
+        } else if cmd == "A" || cmd == "a" {
+            if idx + 7 > toks.len() { break }
+            let rx = toks[idx].num
+            let ry = toks[idx + 1].num
+            let rot = toks[idx + 2].num
+            let large = toks[idx + 3].num != 0.0
+            let sweep = toks[idx + 4].num != 0.0
+            let tx = toks[idx + 5].num
+            let ty = toks[idx + 6].num
+            idx += 7
+            let ex = if cmd == "A" { tx } else { curx + tx }
+            let ey = if cmd == "A" { ty } else { cury + ty }
+            let arc = svg_arc_points(curx, cury, ex, ey, rx, ry, rot, large, sweep)
+            for p in arc { ring.push(svg_model_pt(xf, p.x, p.y)) }
+            curx = ex
+            cury = ey
+        } else {
+            // Unsupported curve command: consume one numeric group or stop at next command.
+            if toks[idx].kind == 1 { idx += 1 } else { break }
+        }
+    }
+    if ring.len() >= 3 { loops.push(ring) }
+}
+
+pub fn read_svg_loops(raw: [u8]) -> Vec<Vec<scalpta.math.Vec2>> fails { CodecError } {
+    let xml = std.text.from_utf8_slice(raw) catch { _ => fail codec_error("invalid UTF-8 in SVG") }
+    let toks = scan_xml(xml)?
+    let loops: Vec<Vec<scalpta.math.Vec2>> = []
+    let stack: Vec<Aff2> = [aff_identity()]
+    for ti in 0..toks.len() {
+        let kind = toks[ti].kind
+        if kind == 3 { continue }
+        let local = scalpta.units.to_ascii_lower(xml_local_name(toks[ti].name))
+        if kind == 1 {
+            if local == "g" && stack.len() > 1 { stack.truncate(stack.len() - 1) }
+            continue
+        }
+        let cur = if stack.len() > 0 { stack[stack.len() - 1] } else { aff_identity() }
+        if local == "g" && kind == 0 {
+            let t = if xml_attr(toks[ti], "transform") is .Some(ts) { parse_svg_transform(ts) } else { aff_identity() }
+            stack.push(aff_mul(cur, t))
+        } else if local == "path" {
+            if xml_attr(toks[ti], "d") is .Some(d) {
+                parse_svg_path(d, cur, mut loops)
+            }
+        } else if local == "rect" {
+            let x = parse_attr_f64(toks[ti], "x")
+            let y = parse_attr_f64(toks[ti], "y")
+            let w = parse_attr_f64(toks[ti], "width")
+            let h = parse_attr_f64(toks[ti], "height")
+            if w > 1e-9 && h > 1e-9 {
+                let lp: Vec<scalpta.math.Vec2> = [
+                    svg_model_pt(cur, x, y + h),
+                    svg_model_pt(cur, x + w, y + h),
+                    svg_model_pt(cur, x + w, y),
+                    svg_model_pt(cur, x, y)
+                ]
+                loops.push(lp)
+            }
+        } else if local == "circle" || local == "ellipse" {
+            let cx = parse_attr_f64(toks[ti], "cx")
+            let cy = parse_attr_f64(toks[ti], "cy")
+            let rx = if local == "circle" { parse_attr_f64(toks[ti], "r") } else { parse_attr_f64(toks[ti], "rx") }
+            let ry = if local == "circle" { parse_attr_f64(toks[ti], "r") } else { parse_attr_f64(toks[ti], "ry") }
+            if rx > 1e-9 && ry > 1e-9 {
+                let lp: Vec<scalpta.math.Vec2> = []
+                for k in 0..32u64 {
+                    let ang = scalpta.math.TAU * k.to_f64() / 32.0
+                    let (s, c) = std.f64.sin_cos(ang)
+                    lp.push(svg_model_pt(cur, cx + rx * c, cy + ry * s))
+                }
+                loops.push(lp)
+            }
+        } else if local == "polygon" {
+            if xml_attr(toks[ti], "points") is .Some(ps) {
+                let clean = ps.replace(",", " ")
+                let nums = parse_f64_list(clean)
+                let lp: Vec<scalpta.math.Vec2> = []
+                let k: u64 = 0
+                while k + 1 < nums.len() {
+                    lp.push(svg_model_pt(cur, nums[k], nums[k + 1]))
+                    k += 2
+                }
+                if lp.len() >= 3 { loops.push(lp) }
+            }
+        }
+    }
+    loops
+}
+
+priv fn parse_attr_f64(tok: XmlTok, key: str) -> f64 {
+    if xml_attr(tok, key) is .Some(v) {
+        std.num.parse_f64(v.trim()) ?? 0.0
+    } else { 0.0 }
+}

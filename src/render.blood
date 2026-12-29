@@ -5,7 +5,9 @@
 namespace scalpta.render
 
 // Pure-Blood zero-GPU software studio PNG rasterizer (quad / single views, shaded / wire /
-// section / scale modes, depth silhouettes, 2x SSAA, bitmap labels) and 1200x900 SVG blueprints.
+// section / scale modes, Cook-Torrance GGX PBR + studio softbox IBL + ACES, material response
+// including alpha/transmission/emissive/double-sided, feature edges, SSAO, ISO ground contact
+// shadows, smooth shading, 2x SSAA, bitmap labels) and 1200x900 SVG blueprints.
 
 @derive(Copy, Eq, Show)
 pub enum RenderMode {
@@ -17,9 +19,9 @@ pub enum RenderMode {
 
 pub fn parse_render_mode(s: str) -> RenderMode {
     match scalpta.units.to_ascii_lower(s.trim()) {
-        "section" | "cutaway" => .Section
-        "wire" | "wireframe" => .Wire
-        "scale" | "ruler" => .Scale
+        "section" | "cutaway" | "cross" => .Section
+        "wire" | "wireframe" | "clay" => .Wire
+        "scale" | "ruler" | "dim" | "dimensioned" => .Scale
         _ => .Shaded
     }
 }
@@ -31,6 +33,8 @@ pub struct PreviewOptions {
     pub aa: bool = false
     pub labels: bool = true
     pub transparent: bool = false
+    pub unit_label: Option<str> = .None
+    pub crease_angle_deg: Option<f64> = .None
 }
 
 pub struct CameraFrame {
@@ -85,25 +89,229 @@ priv fn push_png_chunk(mut out: std.bytes.Bytes, tag: [u8], payload: [u8]) {
     out.push_u32_be(crc)
 }
 
+// ---------------------------------------------------------------------------
+// Color response, studio lighting rig, and Cook-Torrance GGX PBR shading
+// ---------------------------------------------------------------------------
+
+priv fn clamp01(x: f64) -> f64 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+priv fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    let t = clamp01((x - edge0) / (edge1 - edge0))
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Smooth Narkowicz ACES filmic tone mapping (neutral, highlight-preserving rolloff).
+priv fn aces_filmic(x_in: f64) -> f64 {
+    let x = if x_in > 0.0 { x_in } else { 0.0 }
+    clamp01(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14))
+}
+
+priv fn linear_to_srgb_u8(c: f64) -> u8 {
+    let s = clamp01(scalpta.math.linear_to_srgb(c))
+    (s * 255.0 + 0.5).to_u8()
+}
+
+@derive(Copy)
+priv struct Rgb8 {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+/// Achromatic studio 3-point + procedural softbox environment rig per camera view.
+@derive(Copy)
+priv struct StudioRig {
+    pub right: scalpta.math.Vec3
+    pub up: scalpta.math.Vec3
+    pub key_dir: scalpta.math.Vec3
+    pub fill_dir: scalpta.math.Vec3
+    pub rim_dir: scalpta.math.Vec3
+}
+
+priv fn StudioRig.from_cam(cam: PanelCam) -> StudioRig {
+    let key_dir = cam.right.scale(0.48)
+        .add(cam.up.scale(0.62))
+        .sub(cam.fwd.scale(0.62))
+        .normalized()
+    let fill_dir = cam.right.scale(-0.66)
+        .add(cam.up.scale(0.30))
+        .sub(cam.fwd.scale(0.52))
+        .normalized()
+    let rim_dir = cam.right.scale(-0.32)
+        .add(cam.up.scale(0.72))
+        .add(cam.fwd.scale(0.62))
+        .normalized()
+    StudioRig {
+        right: cam.right
+        up: cam.up
+        key_dir: key_dir
+        fill_dir: fill_dir
+        rim_dir: rim_dir
+    }
+}
+
+/// Procedural neutral studio softbox environment radiance along reflection vector r.
+priv fn StudioRig.env_radiance(rig: StudioRig, r: scalpta.math.Vec3, roughness: f64) -> f64 {
+    let ru = r.dot(rig.right)
+    let rv = r.dot(rig.up)
+    let sky = 0.24 + 0.52 * smoothstep(-0.18, 0.65, rv)
+    let top_box = 1.35 * smoothstep(0.42, 0.84, rv)
+        * (1.0 - 0.35 * smoothstep(0.55, 0.95, scalpta.math.abs_f64(ru)))
+    let key_card = 0.78 * smoothstep(0.24, 0.78, ru) * smoothstep(-0.08, 0.48, rv)
+    let fill_card = 0.34 * smoothstep(0.30, 0.85, -ru) * smoothstep(-0.15, 0.45, rv)
+    let horizon_dip = 0.14 * (1.0 - smoothstep(0.0, 0.22, scalpta.math.abs_f64(rv)))
+    let sharp_raw = sky + top_box + key_card + fill_card - horizon_dip
+    let sharp = if sharp_raw > 0.10 { sharp_raw } else { 0.10 }
+    let blur = clamp01(roughness * roughness)
+    sharp + (0.56 - sharp) * blur
+}
+
+/// Precomputed per-triangle linear PBR constants.
+@derive(Copy)
+priv struct PbrMat {
+    pub diffuse_r: f64
+    pub diffuse_g: f64
+    pub diffuse_b: f64
+    pub f0_r: f64
+    pub f0_g: f64
+    pub f0_b: f64
+    pub emissive_r: f64
+    pub emissive_g: f64
+    pub emissive_b: f64
+    pub roughness: f64
+    pub a2: f64
+    pub k_geom: f64
+    pub f_env_cap_r: f64
+    pub f_env_cap_g: f64
+    pub f_env_cap_b: f64
+}
+
+priv fn PbrMat.new(
+    base_r: f64, base_g: f64, base_b: f64,
+    em_r: f64, em_g: f64, em_b: f64,
+    metallic: f64, roughness: f64
+) -> PbrMat {
+    let m = clamp01(metallic)
+    let r = scalpta.math.clamp_f64(roughness, 0.08, 1.0)
+    let ar = scalpta.math.srgb_to_linear(base_r)
+    let ag = scalpta.math.srgb_to_linear(base_g)
+    let ab = scalpta.math.srgb_to_linear(base_b)
+    let f0_r = 0.04 + (ar - 0.04) * m
+    let f0_g = 0.04 + (ag - 0.04) * m
+    let f0_b = 0.04 + (ab - 0.04) * m
+    let kd = 1.0 - m
+    let diffuse_r = ar * kd
+    let diffuse_g = ag * kd
+    let diffuse_b = ab * kd
+    let er_lin = if em_r <= 1.0 { scalpta.math.srgb_to_linear(em_r) } else { em_r * em_r }
+    let eg_lin = if em_g <= 1.0 { scalpta.math.srgb_to_linear(em_g) } else { em_g * em_g }
+    let eb_lin = if em_b <= 1.0 { scalpta.math.srgb_to_linear(em_b) } else { em_b * em_b }
+    let alpha = r * r
+    let a2_raw = alpha * alpha
+    let a2 = if a2_raw > 1e-4 { a2_raw } else { 1e-4 }
+    let rp1 = r + 1.0
+    let k_geom = (rp1 * rp1) * 0.125
+    let one_minus_r = 1.0 - r
+    let f_env_cap_r = if one_minus_r > f0_r { one_minus_r } else { f0_r }
+    let f_env_cap_g = if one_minus_r > f0_g { one_minus_r } else { f0_g }
+    let f_env_cap_b = if one_minus_r > f0_b { one_minus_r } else { f0_b }
+    PbrMat {
+        diffuse_r, diffuse_g, diffuse_b
+        f0_r, f0_g, f0_b
+        emissive_r: er_lin, emissive_g: eg_lin, emissive_b: eb_lin
+        roughness: r, a2, k_geom
+        f_env_cap_r, f_env_cap_g, f_env_cap_b
+    }
+}
+
+/// Evaluate linear Cook-Torrance GGX + studio softbox IBL + ACES filmic -> display sRGB.
+priv fn PbrMat.shade(m: PbrMat, n: scalpta.math.Vec3, v: scalpta.math.Vec3, rig: StudioRig) -> Rgb8 {
+    let ndotv_raw = n.dot(v)
+    let ndotv = if ndotv_raw > 0.001 { ndotv_raw } else { 0.001 }
+    let inv_pi = 1.0 / scalpta.math.PI
+    let g1_v = ndotv * (1.0 - m.k_geom) + m.k_geom
+
+    let lo_r: f64 = 0.0
+    let lo_g: f64 = 0.0
+    let lo_b: f64 = 0.0
+    let lights: [(scalpta.math.Vec3, f64); 3] = [
+        (rig.key_dir, 2.35),
+        (rig.fill_dir, 0.48),
+        (rig.rim_dir, 0.85)
+    ]
+    for li in 0..3u64 {
+        let l = lights[li].0
+        let rad = lights[li].1
+        let ndotl = n.dot(l)
+        if ndotl > 0.0 {
+            let h = l.add(v).normalized()
+            let ndoth_raw = n.dot(h)
+            let ndoth = if ndoth_raw > 0.0 { ndoth_raw } else { 0.0 }
+            let vdoth_raw = v.dot(h)
+            let vdoth = if vdoth_raw > 0.0 { vdoth_raw } else { 0.0 }
+            let denom = ndoth * ndoth * (m.a2 - 1.0) + 1.0
+            let denom_pi = scalpta.math.PI * denom * denom
+            let ndf = m.a2 / (if denom_pi > 1e-6 { denom_pi } else { 1e-6 })
+            let g1_l = ndotl * (1.0 - m.k_geom) + m.k_geom
+            let gv_raw = g1_v * g1_l
+            let vis = 0.25 / (if gv_raw > 1e-5 { gv_raw } else { 1e-5 })
+            let spec_raw = ndf * vis
+            let spec_scalar = if spec_raw < 12.0 { spec_raw } else { 12.0 }
+            let omt = 1.0 - vdoth
+            let fres = omt * omt * omt * omt * omt
+            let scale = rad * ndotl
+            let f_r = m.f0_r + (1.0 - m.f0_r) * fres
+            let f_g = m.f0_g + (1.0 - m.f0_g) * fres
+            let f_b = m.f0_b + (1.0 - m.f0_b) * fres
+            lo_r += ((1.0 - f_r) * m.diffuse_r * inv_pi + f_r * spec_scalar) * scale
+            lo_g += ((1.0 - f_g) * m.diffuse_g * inv_pi + f_g * spec_scalar) * scale
+            lo_b += ((1.0 - f_b) * m.diffuse_b * inv_pi + f_b * spec_scalar) * scale
+        }
+    }
+
+    let hemi = 0.5 + 0.5 * n.dot(rig.up)
+    let amb_irrad = 0.16 + 0.42 * hemi
+    let omv = 1.0 - ndotv
+    let fres_v = omv * omv * omv * omv * omv
+    let r_vec = n.scale(2.0 * ndotv).sub(v)
+    let env_rad = rig.env_radiance(r_vec, m.roughness)
+    let env_att = 1.0 / (1.0 + 0.65 * m.roughness * m.roughness)
+
+    let fe_r = m.f0_r + (m.f_env_cap_r - m.f0_r) * fres_v
+    let fe_g = m.f0_g + (m.f_env_cap_g - m.f0_g) * fres_v
+    let fe_b = m.f0_b + (m.f_env_cap_b - m.f0_b) * fres_v
+    let lin_r = (lo_r + (1.0 - fe_r) * m.diffuse_r * amb_irrad + fe_r * env_rad * env_att + m.emissive_r) * 1.15
+    let lin_g = (lo_g + (1.0 - fe_g) * m.diffuse_g * amb_irrad + fe_g * env_rad * env_att + m.emissive_g) * 1.15
+    let lin_b = (lo_b + (1.0 - fe_b) * m.diffuse_b * amb_irrad + fe_b * env_rad * env_att + m.emissive_b) * 1.15
+    Rgb8 {
+        r: linear_to_srgb_u8(aces_filmic(lin_r))
+        g: linear_to_srgb_u8(aces_filmic(lin_g))
+        b: linear_to_srgb_u8(aces_filmic(lin_b))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Framebuffer, bitmap labels, and projection camera
+// ---------------------------------------------------------------------------
+
 priv struct Framebuffer {
     pub w: u64
     pub h: u64
     pub rgba: Vec<u8>
     pub depth: Vec<f64>
-    pub part_id: Vec<u32>
 }
 
 priv fn Framebuffer.new(w: u64, h: u64, transparent: bool) -> Framebuffer {
     let n = w * h
     let rgba: Vec<u8> = Vec.with_capacity(n * 4)
     let depth: Vec<f64> = Vec.with_capacity(n)
-    let part_id: Vec<u32> = Vec.with_capacity(n)
     for y in 0..h {
         let t = if h > 1 { y.to_f64() / (h - 1).to_f64() } else { 0.0 }
-        // Clean studio vertical gradient backdrop
-        let bg_r = (242.0 - 18.0 * t).to_u8()
-        let bg_g = (245.0 - 18.0 * t).to_u8()
-        let bg_b = (250.0 - 16.0 * t).to_u8()
+        let bg_r = (246.0 - 12.0 * t).to_u8()
+        let bg_g = (248.0 - 11.0 * t).to_u8()
+        let bg_b = (252.0 - 8.0 * t).to_u8()
         let bg_a: u8 = if transparent { 0 } else { 255 }
         for _ in 0..w {
             if transparent {
@@ -117,11 +325,10 @@ priv fn Framebuffer.new(w: u64, h: u64, transparent: bool) -> Framebuffer {
                 rgba.push(bg_b)
                 rgba.push(bg_a)
             }
-            depth.push(std.f64.INFINITY)
-            part_id.push(0)
+            depth.push(2.0)
         }
     }
-    Framebuffer { w, h, rgba, depth, part_id }
+    Framebuffer { w, h, rgba, depth }
 }
 
 priv fn set_pixel(mut fb: Framebuffer, x: u64, y: u64, r: u8, g: u8, b: u8, a: u8) {
@@ -131,6 +338,27 @@ priv fn set_pixel(mut fb: Framebuffer, x: u64, y: u64, r: u8, g: u8, b: u8, a: u
     fb.rgba[idx + 1] = g
     fb.rgba[idx + 2] = b
     fb.rgba[idx + 3] = a
+}
+
+/// Porter-Duff "over" on straight 8-bit color, matching the software studio blend path.
+priv fn blend_pixel(mut fb: Framebuffer, x: u64, y: u64, r: u8, g: u8, b: u8, a_in: f64) {
+    if x >= fb.w || y >= fb.h { return }
+    let a = clamp01(a_in)
+    if a <= 1e-4 { return }
+    let idx = (y * fb.w + x) * 4
+    let weight = a
+    let dst_a = fb.rgba[idx + 3].to_f64() / 255.0
+    if dst_a < 0.999 {
+        let total = a + dst_a * (1.0 - a)
+        let na = (total * 255.0 + 0.5).to_u8()
+        fb.rgba[idx + 3] = na
+        weight = if total > 0.0 { a / total } else { 0.0 }
+    } else {
+        fb.rgba[idx + 3] = 255
+    }
+    fb.rgba[idx] = (fb.rgba[idx].to_f64() * (1.0 - weight) + r.to_f64() * weight).to_u8()
+    fb.rgba[idx + 1] = (fb.rgba[idx + 1].to_f64() * (1.0 - weight) + g.to_f64() * weight).to_u8()
+    fb.rgba[idx + 2] = (fb.rgba[idx + 2].to_f64() * (1.0 - weight) + b.to_f64() * weight).to_u8()
 }
 
 priv fn draw_line(mut fb: Framebuffer, x0_in: i64, y0_in: i64, x1_in: i64, y1_in: i64, r: u8, g: u8, b: u8) {
@@ -153,117 +381,141 @@ priv fn draw_line(mut fb: Framebuffer, x0_in: i64, y0_in: i64, x1_in: i64, y1_in
     }
 }
 
-/// Tiny 5x7 crisp bitmap label renderer for panel headers ("FRONT", "RIGHT", "TOP", "ISO").
-priv fn label_glyph(ch: u8) -> [u8; 7] {
+/// 3x5 bitmap glyph rows packed into 15 bits (bit 14 = top-left). Supports A-Z, 0-9, + - . : /.
+priv fn label_rows(ch: u8) -> u16 {
     let c = if ch >= 'a' && ch <= 'z' { ch - 32 } else { ch }
     match c {
-        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001]
-        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110]
-        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110]
-        'D' => [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110]
-        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111]
-        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000]
-        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110]
-        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001]
-        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110]
-        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001]
-        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111]
-        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001]
-        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001]
-        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110]
-        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000]
-        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001]
-        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110]
-        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100]
-        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110]
-        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100]
-        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001]
-        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001]
-        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100]
-        '0' => [0b01110, 0b10011, 0b10101, 0b10101, 0b11001, 0b10001, 0b01110]
-        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110]
-        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111]
-        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110]
-        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010]
-        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110]
-        '6' => [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110]
-        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000]
-        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110]
-        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110]
-        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100]
-        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000]
-        _ => [0, 0, 0, 0, 0, 0, 0]
+        'A' => 0o75755
+        'B' => 0o75657
+        'C' => 0o74447
+        'D' => 0o65556
+        'E' => 0o74747
+        'F' => 0o74744
+        'G' => 0o74557
+        'H' => 0o55755
+        'I' => 0o22222
+        'J' => 0o11157
+        'K' => 0o56465
+        'L' => 0o44447
+        'M' => 0o57755
+        'N' => 0o75555
+        'O' => 0o25552
+        'P' => 0o75744
+        'Q' => 0o75571
+        'R' => 0o75665
+        'S' => 0o34716
+        'T' => 0o72222
+        'U' => 0o55557
+        'V' => 0o55522
+        'W' => 0o55775
+        'X' => 0o55255
+        'Y' => 0o55722
+        'Z' => 0o71247
+        '0' => 0o75557
+        '1' => 0o26227
+        '2' => 0o71747
+        '3' => 0o71717
+        '4' => 0o55711
+        '5' => 0o74717
+        '6' => 0o74757
+        '7' => 0o71222
+        '8' => 0o75757
+        '9' => 0o75717
+        '+' => 0o02720
+        '-' => 0o00700
+        '.' => 0o00002
+        ':' => 0o02020
+        '/' => 0o11244
+        _ => 0
     }
 }
 
-priv fn draw_label(mut fb: Framebuffer, x0: u64, y0: u64, text: str) {
+priv fn draw_label_styled(
+    mut fb: Framebuffer, x0: u64, y0: u64, text: str, scale: u64, r: u8, g: u8, b: u8
+) {
     for ci in 0..text.len() {
-        let rows = label_glyph(text.byte(ci))
-        let gx = x0 + ci * 6
-        for ry in 0..7u64 {
-            let bits = rows[ry]
-            for cx in 0..5u64 {
-                if (bits & (1u8 << (4 - cx).to_u8())) != 0 {
-                    set_pixel(mut fb, gx + cx, y0 + ry, 45, 52, 64, 255)
+        let rows = label_rows(text.byte(ci))
+        let left = x0 + ci * (4u64 * scale)
+        for cell in 0..15u64 {
+            let shift = (14u64 - cell).to_u16()
+            if ((rows >> shift) & 1u16) != 0 {
+                let col = cell % 3u64
+                let row = cell / 3u64
+                for sy in 0..scale {
+                    for sx in 0..scale {
+                        set_pixel(mut fb, left + col * scale + sx, y0 + row * scale + sy, r, g, b, 255)
+                    }
                 }
             }
         }
     }
 }
 
-/// Orthographic or perspective projection basis for a viewport panel.
+priv fn draw_label(mut fb: Framebuffer, x0: u64, y0: u64, text: str) {
+    draw_label_styled(mut fb, x0, y0, text, 2, 70, 82, 102)
+}
+
+priv fn draw_label_small(mut fb: Framebuffer, x0: u64, y0: u64, text: str, r: u8, g: u8, b: u8) {
+    draw_label_styled(mut fb, x0, y0, text, 1, r, g, b)
+}
+
+@derive(Copy)
 priv struct PanelCam {
     pub origin: scalpta.math.Vec3
     pub right: scalpta.math.Vec3
     pub up: scalpta.math.Vec3
     pub fwd: scalpta.math.Vec3
-    pub ortho_half_w: f64
-    pub ortho_half_h: f64
+    pub cx: f64
+    pub cy: f64
+    pub u_mid: f64
+    pub v_mid: f64
+    pub scale: f64
     pub persp_tan: Option<f64>
+    pub depth_origin: f64
+    pub depth_span: f64
+    pub u_min: f64
+    pub u_max: f64
+    pub v_min: f64
+    pub v_max: f64
     pub px0: u64
     pub py0: u64
     pub pw: u64
     pub ph: u64
 }
 
+/// Orthographic or perspective projection basis for a viewport panel.
 priv fn project_point(cam: PanelCam, p: scalpta.math.Vec3) -> (f64, f64, f64) {
     let rel = p.sub(cam.origin)
     let vx = rel.dot(cam.right)
     let vy = rel.dot(cam.up)
-    let vz = rel.dot(cam.fwd) // positive into scene
-    let (nx, ny) = if cam.persp_tan is .Some(th) {
+    let vz = rel.dot(cam.fwd)
+    if cam.persp_tan is .Some(th) {
         let zsafe = scalpta.math.max_f64(vz, 1e-4)
         let aspect = cam.pw.to_f64() / scalpta.math.max_f64(cam.ph.to_f64(), 1.0)
-        (vx / (zsafe * th * aspect), vy / (zsafe * th))
+        let sx = cam.px0.to_f64() + (0.5 + 0.5 * (vx / (zsafe * th * aspect))) * cam.pw.to_f64()
+        let sy = cam.py0.to_f64() + (0.5 - 0.5 * (vy / (zsafe * th))) * cam.ph.to_f64()
+        let zraw = -1.0 / zsafe
+        let z = (zraw - cam.depth_origin) / cam.depth_span
+        (sx, sy, z)
     } else {
-        (vx / cam.ortho_half_w, vy / cam.ortho_half_h)
+        let sx = cam.cx + (p.dot(cam.right) - cam.u_mid) * cam.scale
+        let sy = cam.cy - (p.dot(cam.up) - cam.v_mid) * cam.scale
+        let z = (p.dot(cam.fwd) - cam.depth_origin) / cam.depth_span
+        (sx, sy, z)
     }
-    let sx = cam.px0.to_f64() + (0.5 + 0.5 * nx) * cam.pw.to_f64()
-    let sy = cam.py0.to_f64() + (0.5 - 0.5 * ny) * cam.ph.to_f64()
-    (sx, sy, vz)
 }
 
-priv fn make_view_cam(
-    view: str
-    bb: scalpta.math.Aabb
-    px0: u64, py0: u64, pw: u64, ph: u64
+priv fn make_ortho_cam(
+    view_dir: scalpta.math.Vec3,
+    world_up: scalpta.math.Vec3,
+    bb: scalpta.math.Aabb,
+    px0: u64, py0: u64, pw: u64, ph: u64,
+    mode: RenderMode,
+    labels: bool
 ) -> PanelCam {
-    let c = bb.center()
-    let diag = scalpta.math.max_f64(bb.diag(), 1e-4)
-    let (eye_dir, up_hint) = match scalpta.units.to_ascii_lower(view) {
-        "front" => (scalpta.math.Vec3.new(0.0, -1.0, 0.0), scalpta.math.Vec3.unit_z())
-        "back" => (scalpta.math.Vec3.new(0.0, 1.0, 0.0), scalpta.math.Vec3.unit_z())
-        "right" => (scalpta.math.Vec3.new(1.0, 0.0, 0.0), scalpta.math.Vec3.unit_z())
-        "left" => (scalpta.math.Vec3.new(-1.0, 0.0, 0.0), scalpta.math.Vec3.unit_z())
-        "top" => (scalpta.math.Vec3.new(0.0, 0.0, 1.0), scalpta.math.Vec3.unit_y())
-        _ => (scalpta.math.Vec3.new(1.0, -1.25, 0.85).normalized(), scalpta.math.Vec3.unit_z())
-    }
-    let fwd = eye_dir.neg().normalized()
-    let right = fwd.cross(up_hint).normalized()
+    let fwd = view_dir.normalized()
+    let right = fwd.cross(world_up).normalized()
     let up = right.cross(fwd).normalized()
-    let eye = c.add(eye_dir.scale(diag * 2.0))
-
-    // Fit bounding box corners snugly inside panel with 16% studio margin
     let corners = [
         scalpta.math.Vec3.new(bb.min.x, bb.min.y, bb.min.z),
         scalpta.math.Vec3.new(bb.max.x, bb.min.y, bb.min.z),
@@ -274,185 +526,1163 @@ priv fn make_view_cam(
         scalpta.math.Vec3.new(bb.min.x, bb.max.y, bb.max.z),
         scalpta.math.Vec3.new(bb.max.x, bb.max.y, bb.max.z)
     ]
-    let max_x: f64 = 1e-4
-    let max_y: f64 = 1e-4
+    let u_min: f64 = std.f64.INFINITY
+    let u_max: f64 = std.f64.NEG_INFINITY
+    let v_min: f64 = std.f64.INFINITY
+    let v_max: f64 = std.f64.NEG_INFINITY
+    let d_min: f64 = std.f64.INFINITY
+    let d_max: f64 = std.f64.NEG_INFINITY
     for p in corners {
-        let r = p.sub(c)
-        max_x = scalpta.math.max_f64(max_x, scalpta.math.abs_f64(r.dot(right)))
-        max_y = scalpta.math.max_f64(max_y, scalpta.math.abs_f64(r.dot(up)))
+        let u = p.dot(right)
+        let v = p.dot(up)
+        let d = p.dot(fwd)
+        if u < u_min { u_min = u } else {}
+        if u > u_max { u_max = u } else {}
+        if v < v_min { v_min = v } else {}
+        if v > v_max { v_max = v } else {}
+        if d < d_min { d_min = d } else {}
+        if d > d_max { d_max = d } else {}
     }
-    let aspect = pw.to_f64() / scalpta.math.max_f64(ph.to_f64(), 1.0)
-    let half_h = scalpta.math.max_f64(max_y, max_x / aspect) * 1.24
-    let half_w = half_h * aspect
+    let u_span = scalpta.math.max_f64(u_max - u_min, 1e-9)
+    let v_span = scalpta.math.max_f64(v_max - v_min, 1e-9)
+    let d_span = scalpta.math.max_f64(d_max - d_min, 1e-9)
+    let u_mid = 0.5 * (u_min + u_max)
+    let v_mid = 0.5 * (v_min + v_max)
+    let vpw = pw.to_f64()
+    let vph = ph.to_f64()
+    let label_pad = if labels { scalpta.math.min_f64(22.0, vph * 0.12) } else { 0.0 }
+    let left_pad = if mode is .Scale { scalpta.math.min_f64(22.0, vpw * 0.12) } else { 0.0 }
+    let bot_pad = if mode is .Scale { scalpta.math.min_f64(18.0, vph * 0.10) } else { 0.0 }
+    let fill_frac = if mode is .Scale { 0.78 } else { 0.86 }
+    let scale = scalpta.math.min_f64(
+        fill_frac * (vpw - left_pad) / u_span,
+        fill_frac * (vph - label_pad - bot_pad) / v_span
+    )
+    let cx = px0.to_f64() + left_pad + 0.5 * (vpw - left_pad)
+    let cy = py0.to_f64() + label_pad + 0.5 * (vph - label_pad - bot_pad)
     PanelCam {
-        origin: eye
-        right
-        up
-        fwd
-        ortho_half_w: half_w
-        ortho_half_h: half_h
+        origin: scalpta.math.Vec3.zero()
+        right, up, fwd
+        cx, cy, u_mid, v_mid, scale
         persp_tan: .None
+        depth_origin: d_min
+        depth_span: d_span
+        u_min, u_max, v_min, v_max
         px0, py0, pw, ph
     }
 }
 
-priv fn rasterize_panel(
-    mut fb: Framebuffer
-    meshes: Vec<scalpta.mesh.PolyMesh>
-    cam: PanelCam
-    mode: RenderMode
-) {
-    // 3-point studio lighting in camera-relative world directions
-    let key_l = cam.right.scale(-0.45).add(cam.up.scale(0.75)).sub(cam.fwd.scale(0.65)).normalized()
-    let fill_l = cam.right.scale(0.70).add(cam.up.scale(0.25)).sub(cam.fwd.scale(0.45)).normalized()
-    let rim_l = cam.up.scale(0.50).add(cam.fwd.scale(0.85)).normalized()
-    let view_d = cam.fwd.neg().normalized()
+priv fn quad_panel_edge_on(a: f64, b: f64) -> bool {
+    let hi = scalpta.math.max_f64(a, b)
+    let lo = scalpta.math.min_f64(a, b)
+    hi > 0.0 && (lo <= 0.0 || hi / lo > 8.0)
+}
 
+priv fn panel_base_spec(idx: u64) -> (str, scalpta.math.Vec3, scalpta.math.Vec3) {
+    match idx {
+        0 => ("F", scalpta.math.Vec3.new(0.0, 1.0, 0.0), scalpta.math.Vec3.unit_z())
+        1 => ("R", scalpta.math.Vec3.new(-1.0, 0.0, 0.0), scalpta.math.Vec3.unit_z())
+        2 => ("T", scalpta.math.Vec3.new(0.0, 0.0, -1.0), scalpta.math.Vec3.unit_y())
+        _ => ("ISO", scalpta.math.Vec3.new(-1.0, 1.0, -0.78), scalpta.math.Vec3.unit_z())
+    }
+}
+
+priv fn panel_spare_spec(idx: u64) -> (str, scalpta.math.Vec3) {
+    match idx {
+        0 => ("ISO-B", scalpta.math.Vec3.new(-1.0, -1.0, -0.78))
+        1 => ("ISO-L", scalpta.math.Vec3.new(1.0, -1.0, -0.78))
+        _ => ("ISO-F", scalpta.math.Vec3.new(1.0, 1.0, -0.78))
+    }
+}
+
+priv fn quad_panels(ext: scalpta.math.Vec3) -> Vec<(str, scalpta.math.Vec3, scalpta.math.Vec3)> {
+    let out: Vec<(str, scalpta.math.Vec3, scalpta.math.Vec3)> = []
+    let spare: u64 = 0
+    for i in 0..4u64 {
+        let projected: Option<(f64, f64)> = match i {
+            0 => .Some((ext.x, ext.z))
+            1 => .Some((ext.y, ext.z))
+            2 => .Some((ext.x, ext.y))
+            _ => .None
+        }
+        let edge_on = false
+        if projected is .Some(pr) {
+            edge_on = quad_panel_edge_on(pr.0, pr.1)
+        }
+        if edge_on {
+            let sp = panel_spare_spec(spare)
+            if spare < 2 { spare += 1 } else { spare = 0 }
+            out.push((sp.0.clone(), sp.1, scalpta.math.Vec3.unit_z()))
+        } else {
+            let bs = panel_base_spec(i)
+            out.push((bs.0.clone(), bs.1, bs.2))
+        }
+    }
+    out
+}
+
+priv fn single_view_spec(view_low: str) -> (str, scalpta.math.Vec3, scalpta.math.Vec3) {
+    match view_low {
+        "front" | "f" => ("FRONT", scalpta.math.Vec3.new(0.0, 1.0, 0.0), scalpta.math.Vec3.unit_z())
+        "back" | "b" => ("BACK", scalpta.math.Vec3.new(0.0, -1.0, 0.0), scalpta.math.Vec3.unit_z())
+        "right" | "r" => ("RIGHT", scalpta.math.Vec3.new(-1.0, 0.0, 0.0), scalpta.math.Vec3.unit_z())
+        "left" | "l" => ("LEFT", scalpta.math.Vec3.new(1.0, 0.0, 0.0), scalpta.math.Vec3.unit_z())
+        "top" | "t" => ("TOP", scalpta.math.Vec3.new(0.0, 0.0, -1.0), scalpta.math.Vec3.unit_y())
+        _ => ("ISO", scalpta.math.Vec3.new(-1.0, 1.0, -0.78), scalpta.math.Vec3.unit_z())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Triangle rasterization (flat, Gouraud smooth, section hatch, translucent)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct ProjTri {
+    pub x0: f64
+    pub y0: f64
+    pub z0: f64
+    pub x1: f64
+    pub y1: f64
+    pub z1: f64
+    pub x2: f64
+    pub y2: f64
+    pub z2: f64
+}
+
+@derive(Copy)
+priv struct TransTri {
+    pub t: ProjTri
+    pub c0: Rgb8
+    pub c1: Rgb8
+    pub c2: Rgb8
+    pub smooth: bool
+    pub alpha: f64
+    pub depth: f64
+}
+
+@derive(Copy)
+priv struct EdgeSeg {
+    pub x0: f64
+    pub y0: f64
+    pub z0: f64
+    pub x1: f64
+    pub y1: f64
+    pub z1: f64
+}
+
+priv fn raster_flat_tri(
+    mut fb: Framebuffer, t: ProjTri, c: Rgb8, px0: i64, py0: i64, px1: i64, py1: i64
+) {
+    let area = (t.x1 - t.x0) * (t.y2 - t.y0) - (t.x2 - t.x0) * (t.y1 - t.y0)
+    if scalpta.math.abs_f64(area) < 1e-6 { return }
+    let inv_area = 1.0 / area
+    let bx0 = std.f64.floor(scalpta.math.min_f64(t.x0, scalpta.math.min_f64(t.x1, t.x2))).to_i64()
+    let by0 = std.f64.floor(scalpta.math.min_f64(t.y0, scalpta.math.min_f64(t.y1, t.y2))).to_i64()
+    let bx1 = std.f64.ceil(scalpta.math.max_f64(t.x0, scalpta.math.max_f64(t.x1, t.x2))).to_i64()
+    let by1 = std.f64.ceil(scalpta.math.max_f64(t.y0, scalpta.math.max_f64(t.y1, t.y2))).to_i64()
+    let ix0 = if bx0 < px0 { px0 } else { bx0 }
+    let iy0 = if by0 < py0 { py0 } else { by0 }
+    let ix1 = if bx1 > px1 { px1 } else { bx1 }
+    let iy1 = if by1 > py1 { py1 } else { by1 }
+    if ix0 > ix1 || iy0 > iy1 { return }
+    let y = iy0
+    while y <= iy1 {
+        let py = y.to_f64() + 0.5
+        let x = ix0
+        while x <= ix1 {
+            let px = x.to_f64() + 0.5
+            let w0 = ((t.x1 - px) * (t.y2 - py) - (t.x2 - px) * (t.y1 - py)) * inv_area
+            let w1 = ((t.x2 - px) * (t.y0 - py) - (t.x0 - px) * (t.y2 - py)) * inv_area
+            let w2 = 1.0 - w0 - w1
+            if w0 >= -1e-6 && w1 >= -1e-6 && w2 >= -1e-6 {
+                let z = w0 * t.z0 + w1 * t.z1 + w2 * t.z2
+                let pidx = y.to_u64() * fb.w + x.to_u64()
+                if z < fb.depth[pidx] {
+                    fb.depth[pidx] = z
+                    let o = pidx * 4
+                    fb.rgba[o] = c.r
+                    fb.rgba[o + 1] = c.g
+                    fb.rgba[o + 2] = c.b
+                    fb.rgba[o + 3] = 255
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn raster_gouraud_tri(
+    mut fb: Framebuffer, t: ProjTri, c0: Rgb8, c1: Rgb8, c2: Rgb8,
+    px0: i64, py0: i64, px1: i64, py1: i64
+) {
+    let area = (t.x1 - t.x0) * (t.y2 - t.y0) - (t.x2 - t.x0) * (t.y1 - t.y0)
+    if scalpta.math.abs_f64(area) < 1e-6 { return }
+    let inv_area = 1.0 / area
+    let bx0 = std.f64.floor(scalpta.math.min_f64(t.x0, scalpta.math.min_f64(t.x1, t.x2))).to_i64()
+    let by0 = std.f64.floor(scalpta.math.min_f64(t.y0, scalpta.math.min_f64(t.y1, t.y2))).to_i64()
+    let bx1 = std.f64.ceil(scalpta.math.max_f64(t.x0, scalpta.math.max_f64(t.x1, t.x2))).to_i64()
+    let by1 = std.f64.ceil(scalpta.math.max_f64(t.y0, scalpta.math.max_f64(t.y1, t.y2))).to_i64()
+    let ix0 = if bx0 < px0 { px0 } else { bx0 }
+    let iy0 = if by0 < py0 { py0 } else { by0 }
+    let ix1 = if bx1 > px1 { px1 } else { bx1 }
+    let iy1 = if by1 > py1 { py1 } else { by1 }
+    if ix0 > ix1 || iy0 > iy1 { return }
+    let y = iy0
+    while y <= iy1 {
+        let py = y.to_f64() + 0.5
+        let x = ix0
+        while x <= ix1 {
+            let px = x.to_f64() + 0.5
+            let w0 = ((t.x1 - px) * (t.y2 - py) - (t.x2 - px) * (t.y1 - py)) * inv_area
+            let w1 = ((t.x2 - px) * (t.y0 - py) - (t.x0 - px) * (t.y2 - py)) * inv_area
+            let w2 = 1.0 - w0 - w1
+            if w0 >= -1e-6 && w1 >= -1e-6 && w2 >= -1e-6 {
+                let z = w0 * t.z0 + w1 * t.z1 + w2 * t.z2
+                let pidx = y.to_u64() * fb.w + x.to_u64()
+                if z < fb.depth[pidx] {
+                    fb.depth[pidx] = z
+                    let o = pidx * 4
+                    fb.rgba[o] = scalpta.math.clamp_f64(w0 * c0.r.to_f64() + w1 * c1.r.to_f64() + w2 * c2.r.to_f64(), 0.0, 255.0).to_u8()
+                    fb.rgba[o + 1] = scalpta.math.clamp_f64(w0 * c0.g.to_f64() + w1 * c1.g.to_f64() + w2 * c2.g.to_f64(), 0.0, 255.0).to_u8()
+                    fb.rgba[o + 2] = scalpta.math.clamp_f64(w0 * c0.b.to_f64() + w1 * c1.b.to_f64() + w2 * c2.b.to_f64(), 0.0, 255.0).to_u8()
+                    fb.rgba[o + 3] = 255
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn raster_hatched_tri(
+    mut fb: Framebuffer, t: ProjTri, px0: i64, py0: i64, px1: i64, py1: i64
+) {
+    let area = (t.x1 - t.x0) * (t.y2 - t.y0) - (t.x2 - t.x0) * (t.y1 - t.y0)
+    if scalpta.math.abs_f64(area) < 1e-6 { return }
+    let inv_area = 1.0 / area
+    let bx0 = std.f64.floor(scalpta.math.min_f64(t.x0, scalpta.math.min_f64(t.x1, t.x2))).to_i64()
+    let by0 = std.f64.floor(scalpta.math.min_f64(t.y0, scalpta.math.min_f64(t.y1, t.y2))).to_i64()
+    let bx1 = std.f64.ceil(scalpta.math.max_f64(t.x0, scalpta.math.max_f64(t.x1, t.x2))).to_i64()
+    let by1 = std.f64.ceil(scalpta.math.max_f64(t.y0, scalpta.math.max_f64(t.y1, t.y2))).to_i64()
+    let ix0 = if bx0 < px0 { px0 } else { bx0 }
+    let iy0 = if by0 < py0 { py0 } else { by0 }
+    let ix1 = if bx1 > px1 { px1 } else { bx1 }
+    let iy1 = if by1 > py1 { py1 } else { by1 }
+    if ix0 > ix1 || iy0 > iy1 { return }
+    let y = iy0
+    while y <= iy1 {
+        let py = y.to_f64() + 0.5
+        let x = ix0
+        while x <= ix1 {
+            let px = x.to_f64() + 0.5
+            let w0 = ((t.x1 - px) * (t.y2 - py) - (t.x2 - px) * (t.y1 - py)) * inv_area
+            let w1 = ((t.x2 - px) * (t.y0 - py) - (t.x0 - px) * (t.y2 - py)) * inv_area
+            let w2 = 1.0 - w0 - w1
+            if w0 >= -1e-6 && w1 >= -1e-6 && w2 >= -1e-6 {
+                let z = w0 * t.z0 + w1 * t.z1 + w2 * t.z2
+                let pidx = y.to_u64() * fb.w + x.to_u64()
+                if z < fb.depth[pidx] {
+                    fb.depth[pidx] = z
+                    let o = pidx * 4
+                    let xu = x.to_u64()
+                    let yu = y.to_u64()
+                    if (xu + yu) % 7u64 < 2u64 {
+                        fb.rgba[o] = 72
+                        fb.rgba[o + 1] = 38
+                        fb.rgba[o + 2] = 30
+                    } else {
+                        fb.rgba[o] = 238
+                        fb.rgba[o + 1] = 146
+                        fb.rgba[o + 2] = 108
+                    }
+                    fb.rgba[o + 3] = 255
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn raster_blend_tri(
+    mut fb: Framebuffer, t: TransTri,
+    px0: i64, py0: i64, px1: i64, py1: i64
+) {
+    let area = (t.t.x1 - t.t.x0) * (t.t.y2 - t.t.y0) - (t.t.x2 - t.t.x0) * (t.t.y1 - t.t.y0)
+    if scalpta.math.abs_f64(area) < 1e-6 { return }
+    let inv_area = 1.0 / area
+    let bx0 = std.f64.floor(scalpta.math.min_f64(t.t.x0, scalpta.math.min_f64(t.t.x1, t.t.x2))).to_i64()
+    let by0 = std.f64.floor(scalpta.math.min_f64(t.t.y0, scalpta.math.min_f64(t.t.y1, t.t.y2))).to_i64()
+    let bx1 = std.f64.ceil(scalpta.math.max_f64(t.t.x0, scalpta.math.max_f64(t.t.x1, t.t.x2))).to_i64()
+    let by1 = std.f64.ceil(scalpta.math.max_f64(t.t.y0, scalpta.math.max_f64(t.t.y1, t.t.y2))).to_i64()
+    let ix0 = if bx0 < px0 { px0 } else { bx0 }
+    let iy0 = if by0 < py0 { py0 } else { by0 }
+    let ix1 = if bx1 > px1 { px1 } else { bx1 }
+    let iy1 = if by1 > py1 { py1 } else { by1 }
+    if ix0 > ix1 || iy0 > iy1 { return }
+    let y = iy0
+    while y <= iy1 {
+        let py = y.to_f64() + 0.5
+        let x = ix0
+        while x <= ix1 {
+            let px = x.to_f64() + 0.5
+            let w0 = ((t.t.x1 - px) * (t.t.y2 - py) - (t.t.x2 - px) * (t.t.y1 - py)) * inv_area
+            let w1 = ((t.t.x2 - px) * (t.t.y0 - py) - (t.t.x0 - px) * (t.t.y2 - py)) * inv_area
+            let w2 = 1.0 - w0 - w1
+            if w0 >= -1e-6 && w1 >= -1e-6 && w2 >= -1e-6 {
+                let z = w0 * t.t.z0 + w1 * t.t.z1 + w2 * t.t.z2
+                let pidx = y.to_u64() * fb.w + x.to_u64()
+                if z < fb.depth[pidx] {
+                    let cr = t.c0.r
+                    let cg = t.c0.g
+                    let cb = t.c0.b
+                    if t.smooth {
+                        cr = scalpta.math.clamp_f64(w0 * t.c0.r.to_f64() + w1 * t.c1.r.to_f64() + w2 * t.c2.r.to_f64(), 0.0, 255.0).to_u8()
+                        cg = scalpta.math.clamp_f64(w0 * t.c0.g.to_f64() + w1 * t.c1.g.to_f64() + w2 * t.c2.g.to_f64(), 0.0, 255.0).to_u8()
+                        cb = scalpta.math.clamp_f64(w0 * t.c0.b.to_f64() + w1 * t.c1.b.to_f64() + w2 * t.c2.b.to_f64(), 0.0, 255.0).to_u8()
+                    }
+                    blend_pixel(mut fb, x.to_u64(), y.to_u64(), cr, cg, cb, t.alpha)
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feature edges, SSAO/silhouettes, ISO ground contact shadow, scale overlay
+// ---------------------------------------------------------------------------
+
+priv fn corner_normal(
+    fnorms: Vec<scalpta.math.Vec3>,
+    v_faces: Vec<Vec<u64>>,
+    fi: u64,
+    vi: u64,
+    cos_thresh: f64
+) -> scalpta.math.Vec3 {
+    let fn_cur = fnorms[fi]
+    let acc = fn_cur
+    for ofi in v_faces[vi] {
+        if ofi != fi && fnorms[ofi].dot(fn_cur) >= cos_thresh {
+            acc = acc.add(fnorms[ofi])
+        }
+    }
+    acc.normalized()
+}
+
+priv fn compute_feature_edges(
+    tm: scalpta.mesh.PolyMesh,
+    fnorms: Vec<scalpta.math.Vec3>,
+    face_opaque: Vec<bool>,
+    mode: RenderMode,
+    crease_angle_deg: Option<f64>,
+    smooth_angle_deg: f64,
+    smooth_explicit: bool
+) -> Vec<(u64, u64)> {
+    let edge_adj: Map<(u64, u64), Vec<u64>> = Map.new()
+    for fi in 0..tm.faces.len() {
+        if !face_opaque[fi] { continue }
+        let fv = tm.faces[fi].verts
+        let n = fv.len()
+        for i in 0..n {
+            let u = fv[i]
+            let v = fv[(i + 1) % n]
+            if u != v {
+                let key = if u < v { (u, v) } else { (v, u) }
+                if edge_adj.remove(key) is .Some(list) {
+                    list.push(fi)
+                    edge_adj.insert(key, move list)
+                } else {
+                    edge_adj.insert(key, [fi])
+                }
+            }
+        }
+    }
+    let explicit_deg = match crease_angle_deg {
+        .Some(a) => a
+        .None => if smooth_explicit { smooth_angle_deg } else { 25.0 }
+    }
+    let cos_thresh = std.f64.cos(scalpta.math.deg_to_rad(scalpta.math.clamp_f64(explicit_deg, 0.0, 180.0)))
+    let out: Vec<(u64, u64)> = []
+    let ekeys = edge_adj.keys_view()
+    for ki in 0..ekeys.len() {
+        let e = ekeys[ki]
+        let sharp = true
+        if edge_adj.get_view(e) is .Some(fl) {
+            if mode is .Wire {
+                sharp = true
+            } else if fl.len() != 2 {
+                sharp = true
+            } else {
+                let n0 = fnorms[fl[0]]
+                let n1 = fnorms[fl[1]]
+                if n0.len_sq() > 1e-18 && n1.len_sq() > 1e-18 {
+                    sharp = n0.dot(n1) < cos_thresh
+                } else {
+                    sharp = false
+                }
+            }
+        }
+        if sharp { out.push(e) }
+    }
+    out
+}
+
+priv fn draw_edge_seg(
+    mut fb: Framebuffer, e: EdgeSeg, cam: PanelCam, r: u8, g: u8, b: u8
+) {
+    let dx = e.x1 - e.x0
+    let dy = e.y1 - e.y0
+    let steps_f = scalpta.math.max_f64(scalpta.math.abs_f64(dx), scalpta.math.abs_f64(dy)).ceil()
+    let steps = steps_f.to_i64()
+    if steps <= 0 || steps > 8192 { return }
+    let inv = 1.0 / steps.to_f64()
+    let x_min = cam.px0.to_i64()
+    let y_min = cam.py0.to_i64()
+    let x_max = cam.px0.to_i64() + cam.pw.to_i64() - 1
+    let y_max = cam.py0.to_i64() + cam.ph.to_i64() - 1
+    let perspective = cam.persp_tan is .Some(_)
+    let infinity_depth = if perspective { (0.0 - cam.depth_origin) / cam.depth_span } else { 0.0 }
+    for s in 0..=steps {
+        let t = s.to_f64() * inv
+        let x = (e.x0 + dx * t).round().to_i64()
+        let y = (e.y0 + dy * t).round().to_i64()
+        if x < x_min || x > x_max || y < y_min || y > y_max { continue }
+        let z = e.z0 + (e.z1 - e.z0) * t
+        let scale = if perspective {
+            scalpta.math.clamp_f64(infinity_depth - z, 0.0, 1.0)
+        } else { 1.0 }
+        let pi = y.to_u64() * fb.w + x.to_u64()
+        if z - 0.0025 * scale <= fb.depth[pi] + 0.001 * scale {
+            let o = pi * 4
+            if fb.rgba[o + 3] < 255 {
+                blend_pixel(mut fb, x.to_u64(), y.to_u64(), r, g, b, 5.0 / 8.0)
+            } else {
+                fb.rgba[o] = ((fb.rgba[o].to_u16() * 3 + r.to_u16() * 5) / 8).to_u8()
+                fb.rgba[o + 1] = ((fb.rgba[o + 1].to_u16() * 3 + g.to_u16() * 5) / 8).to_u8()
+                fb.rgba[o + 2] = ((fb.rgba[o + 2].to_u16() * 3 + b.to_u16() * 5) / 8).to_u8()
+            }
+        }
+    }
+}
+
+/// Fast screen-space ambient occlusion + outer/step depth silhouette pass.
+priv fn apply_ssao(mut fb: Framebuffer, cam: PanelCam) {
+    let x0 = cam.px0 + 1
+    let x1 = cam.px0 + cam.pw - 1
+    let y0 = cam.py0 + 1
+    let y1 = cam.py0 + cam.ph - 1
+    if x0 >= x1 || y0 >= y1 { return }
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let idx = y * fb.w + x
+            let z = fb.depth[idx]
+            if z <= 1.5 {
+                let n0 = fb.depth[idx - 1]
+                let n1 = fb.depth[idx + 1]
+                let n2 = fb.depth[idx - fb.w]
+                let n3 = fb.depth[idx + fb.w]
+                let n4 = fb.depth[idx - fb.w - 1]
+                let n5 = fb.depth[idx - fb.w + 1]
+                let n6 = fb.depth[idx + fb.w - 1]
+                let n7 = fb.depth[idx + fb.w + 1]
+                let max_n = scalpta.math.max_f64(
+                    scalpta.math.max_f64(n0, n1),
+                    scalpta.math.max_f64(
+                        scalpta.math.max_f64(n2, n3),
+                        scalpta.math.max_f64(scalpta.math.max_f64(n4, n5), scalpta.math.max_f64(n6, n7))
+                    )
+                )
+                let min_n = scalpta.math.min_f64(
+                    scalpta.math.min_f64(n0, n1),
+                    scalpta.math.min_f64(
+                        scalpta.math.min_f64(n2, n3),
+                        scalpta.math.min_f64(scalpta.math.min_f64(n4, n5), scalpta.math.min_f64(n6, n7))
+                    )
+                )
+                let max_dz = z - min_n
+                let o = idx * 4
+                if max_n > 1.5 || max_dz > 0.045 {
+                    fb.rgba[o] = ((fb.rgba[o].to_u64() * 3 + 150) >> 3).to_u8()
+                    fb.rgba[o + 1] = ((fb.rgba[o + 1].to_u64() * 3 + 190) >> 3).to_u8()
+                    fb.rgba[o + 2] = ((fb.rgba[o + 2].to_u64() * 3 + 260) >> 3).to_u8()
+                } else if max_dz > 0.0025 {
+                    let occl: f64 = 0.0
+                    let dz0 = z - n0
+                    if dz0 > 0.0025 { occl += dz0 }
+                    let dz1 = z - n1
+                    if dz1 > 0.0025 { occl += dz1 }
+                    let dz2 = z - n2
+                    if dz2 > 0.0025 { occl += dz2 }
+                    let dz3 = z - n3
+                    if dz3 > 0.0025 { occl += dz3 }
+                    let dz4 = z - n4
+                    if dz4 > 0.0025 { occl += dz4 }
+                    let dz5 = z - n5
+                    if dz5 > 0.0025 { occl += dz5 }
+                    let dz6 = z - n6
+                    if dz6 > 0.0025 { occl += dz6 }
+                    let dz7 = z - n7
+                    if dz7 > 0.0025 { occl += dz7 }
+                    let factor = 1.0 - scalpta.math.min_f64(occl * 2.8, 0.32)
+                    fb.rgba[o] = (fb.rgba[o].to_f64() * factor).to_u8()
+                    fb.rgba[o + 1] = (fb.rgba[o + 1].to_f64() * factor).to_u8()
+                    fb.rgba[o + 2] = (fb.rgba[o + 2].to_f64() * factor).to_u8()
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn clamp_grid(v: i64, hi: i64) -> i64 {
+    if v < 0 { 0 } else if v > hi { hi } else { v }
+}
+
+/// Soft height-attenuated ground contact shadow rasterized onto a small blurred z = min_z
+/// floor grid and composited strictly onto background pixels in ISO studio view.
+priv fn apply_iso_ground_shadow(
+    mut fb: Framebuffer, meshes: Vec<scalpta.mesh.PolyMesh>, cam: PanelCam
+) {
+    let det = cam.right.x * cam.up.y - cam.right.y * cam.up.x
+    if scalpta.math.abs_f64(det) < 1e-4 || meshes.is_empty() || cam.scale <= 1e-6 { return }
+    let bb = scalpta.math.Aabb.empty()
+    let has_faces = false
+    for m in meshes {
+        if m.faces.len() > 0 {
+            has_faces = true
+            for v in m.verts {
+                bb.include(v)
+            }
+        }
+    }
+    if !has_faces || !bb.is_valid() { return }
+    let sz = bb.size()
+    let max_xy = scalpta.math.max_f64(scalpta.math.max_f64(sz.x, sz.y), 1e-4)
+    let z_floor = bb.min.z
+    let h_scale = scalpta.math.max_f64(
+        scalpta.math.max_f64(sz.z * 0.42, max_xy * 0.18),
+        1e-4
+    )
+    let pad = max_xy * 0.28
+    let min_x = bb.min.x - pad
+    let max_x = bb.max.x + pad
+    let min_y = bb.min.y - pad
+    let max_y = bb.max.y + pad
+    let span_x = scalpta.math.max_f64(max_x - min_x, 1e-4)
+    let span_y = scalpta.math.max_f64(max_y - min_y, 1e-4)
+    let GRID: u64 = 96
+    let GRID_F: f64 = 96.0
+    let GRID_MAX: i64 = 95
+    let grid: Vec<f64> = Vec.filled(GRID * GRID, 0.0)
+    let inv_gx = (GRID - 1).to_f64() / span_x
+    let inv_gy = (GRID - 1).to_f64() / span_y
+
+    for m in meshes {
+        for fi in 0..m.faces.len() {
+            let f = m.faces[fi]
+            let alpha = if f.material_id < m.materials.len() {
+                let mt = m.materials[f.material_id]
+                clamp01(mt.alpha) * (1.0 - clamp01(mt.transmission) * 0.65)
+            } else { 1.0 }
+            if alpha < 0.25 { continue }
+            let tris = scalpta.mesh.triangulate_face_indices(m, fi)
+            for tri in tris {
+                let v0 = m.verts[tri.0]
+                let v1 = m.verts[tri.1]
+                let v2 = m.verts[tri.2]
+                let h_avg = scalpta.math.max_f64((v0.z + v1.z + v2.z) / 3.0 - z_floor, 0.0)
+                let hr = h_avg / h_scale
+                let strength = (1.0 / (1.0 + hr * hr)) * alpha
+                if strength < 0.02 { continue }
+                let gx0 = (v0.x - min_x) * inv_gx
+                let gy0 = (v0.y - min_y) * inv_gy
+                let gx1 = (v1.x - min_x) * inv_gx
+                let gy1 = (v1.y - min_y) * inv_gy
+                let gx2 = (v2.x - min_x) * inv_gx
+                let gy2 = (v2.y - min_y) * inv_gy
+                let x0f = scalpta.math.clamp_f64(
+                    std.f64.floor(scalpta.math.min_f64(gx0, scalpta.math.min_f64(gx1, gx2))),
+                    0.0, GRID_F - 1.0
+                )
+                let x1f = scalpta.math.clamp_f64(
+                    std.f64.ceil(scalpta.math.max_f64(gx0, scalpta.math.max_f64(gx1, gx2))),
+                    0.0, GRID_F - 1.0
+                )
+                let y0f = scalpta.math.clamp_f64(
+                    std.f64.floor(scalpta.math.min_f64(gy0, scalpta.math.min_f64(gy1, gy2))),
+                    0.0, GRID_F - 1.0
+                )
+                let y1f = scalpta.math.clamp_f64(
+                    std.f64.ceil(scalpta.math.max_f64(gy0, scalpta.math.max_f64(gy1, gy2))),
+                    0.0, GRID_F - 1.0
+                )
+                let x0 = x0f.to_u64()
+                let x1 = x1f.to_u64()
+                let y0 = y0f.to_u64()
+                let y1 = y1f.to_u64()
+                let area = (gx1 - gx0) * (gy2 - gy0) - (gy1 - gy0) * (gx2 - gx0)
+                if scalpta.math.abs_f64(area) <= 1e-6 {
+                    let ix = scalpta.math.clamp_f64(std.f64.round(gx0), 0.0, GRID_F - 1.0).to_u64()
+                    let iy = scalpta.math.clamp_f64(std.f64.round(gy0), 0.0, GRID_F - 1.0).to_u64()
+                    let slot = iy * GRID + ix
+                    if strength > grid[slot] { grid[slot] = strength }
+                    continue
+                }
+                let sign = if area > 0.0 { 1.0 } else { -1.0 }
+                let gy = y0
+                while gy <= y1 {
+                    let py = gy.to_f64() + 0.5
+                    let gx = x0
+                    while gx <= x1 {
+                        let px = gx.to_f64() + 0.5
+                        let e0 = ((gx1 - gx0) * (py - gy0) - (gy1 - gy0) * (px - gx0)) * sign
+                        let e1 = ((gx2 - gx1) * (py - gy1) - (gy2 - gy1) * (px - gx1)) * sign
+                        let e2 = ((gx0 - gx2) * (py - gy2) - (gy0 - gy2) * (px - gx2)) * sign
+                        if e0 >= -0.5 && e1 >= -0.5 && e2 >= -0.5 {
+                            let slot = gy * GRID + gx
+                            if strength > grid[slot] { grid[slot] = strength }
+                        }
+                        gx += 1
+                    }
+                    gy += 1
+                }
+            }
+        }
+    }
+
+    // Three separable 5-tap Gaussian blur passes for a silky studio penumbra.
+    let K: [f64; 5] = [0.0625, 0.25, 0.375, 0.25, 0.0625]
+    let tmp: Vec<f64> = Vec.filled(GRID * GRID, 0.0)
+    for _ in 0..3u64 {
+        for y in 0..GRID {
+            let row = y * GRID
+            for x in 0..GRID {
+                let acc: f64 = 0.0
+                for ki in 0..5u64 {
+                    let sx = clamp_grid(x.to_i64() + ki.to_i64() - 2, GRID_MAX).to_u64()
+                    acc += grid[row + sx] * K[ki]
+                }
+                tmp[row + x] = acc
+            }
+        }
+        for y in 0..GRID {
+            for x in 0..GRID {
+                let acc: f64 = 0.0
+                for ki in 0..5u64 {
+                    let sy = clamp_grid(y.to_i64() + ki.to_i64() - 2, GRID_MAX).to_u64()
+                    acc += tmp[sy * GRID + x] * K[ki]
+                }
+                grid[y * GRID + x] = acc
+            }
+        }
+    }
+
+    let corners = [
+        scalpta.math.Vec3.new(min_x, min_y, z_floor),
+        scalpta.math.Vec3.new(max_x, min_y, z_floor),
+        scalpta.math.Vec3.new(max_x, max_y, z_floor),
+        scalpta.math.Vec3.new(min_x, max_y, z_floor)
+    ]
+    let vp0 = cam.px0.to_i64()
+    let vp1 = cam.py0.to_i64()
+    let vp2 = cam.px0.to_i64() + cam.pw.to_i64()
+    let vp3 = cam.py0.to_i64() + cam.ph.to_i64()
+    let sx_min: f64 = vp2.to_f64()
+    let sx_max: f64 = vp0.to_f64()
+    let sy_min: f64 = vp3.to_f64()
+    let sy_max: f64 = vp1.to_f64()
+    for c in corners {
+        let sx = cam.cx + (c.dot(cam.right) - cam.u_mid) * cam.scale
+        let sy = cam.cy - (c.dot(cam.up) - cam.v_mid) * cam.scale
+        if sx < sx_min { sx_min = sx } else {}
+        if sx > sx_max { sx_max = sx } else {}
+        if sy < sy_min { sy_min = sy } else {}
+        if sy > sy_max { sy_max = sy } else {}
+    }
+    let px0_i = std.f64.floor(sx_min).to_i64()
+    let px1_i = std.f64.ceil(sx_max).to_i64()
+    let py0_i = std.f64.floor(sy_min).to_i64()
+    let py1_i = std.f64.ceil(sy_max).to_i64()
+    let px0c = if px0_i < vp0 { vp0 } else { px0_i }
+    let px1c = if px1_i > vp2 { vp2 } else { px1_i }
+    let py0c = if py0_i < vp1 { vp1 } else { py0_i }
+    let py1c = if py1_i > vp3 { vp3 } else { py1_i }
+    if px0c >= px1c || py0c >= py1c { return }
+
+    let inv_scale = 1.0 / cam.scale
+    let inv_det = 1.0 / det
+    let z_r = z_floor * cam.right.z
+    let z_u = z_floor * cam.up.z
+    let py = py0c
+    while py < py1c {
+        let v_cam = (cam.cy - (py.to_f64() + 0.5)) * inv_scale + cam.v_mid
+        let rhs_v = v_cam - z_u
+        let row = py.to_u64() * fb.w
+        let px = px0c
+        while px < px1c {
+            let pidx = row + px.to_u64()
+            if fb.depth[pidx] > 1.5 {
+                let u_cam = ((px.to_f64() + 0.5) - cam.cx) * inv_scale + cam.u_mid
+                let rhs_u = u_cam - z_r
+                let wx = (cam.up.y * rhs_u - cam.right.y * rhs_v) * inv_det
+                let wy = (cam.right.x * rhs_v - cam.up.x * rhs_u) * inv_det
+                let fx = (wx - min_x) * inv_gx
+                let fy = (wy - min_y) * inv_gy
+                if fx >= 0.0 && fy >= 0.0 && fx < (GRID - 1).to_f64() && fy < (GRID - 1).to_f64() {
+                    let ix = fx.to_u64()
+                    let iy = fy.to_u64()
+                    let tx = fx - ix.to_f64()
+                    let ty = fy - iy.to_f64()
+                    let s00 = grid[iy * GRID + ix]
+                    let s10 = grid[iy * GRID + ix + 1]
+                    let s01 = grid[(iy + 1) * GRID + ix]
+                    let s11 = grid[(iy + 1) * GRID + ix + 1]
+                    let s = (s00 * (1.0 - tx) + s10 * tx) * (1.0 - ty)
+                        + (s01 * (1.0 - tx) + s11 * tx) * ty
+                    if s > 0.005 {
+                        let shade = 1.0 - scalpta.math.min_f64(s * 0.16, 0.18)
+                        let o = pidx * 4
+                        fb.rgba[o] = (fb.rgba[o].to_f64() * shade).to_u8()
+                        fb.rgba[o + 1] = (fb.rgba[o + 1].to_f64() * shade).to_u8()
+                        fb.rgba[o + 2] = (fb.rgba[o + 2].to_f64() * shade).to_u8()
+                    }
+                }
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+priv fn nice_tick_step(target: f64) -> f64 {
+    if !std.f64.is_finite(target) || target <= 0.0 { return 1.0 }
+    let exp = std.f64.floor(std.f64.log10(target))
+    let pow10 = std.f64.pow(10.0, exp)
+    let frac = target / pow10
+    let nice = if frac <= 1.5 { 1.0 } else if frac <= 3.5 { 2.0 } else if frac <= 7.5 { 5.0 } else { 10.0 }
+    nice * pow10
+}
+
+priv fn fmt_tick_num(v_in: f64) -> str {
+    let v = if scalpta.math.abs_f64(v_in) < 1e-9 { 0.0 } else { v_in }
+    if scalpta.math.abs_f64(v - std.f64.round(v)) < 1e-4 && scalpta.math.abs_f64(v) < 1e6 {
+        return "${std.f64.round(v).to_i64()}"
+    } else if scalpta.math.abs_f64(v) >= 10.0 {
+        return scalpta.math.fmt_f64(v, 1)
+    } else if scalpta.math.abs_f64(v) >= 0.1 {
+        return scalpta.math.fmt_f64(v, 2)
+    } else {
+        return scalpta.math.fmt_f64(v, 3)
+    }
+}
+
+priv fn fill_hline(
+    mut fb: Framebuffer, x0: i64, x1: i64, y: i64, r: u8, g: u8, b: u8,
+    vx0: i64, vy0: i64, vx1: i64, vy1: i64
+) {
+    if y < vy0 || y >= vy1 { return }
+    let a = if x0 < x1 { x0 } else { x1 }
+    let c = if x0 > x1 { x0 } else { x1 }
+    let lo = if a < vx0 { vx0 } else { a }
+    let hi = if c > vx1 - 1 { vx1 - 1 } else { c }
+    let x = lo
+    while x <= hi {
+        if x >= 0 && y >= 0 {
+            set_pixel(mut fb, x.to_u64(), y.to_u64(), r, g, b, 255)
+        }
+        x += 1
+    }
+}
+
+priv fn fill_vline(
+    mut fb: Framebuffer, x: i64, y0: i64, y1: i64, r: u8, g: u8, b: u8,
+    vx0: i64, vy0: i64, vx1: i64, vy1: i64
+) {
+    if x < vx0 || x >= vx1 { return }
+    let a = if y0 < y1 { y0 } else { y1 }
+    let c = if y0 > y1 { y0 } else { y1 }
+    let lo = if a < vy0 { vy0 } else { a }
+    let hi = if c > vy1 - 1 { vy1 - 1 } else { c }
+    let y = lo
+    while y <= hi {
+        if y >= 0 && x >= 0 {
+            set_pixel(mut fb, x.to_u64(), y.to_u64(), r, g, b, 255)
+        }
+        y += 1
+    }
+}
+
+priv fn draw_scale_overlay(
+    mut fb: Framebuffer, cam: PanelCam, is_ortho: bool,
+    mesh_size: scalpta.math.Vec3, unit_label: str, show_size_banner: bool
+) {
+    if !std.f64.is_finite(cam.scale) || cam.scale <= 1e-9 { return }
+    let ruler_r: u8 = 74
+    let ruler_g: u8 = 88
+    let ruler_b: u8 = 108
+    let grid_r: u8 = 224
+    let grid_g: u8 = 230
+    let grid_b: u8 = 240
+    let vx0 = cam.px0.to_i64()
+    let vy0 = cam.py0.to_i64()
+    let vx1 = vx0 + cam.pw.to_i64()
+    let vy1 = vy0 + cam.ph.to_i64()
+    let vpw = (vx1 - vx0).to_f64()
+    let vph = (vy1 - vy0).to_f64()
+    let u_min = cam.u_min
+    let u_max = cam.u_max
+    let v_min = cam.v_min
+    let v_max = cam.v_max
+    let step = nice_tick_step(scalpta.math.max_f64(
+        scalpta.math.max_f64(u_max - u_min, v_max - v_min), 1e-4
+    ) / 4.5)
+
+    if is_ortho && vpw >= 96.0 && vph >= 96.0 {
+        let axis_y = vy1 - 14
+        let axis_x = vx0 + 18
+        fill_hline(mut fb, axis_x, vx1 - 6, axis_y, ruler_r, ruler_g, ruler_b, vx0, vy0, vx1, vy1)
+        fill_vline(mut fb, axis_x, vy0 + 22, axis_y, ruler_r, ruler_g, ruler_b, vx0, vy0, vx1, vy1)
+        let u_start = std.f64.floor(u_min / step).to_i64()
+        let u_end = std.f64.ceil(u_max / step).to_i64()
+        let last_lbl_x: i64 = -1000000
+        let k = u_start
+        while k <= u_end {
+            let u = k.to_f64() * step
+            let sx = std.f64.round(cam.cx + (u - cam.u_mid) * cam.scale).to_i64()
+            if sx > axis_x + 2 && sx < vx1 - 6 {
+                let y = vy0 + 22
+                while y < axis_y {
+                    if y >= 0 && sx >= 0 {
+                        let pi = y.to_u64() * fb.w + sx.to_u64()
+                        if fb.depth[pi] > 1.5 {
+                            set_pixel(mut fb, sx.to_u64(), y.to_u64(), grid_r, grid_g, grid_b, 255)
+                        }
+                    }
+                    y += 1
+                }
+                fill_vline(mut fb, sx, axis_y - 3, axis_y + 2, ruler_r, ruler_g, ruler_b, vx0, vy0, vx1, vy1)
+                if sx - last_lbl_x >= 26 {
+                    let lbl = fmt_tick_num(u)
+                    let lw = (lbl.len() * 4).to_i64()
+                    if sx - lw / 2 > axis_x && sx + lw / 2 < vx1 - 2 {
+                        let lx = sx - lw / 2
+                        if lx >= 0 && axis_y + 4 >= 0 {
+                            draw_label_small(mut fb, lx.to_u64(), (axis_y + 4).to_u64(), lbl, ruler_r, ruler_g, ruler_b)
+                        }
+                        last_lbl_x = sx
+                    }
+                }
+            }
+            k += 1
+        }
+        let v_start = std.f64.floor(v_min / step).to_i64()
+        let v_end = std.f64.ceil(v_max / step).to_i64()
+        let last_lbl_y: i64 = 1000000
+        k = v_start
+        while k <= v_end {
+            let v = k.to_f64() * step
+            let sy = std.f64.round(cam.cy - (v - cam.v_mid) * cam.scale).to_i64()
+            if sy > vy0 + 24 && sy < axis_y - 2 {
+                let x = axis_x + 1
+                while x < vx1 - 6 {
+                    if sy >= 0 && x >= 0 {
+                        let pi = sy.to_u64() * fb.w + x.to_u64()
+                        if fb.depth[pi] > 1.5 {
+                            set_pixel(mut fb, x.to_u64(), sy.to_u64(), grid_r, grid_g, grid_b, 255)
+                        }
+                    }
+                    x += 1
+                }
+                fill_hline(mut fb, axis_x - 2, axis_x + 3, sy, ruler_r, ruler_g, ruler_b, vx0, vy0, vx1, vy1)
+                if last_lbl_y - sy >= 14 {
+                    let lbl = fmt_tick_num(v)
+                    if vx0 + 2 >= 0 && sy - 2 >= 0 {
+                        draw_label_small(mut fb, (vx0 + 2).to_u64(), (sy - 2).to_u64(), lbl, ruler_r, ruler_g, ruler_b)
+                    }
+                    last_lbl_y = sy
+                }
+            }
+            k += 1
+        }
+    } else {
+        let bar_world = nice_tick_step((vpw * 0.22) / cam.scale)
+        let bar_px = std.f64.round(bar_world * cam.scale).to_i64()
+        if bar_px >= 12 && bar_px <= (vx1 - vx0) / 2 {
+            let bx1 = vx1 - 10
+            let bx0 = bx1 - bar_px
+            let by = vy1 - 10
+            fill_hline(mut fb, bx0, bx1, by, ruler_r, ruler_g, ruler_b, vx0, vy0, vx1, vy1)
+            fill_hline(mut fb, bx0, bx1, by - 1, ruler_r, ruler_g, ruler_b, vx0, vy0, vx1, vy1)
+            fill_vline(mut fb, bx0, by - 4, by + 2, ruler_r, ruler_g, ruler_b, vx0, vy0, vx1, vy1)
+            fill_vline(mut fb, bx1, by - 4, by + 2, ruler_r, ruler_g, ruler_b, vx0, vy0, vx1, vy1)
+            let lbl = "${fmt_tick_num(bar_world)}${unit_label}"
+            let lw = (lbl.len() * 4).to_i64()
+            let lx = bx0 + (bar_px - lw) / 2
+            if lx >= 0 && by - 9 >= 0 {
+                draw_label_small(mut fb, lx.to_u64(), (by - 9).to_u64(), lbl, ruler_r, ruler_g, ruler_b)
+            }
+        }
+    }
+
+    if show_size_banner && std.f64.is_finite(mesh_size.x) {
+        let banner = "${fmt_tick_num(mesh_size.x)}X${fmt_tick_num(mesh_size.y)}X${fmt_tick_num(mesh_size.z)}${unit_label}"
+        let bw = (banner.len() * 4).to_i64()
+        if vx1 - bw - 8 > vx0 + 48 {
+            let bx = vx1 - bw - 8
+            let by = vy0 + 10
+            if bx >= 0 && by >= 0 {
+                draw_label_small(mut fb, bx.to_u64(), by.to_u64(), banner, ruler_r, ruler_g, ruler_b)
+            }
+        }
+    }
+}
+
+priv fn scale_cam(cam: PanelCam, factor: f64) -> PanelCam {
+    PanelCam {
+        origin: cam.origin
+        right: cam.right
+        up: cam.up
+        fwd: cam.fwd
+        cx: cam.cx / factor
+        cy: cam.cy / factor
+        u_mid: cam.u_mid
+        v_mid: cam.v_mid
+        scale: cam.scale / factor
+        persp_tan: cam.persp_tan
+        depth_origin: cam.depth_origin
+        depth_span: cam.depth_span
+        u_min: cam.u_min
+        u_max: cam.u_max
+        v_min: cam.v_min
+        v_max: cam.v_max
+        px0: (cam.px0.to_f64() / factor).to_u64()
+        py0: (cam.py0.to_f64() / factor).to_u64()
+        pw: (cam.pw.to_f64() / factor).to_u64()
+        ph: (cam.ph.to_f64() / factor).to_u64()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Panel rasterizer
+// ---------------------------------------------------------------------------
+
+priv fn rasterize_panel(
+    mut fb: Framebuffer,
+    meshes: Vec<scalpta.mesh.PolyMesh>,
+    cam: PanelCam,
+    opts: PreviewOptions,
+    is_iso: bool
+) {
+    let rig = StudioRig.from_cam(cam)
+    let mode = opts.mode
+    let crease = opts.crease_angle_deg
     let x_min_clip = cam.px0.to_i64()
     let y_min_clip = cam.py0.to_i64()
     let x_max_clip = (cam.px0 + cam.pw).to_i64() - 1
     let y_max_clip = (cam.py0 + cam.ph).to_i64() - 1
+    let edge_segs: Vec<EdgeSeg> = []
+    let translucent: Vec<TransTri> = []
+    let edge_r: u8 = if mode is .Wire { 26 } else { 32 }
+    let edge_g: u8 = if mode is .Wire { 34 } else { 42 }
+    let edge_b: u8 = if mode is .Wire { 46 } else { 58 }
 
-    // Optional scale grid backdrop
-    if mode is .Scale {
-        let step_px = if cam.pw / 8 < 16 { 16 } else { cam.pw / 8 }
-        let gx = cam.px0 + step_px
-        while gx < cam.px0 + cam.pw {
-            draw_line(mut fb, gx.to_i64(), y_min_clip, gx.to_i64(), y_max_clip, 215, 222, 232)
-            gx += step_px
+    for mi in 0..meshes.len() {
+        let tr_mesh = meshes[mi].triangulated()
+        let nf = tr_mesh.faces.len()
+        if nf == 0 { continue }
+        let nv = tr_mesh.verts.len()
+        let fnorms: Vec<scalpta.math.Vec3> = Vec.with_capacity(nf)
+        for fi in 0..nf {
+            fnorms.push(tr_mesh.face_normal(fi))
         }
-        let gy = cam.py0 + step_px
-        while gy < cam.py0 + cam.ph {
-            draw_line(mut fb, x_min_clip, gy.to_i64(), x_max_clip, gy.to_i64(), 215, 222, 232)
-            gy += step_px
-        }
-    }
-
-    for pi in 0..meshes.len() {
-        let m = if mode is .Section {
-            let bb = meshes[pi].aabb()
-            scalpta.ops.bisect_mesh(meshes[pi], scalpta.math.Vec3.unit_y(), bb.center().y, false, 0)
+        let smooth_deg = if meshes[mi].smooth_explicit { meshes[mi].smooth_angle_deg } else { 35.0 }
+        let cos_smooth = if smooth_deg <= 0.01 {
+            2.0
         } else {
-            meshes[pi].clone()
+            std.f64.cos(scalpta.math.deg_to_rad(scalpta.math.clamp_f64(smooth_deg, 0.0, 180.0)))
         }
-        let tm = m.triangulated()
-        let pid = (pi + 1).to_u32()
+        let v_faces: Vec<Vec<u64>> = Vec.with_capacity(nv)
+        for _ in 0..nv { v_faces.push([]) }
+        for fi in 0..nf {
+            let fverts = tr_mesh.faces[fi].verts
+            for vi in fverts {
+                v_faces[vi].push(fi)
+            }
+        }
 
-        for fi in 0..tm.faces.len() {
-            let f = tm.faces[fi]
+        let face_opaque: Vec<bool> = Vec.with_capacity(nf)
+        for fi in 0..nf {
+            let f = tr_mesh.faces[fi]
+            let op = true
+            if !(mode is .Wire) && f.material_id < tr_mesh.materials.len() {
+                let mat = tr_mesh.materials[f.material_id]
+                let raw_a = clamp01(mat.alpha)
+                let trans = clamp01(mat.transmission)
+                let eff_a = if trans > 1e-4 && raw_a >= 0.995 {
+                    scalpta.math.clamp_f64(1.0 - 0.72 * trans, 0.12, 0.95)
+                } else { raw_a }
+                if eff_a < 0.995 { op = false }
+            }
+            face_opaque.push(op)
+        }
+
+        // Collect crisp feature edges for opaque faces of this mesh.
+        let feat = compute_feature_edges(
+            tr_mesh, fnorms, face_opaque, mode, crease,
+            meshes[mi].smooth_angle_deg, meshes[mi].smooth_explicit
+        )
+        for ei in 0..feat.len() {
+            let e = feat[ei]
+            let (ex0, ey0, ez0) = project_point(cam, tr_mesh.verts[e.0])
+            let (ex1, ey1, ez1) = project_point(cam, tr_mesh.verts[e.1])
+            edge_segs.push(EdgeSeg { x0: ex0, y0: ey0, z0: ez0, x1: ex1, y1: ey1, z1: ez1 })
+        }
+
+        for fi in 0..nf {
+            let f = tr_mesh.faces[fi]
             if f.verts.len() != 3 { continue }
-            let p0 = tm.verts[f.verts[0]]
-            let p1 = tm.verts[f.verts[1]]
-            let p2 = tm.verts[f.verts[2]]
-            let n = p1.sub(p0).cross(p2.sub(p0)).normalized()
+            let n = fnorms[fi]
             if n.len_sq() < 1e-12 { continue }
+            let p0 = tr_mesh.verts[f.verts[0]]
+            let p1 = tr_mesh.verts[f.verts[1]]
+            let p2 = tr_mesh.verts[f.verts[2]]
+
+            let base_r: f64 = 0.66
+            let base_g: f64 = 0.75
+            let base_b: f64 = 0.86
+            let em_r: f64 = 0.0
+            let em_g: f64 = 0.0
+            let em_b: f64 = 0.0
+            let alpha: f64 = 1.0
+            let metallic: f64 = 0.15
+            let roughness: f64 = 0.42
+            let double_sided = false
+            if mode is .Wire {
+                base_r = 0.84
+                base_g = 0.85
+                base_b = 0.87
+                metallic = 0.0
+                roughness = 0.90
+                double_sided = false
+            } else if f.material_id < tr_mesh.materials.len() {
+                let mat = tr_mesh.materials[f.material_id]
+                let raw_a = clamp01(mat.alpha)
+                let trans = clamp01(mat.transmission)
+                alpha = if trans > 1e-4 && raw_a >= 0.995 {
+                    scalpta.math.clamp_f64(1.0 - 0.72 * trans, 0.12, 0.95)
+                } else { raw_a }
+                let em_s = scalpta.math.max_f64(mat.emissive_strength, 0.0)
+                base_r = mat.r
+                base_g = mat.g
+                base_b = mat.b
+                em_r = mat.emissive_r * em_s
+                em_g = mat.emissive_g * em_s
+                em_b = mat.emissive_b * em_s
+                metallic = scalpta.math.clamp_f64(mat.metallic, 0.0, 1.0)
+                roughness = scalpta.math.clamp_f64(mat.roughness, 0.08, 1.0)
+                double_sided = mat.double_sided
+            }
+            let is_cap = (mode is .Section) && (f.has_tag("cap") || f.has_tag("bisect_cap"))
+            let view_dir = if cam.persp_tan is .Some(_) {
+                p0.sub(cam.origin).normalized()
+            } else {
+                cam.fwd
+            }
+            let back_facing = n.dot(view_dir) > 0.05
+            if back_facing && !double_sided { continue }
+            let flip = if back_facing { -1.0 } else { 1.0 }
+            let n_use = n.scale(flip)
+            let view_v = view_dir.neg().normalized()
 
             let (x0, y0, z0) = project_point(cam, p0)
             let (x1, y1, z1) = project_point(cam, p1)
             let (x2, y2, z2) = project_point(cam, p2)
-
             let area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
             if scalpta.math.abs_f64(area) < 1e-6 { continue }
-            let inv_area = 1.0 / area
+            let tri = ProjTri { x0, y0, z0, x1, y1, z1, x2, y2, z2 }
 
-            // Material shading
-            let mat = if f.material_id < tm.materials.len() {
-                tm.materials[f.material_id].clone()
-            } else {
-                scalpta.mesh.Material.default()
+            if is_cap {
+                raster_hatched_tri(mut fb, tri, x_min_clip, y_min_clip, x_max_clip, y_max_clip)
+                continue
             }
-            let rgb: (f64, f64, f64) = if mode is .Wire {
-                (0.84, 0.85, 0.87)
-            } else if mode is .Section && f.has_tag("cap") {
-                (0.86, 0.36, 0.24)
+
+            let pbr = PbrMat.new(base_r, base_g, base_b, em_r, em_g, em_b, metallic, roughness)
+            let cn0 = if cos_smooth <= 1.0 { corner_normal(fnorms, v_faces, fi, f.verts[0], cos_smooth) } else { n }
+            let cn1 = if cos_smooth <= 1.0 { corner_normal(fnorms, v_faces, fi, f.verts[1], cos_smooth) } else { n }
+            let cn2 = if cos_smooth <= 1.0 { corner_normal(fnorms, v_faces, fi, f.verts[2], cos_smooth) } else { n }
+            let smooth_face = cos_smooth <= 1.0 && (
+                cn0.sub(n).len_sq() > 1e-6 || cn1.sub(n).len_sq() > 1e-6 || cn2.sub(n).len_sq() > 1e-6
+            )
+            let c0 = Rgb8 { r: 0, g: 0, b: 0 }
+            let c1 = Rgb8 { r: 0, g: 0, b: 0 }
+            let c2 = Rgb8 { r: 0, g: 0, b: 0 }
+            if smooth_face {
+                c0 = pbr.shade(cn0.scale(flip), view_v, rig)
+                c1 = pbr.shade(cn1.scale(flip), view_v, rig)
+                c2 = pbr.shade(cn2.scale(flip), view_v, rig)
             } else {
-                (mat.r, mat.g, mat.b)
+                let c = pbr.shade(n_use, view_v, rig)
+                c0 = c
+                c1 = c
+                c2 = c
             }
-            let (base_r, base_g, base_b) = rgb
 
-            let nv = if n.dot(view_d) < 0.0 { n.neg() } else { n }
-            let ndl_key = scalpta.math.max_f64(0.0, nv.dot(key_l))
-            let ndl_fill = scalpta.math.max_f64(0.0, nv.dot(fill_l))
-            let ndl_rim = scalpta.math.max_f64(0.0, nv.dot(rim_l))
-            let half_v = key_l.add(view_d).normalized()
-            let shininess = 8.0 + (1.0 - scalpta.math.clamp_f64(mat.roughness, 0.05, 1.0)) * 56.0
-            let spec = std.f64.pow(scalpta.math.max_f64(0.0, nv.dot(half_v)), shininess) * (0.20 + 0.55 * mat.metallic)
-            let diff = 0.22 + 0.68 * ndl_key + 0.24 * ndl_fill + 0.14 * ndl_rim
-            let rr = scalpta.math.clamp_f64(base_r * diff + spec, 0.0, 1.0)
-            let gg = scalpta.math.clamp_f64(base_g * diff + spec, 0.0, 1.0)
-            let bb_c = scalpta.math.clamp_f64(base_b * diff + spec, 0.0, 1.0)
-            let cr = (rr * 255.0).to_u8()
-            let cg = (gg * 255.0).to_u8()
-            let cb = (bb_c * 255.0).to_u8()
-
-            let bx0 = std.f64.floor(scalpta.math.min_f64(x0, scalpta.math.min_f64(x1, x2))).to_i64()
-            let by0 = std.f64.floor(scalpta.math.min_f64(y0, scalpta.math.min_f64(y1, y2))).to_i64()
-            let bx1 = std.f64.ceil(scalpta.math.max_f64(x0, scalpta.math.max_f64(x1, x2))).to_i64()
-            let by1 = std.f64.ceil(scalpta.math.max_f64(y0, scalpta.math.max_f64(y1, y2))).to_i64()
-
-            let ix0 = if bx0 < x_min_clip { x_min_clip } else { bx0 }
-            let iy0 = if by0 < y_min_clip { y_min_clip } else { by0 }
-            let ix1 = if bx1 > x_max_clip { x_max_clip } else { bx1 }
-            let iy1 = if by1 > y_max_clip { y_max_clip } else { by1 }
-            if ix0 > ix1 || iy0 > iy1 { continue }
-
-            let is_cut_hatch = (mode is .Section) && f.has_tag("cap")
-            let y_cur = iy0
-            while y_cur <= iy1 {
-                let py = y_cur.to_f64() + 0.5
-                let x_cur = ix0
-                while x_cur <= ix1 {
-                    let px = x_cur.to_f64() + 0.5
-                    let w0 = ((x1 - px) * (y2 - py) - (x2 - px) * (y1 - py)) * inv_area
-                    let w1 = ((x2 - px) * (y0 - py) - (x0 - px) * (y2 - py)) * inv_area
-                    let w2 = 1.0 - w0 - w1
-                    if w0 >= -1e-6 && w1 >= -1e-6 && w2 >= -1e-6 {
-                        let z = w0 * z0 + w1 * z1 + w2 * z2
-                        let pidx = y_cur.to_u64() * fb.w + x_cur.to_u64()
-                        if z < fb.depth[pidx] {
-                            fb.depth[pidx] = z
-                            fb.part_id[pidx] = pid
-                            if is_cut_hatch && ((x_cur + y_cur) % 8 == 0) {
-                                set_pixel(mut fb, x_cur.to_u64(), y_cur.to_u64(), 130, 40, 25, 255)
-                            } else {
-                                set_pixel(mut fb, x_cur.to_u64(), y_cur.to_u64(), cr, cg, cb, 255)
-                            }
-                        }
-                    }
-                    x_cur += 1
+            if alpha < 0.995 {
+                if alpha > 1e-4 {
+                    translucent.push(TransTri {
+                        t: tri
+                        c0, c1, c2
+                        smooth: smooth_face
+                        alpha: alpha
+                        depth: (z0 + z1 + z2) / 3.0
+                    })
                 }
-                y_cur += 1
+                continue
             }
-
-            if mode is .Wire {
-                draw_line(mut fb, x0.to_i64(), y0.to_i64(), x1.to_i64(), y1.to_i64(), 45, 50, 60)
-                draw_line(mut fb, x1.to_i64(), y1.to_i64(), x2.to_i64(), y2.to_i64(), 45, 50, 60)
-                draw_line(mut fb, x2.to_i64(), y2.to_i64(), x0.to_i64(), y0.to_i64(), 45, 50, 60)
+            if smooth_face {
+                raster_gouraud_tri(
+                    mut fb, tri, c0, c1, c2,
+                    x_min_clip, y_min_clip, x_max_clip, y_max_clip
+                )
+            } else {
+                raster_flat_tri(
+                    mut fb, tri, c0,
+                    x_min_clip, y_min_clip, x_max_clip, y_max_clip
+                )
             }
         }
     }
 
-    // Subtle silhouette / depth-edge outline pass inside panel
-    if !(mode is .Wire) {
-        let x1_end = cam.px0 + cam.pw - 1
-        let y1_end = cam.py0 + cam.ph - 1
-        for y in (cam.py0 + 1)..y1_end {
-            for x in (cam.px0 + 1)..x1_end {
-                let idx = y * fb.w + x
-                let id_c = fb.part_id[idx]
-                if id_c == 0 { continue }
-                let edge = fb.part_id[idx - 1] != id_c
-                    || fb.part_id[idx + 1] != id_c
-                    || fb.part_id[idx - fb.w] != id_c
-                    || fb.part_id[idx + fb.w] != id_c
-                if edge {
-                    let o = idx * 4
-                    fb.rgba[o] = (fb.rgba[o].to_u64() * 55 / 100).to_u8()
-                    fb.rgba[o + 1] = (fb.rgba[o + 1].to_u64() * 55 / 100).to_u8()
-                    fb.rgba[o + 2] = (fb.rgba[o + 2].to_u64() * 55 / 100).to_u8()
-                }
-            }
+    // Crisp dark feature edges on opaque geometry.
+    for ei in 0..edge_segs.len() {
+        draw_edge_seg(mut fb, edge_segs[ei], cam, edge_r, edge_g, edge_b)
+    }
+
+    // Screen-space cavity AO + outer/step depth silhouette pass.
+    apply_ssao(mut fb, cam)
+
+    // Soft ISO studio ground contact shadow (opaque previews only).
+    if is_iso && !opts.transparent {
+        apply_iso_ground_shadow(mut fb, meshes, cam)
+    }
+
+    // Back-to-front alpha-blended translucent pass (depth-tested, no depth writes).
+    if translucent.len() > 1 {
+        translucent.sort_by { a, b =>
+            if a.depth > b.depth { .Less } else if a.depth < b.depth { .Greater } else { .Equal }
         }
+    }
+    for ti in 0..translucent.len() {
+        raster_blend_tri(
+            mut fb, translucent[ti],
+            x_min_clip, y_min_clip, x_max_clip, y_max_clip
+        )
     }
 }
 
@@ -462,72 +1692,154 @@ priv fn downsample_2x(fb: Framebuffer) -> Framebuffer {
     let out = Framebuffer.new(nw, nh, true)
     for y in 0..nh {
         for x in 0..nw {
-            let s00 = ((y * 2) * fb.w + (x * 2)) * 4
-            let s10 = ((y * 2) * fb.w + (x * 2 + 1)) * 4
-            let s01 = ((y * 2 + 1) * fb.w + (x * 2)) * 4
-            let s11 = ((y * 2 + 1) * fb.w + (x * 2 + 1)) * 4
+            let p00 = (y * 2) * fb.w + (x * 2)
+            let p10 = p00 + 1
+            let p01 = p00 + fb.w
+            let p11 = p01 + 1
+            let s00 = p00 * 4
+            let s10 = p10 * 4
+            let s01 = p01 * 4
+            let s11 = p11 * 4
             let d = (y * nw + x) * 4
             for ch in 0..4u64 {
                 let sum = fb.rgba[s00 + ch].to_u64()
                     + fb.rgba[s10 + ch].to_u64()
                     + fb.rgba[s01 + ch].to_u64()
                     + fb.rgba[s11 + ch].to_u64()
-                out.rgba[d + ch] = (sum / 4).to_u8()
+                out.rgba[d + ch] = ((sum + 2) / 4).to_u8()
             }
+            let md = fb.depth[p00]
+            if fb.depth[p10] < md { md = fb.depth[p10] }
+            if fb.depth[p01] < md { md = fb.depth[p01] }
+            if fb.depth[p11] < md { md = fb.depth[p11] }
+            out.depth[y * nw + x] = md
         }
     }
     out
 }
 
-/// Render meshes to PNG bytes using `PreviewOptions` (4-view `quad` or single view).
-pub fn render_png_bytes(meshes: Vec<scalpta.mesh.PolyMesh>, opts: PreviewOptions) -> Vec<u8> {
-    let base_sz = if opts.size < 64 { 64 } else if opts.size > 2048 { 2048 } else { opts.size }
-    let scale = if opts.aa { 2u64 } else { 1u64 }
-    let sz = base_sz * scale
+// ---------------------------------------------------------------------------
+// Public PNG entry points
+// ---------------------------------------------------------------------------
 
+priv fn section_meshes(
+    meshes: Vec<scalpta.mesh.PolyMesh>, view_low: str
+) -> Vec<scalpta.mesh.PolyMesh> {
     let bb = scalpta.math.Aabb.empty()
     for m in meshes { bb.include_aabb(m.aabb()) }
+    if !bb.is_valid() { return meshes.clone() }
+    let c = bb.center()
+    let dir = match view_low {
+        "back" | "b" => scalpta.math.Vec3.new(0.0, 1.0, 0.0)
+        "right" | "r" => scalpta.math.Vec3.new(1.0, 0.0, 0.0)
+        "left" | "l" => scalpta.math.Vec3.new(-1.0, 0.0, 0.0)
+        "top" | "t" => scalpta.math.Vec3.new(0.0, 0.0, 1.0)
+        _ => scalpta.math.Vec3.new(0.0, -1.0, 0.0)
+    }
+    let off = c.dot(dir)
+    let out: Vec<scalpta.mesh.PolyMesh> = []
+    for m in meshes {
+        let cut = scalpta.ops.bisect_mesh(m, dir, off, true, 0)
+        if cut.faces.len() > 0 && cut.verts.len() > 0 {
+            out.push(cut)
+        }
+    }
+    if out.is_empty() { return meshes.clone() }
+    out
+}
+
+/// Render to in-memory RGBA8 pixels (width, height, rgba bytes) without PNG encoding.
+pub fn render_rgba(meshes: Vec<scalpta.mesh.PolyMesh>, opts: PreviewOptions) -> (u64, u64, Vec<u8>) {
+    let base_sz = if opts.size < 64 { 64 } else if opts.size > 2048 { 2048 } else { opts.size }
+    let scale: u64 = if opts.aa { 2 } else { 1 }
+    let sz = base_sz * scale
+    let view_low = scalpta.units.to_ascii_lower(opts.view.trim())
+    let active: Vec<scalpta.mesh.PolyMesh> = if opts.mode is .Section && !meshes.is_empty() {
+        section_meshes(meshes, view_low)
+    } else {
+        meshes.clone()
+    }
+    let bb = scalpta.math.Aabb.empty()
+    for m in active { bb.include_aabb(m.aabb()) }
     if !bb.is_valid() {
         bb = scalpta.math.Aabb { min: scalpta.math.Vec3.splat(-1.0), max: scalpta.math.Vec3.splat(1.0) }
     }
-
     let fb = Framebuffer.new(sz, sz, opts.transparent)
-    let view_low = scalpta.units.to_ascii_lower(opts.view.trim())
+    let overlay_labels: Vec<str> = []
+    let overlay_cams: Vec<PanelCam> = []
 
-    if view_low == "quad" || view_low.is_empty() {
+    let quad = view_low == "quad" || view_low == "all" || view_low.is_empty()
+    if quad {
         let half = sz / 2
-        let panels: [(str, u64, u64); 4] = [
-            ("front", 0, 0),
-            ("right", half, 0),
-            ("top", 0, half),
-            ("iso", half, half)
-        ]
-        for p in panels {
-            let (vname, px, py) = p
-            let cam = make_view_cam(vname, bb, px, py, half, half)
-            rasterize_panel(mut fb, meshes, cam, opts.mode)
-            if opts.labels {
-                draw_label(mut fb, px + 8 * scale, py + 8 * scale, vname)
-            }
-        }
-        // Crisp quadrant divider lines
-        if opts.labels {
-            draw_line(mut fb, half.to_i64(), 0, half.to_i64(), (sz - 1).to_i64(), 190, 198, 210)
-            draw_line(mut fb, 0, half.to_i64(), (sz - 1).to_i64(), half.to_i64(), 190, 198, 210)
+        let panels = quad_panels(bb.size())
+        for pi in 0..4u64 {
+            let lbl = panels[pi].0.clone()
+            let dir = panels[pi].1
+            let up = panels[pi].2
+            let px = if pi % 2 == 0 { 0 } else { half }
+            let py = if pi < 2 { 0 } else { half }
+            let cam = make_ortho_cam(dir, up, bb, px, py, half, half, opts.mode, opts.labels)
+            let is_iso = lbl == "ISO"
+            rasterize_panel(mut fb, active, cam, opts, is_iso)
+            overlay_labels.push(lbl)
+            overlay_cams.push(cam)
         }
     } else {
-        let cam = make_view_cam(view_low, bb, 0, 0, sz, sz)
-        rasterize_panel(mut fb, meshes, cam, opts.mode)
-        if opts.labels {
-            draw_label(mut fb, 10 * scale, 10 * scale, view_low)
-        }
+        let spec = single_view_spec(view_low)
+        let lbl = spec.0.clone()
+        let cam = make_ortho_cam(spec.1, spec.2, bb, 0, 0, sz, sz, opts.mode, opts.labels)
+        rasterize_panel(mut fb, active, cam, opts, lbl == "ISO")
+        overlay_labels.push(lbl)
+        overlay_cams.push(cam)
     }
 
     let final_fb = if opts.aa { downsample_2x(fb) } else { fb }
-    encode_png_rgba(final_fb.w, final_fb.h, final_fb.rgba)
+    let unit_s: str = if opts.unit_label is .Some(u) { u.clone() } else { "" }
+    let mesh_size = bb.size()
+    for oi in 0..overlay_cams.len() {
+        let cam = if opts.aa { scale_cam(overlay_cams[oi], 2.0) } else { overlay_cams[oi] }
+        let lbl = overlay_labels[oi].clone()
+        let is_single = !quad
+        if opts.mode is .Scale {
+            let is_iso_lbl = lbl.starts_with("ISO")
+            draw_scale_overlay(
+                mut final_fb, cam, !is_iso_lbl, mesh_size, unit_s.clone(),
+                is_iso_lbl || is_single
+            )
+        }
+        if opts.labels {
+            let tag = match opts.mode {
+                .Shaded => lbl.clone()
+                .Section => "${lbl}-SEC"
+                .Wire => "${lbl}-WIRE"
+                .Scale => "${lbl}-SCALE"
+            }
+            draw_label(mut final_fb, cam.px0 + 8, cam.py0 + 8, tag)
+        }
+    }
+    if quad && opts.labels {
+        let half = base_sz / 2
+        let x: u64 = 0
+        while x < final_fb.w {
+            set_pixel(mut final_fb, x, half, 196, 204, 218, 255)
+            x += 1
+        }
+        let y: u64 = 0
+        while y < final_fb.h {
+            set_pixel(mut final_fb, half, y, 196, 204, 218, 255)
+            y += 1
+        }
+    }
+    (final_fb.w, final_fb.h, final_fb.rgba)
 }
 
-/// Render using an explicit camera frame (`--camera frame.json`).
+/// Render meshes to PNG bytes using PreviewOptions (4-view quad or single view).
+pub fn render_png_bytes(meshes: Vec<scalpta.mesh.PolyMesh>, opts: PreviewOptions) -> Vec<u8> {
+    let (w, h, rgba) = render_rgba(meshes, opts)
+    encode_png_rgba(w, h, rgba)
+}
+
+/// Render using an explicit camera frame (--camera frame.json).
 pub fn render_camera_png_bytes(meshes: Vec<scalpta.mesh.PolyMesh>, frame: CameraFrame, mode: RenderMode) -> Vec<u8> {
     let w = if frame.width < 1 { 1 } else if frame.width > 2048 { 2048 } else { frame.width }
     let h = if frame.height < 1 { 1 } else if frame.height > 2048 { 2048 } else { frame.height }
@@ -535,82 +1847,179 @@ pub fn render_camera_png_bytes(meshes: Vec<scalpta.mesh.PolyMesh>, frame: Camera
     let right = fwd.cross(frame.up).normalized()
     let up = right.cross(fwd).normalized()
     let aspect = w.to_f64() / h.to_f64()
-    let cam_proj: (f64, f64, Option<f64>) = if frame.ortho_height is .Some(oh) {
-        let hh = scalpta.math.max_f64(oh * 0.5, 1e-6)
-        (hh * aspect, hh, .None)
+    let d_min: f64 = std.f64.INFINITY
+    let d_max: f64 = std.f64.NEG_INFINITY
+    for m in meshes {
+        for v in m.verts {
+            let d = v.sub(frame.eye).dot(fwd)
+            if d < d_min { d_min = d } else {}
+            if d > d_max { d_max = d } else {}
+        }
+    }
+    if !std.f64.is_finite(d_min) { d_min = 0.0; d_max = 1.0 }
+    if d_max <= d_min { d_max = d_min + 1.0 }
+    let cam = PanelCam {
+        origin: frame.eye
+        right, up, fwd
+        cx: w.to_f64() * 0.5
+        cy: h.to_f64() * 0.5
+        u_mid: frame.eye.dot(right)
+        v_mid: frame.eye.dot(up)
+        scale: 1.0
+        persp_tan: .None
+        depth_origin: d_min
+        depth_span: d_max - d_min
+        u_min: 0.0
+        u_max: 0.0
+        v_min: 0.0
+        v_max: 0.0
+        px0: 0, py0: 0, pw: w, ph: h
+    }
+    if frame.ortho_height is .Some(oh) {
+        let ohh = scalpta.math.max_f64(oh, 1e-6)
+        cam = PanelCam {
+            scale: h.to_f64() / ohh
+            persp_tan: .None
+            depth_origin: frame.eye.dot(fwd) + d_min
+            depth_span: d_max - d_min
+            ..cam
+        }
     } else {
         let fov = frame.fov_y_deg ?? 45.0
         let th = std.f64.tan(scalpta.math.deg_to_rad(fov * 0.5))
-        (1.0, 1.0, .Some(th))
-    }
-    let (ohw, ohh, ptan) = cam_proj
-    let cam = PanelCam {
-        origin: frame.eye
-        right
-        up
-        fwd
-        ortho_half_w: ohw
-        ortho_half_h: ohh
-        persp_tan: ptan
-        px0: 0, py0: 0, pw: w, ph: h
+        let tlen = frame.target.sub(frame.eye).len()
+        let near = scalpta.math.max_f64(tlen * 1e-4, 1e-6)
+        let lo: f64 = std.f64.INFINITY
+        let hi: f64 = std.f64.NEG_INFINITY
+        for m in meshes {
+            for v in m.verts {
+                let d = scalpta.math.max_f64(v.sub(frame.eye).dot(fwd), near)
+                let zr = -1.0 / d
+                if zr < lo { lo = zr } else {}
+                if zr > hi { hi = zr } else {}
+            }
+        }
+        let lo_v = lo
+        let hi_v = hi
+        if !std.f64.is_finite(lo_v) || !std.f64.is_finite(hi_v) {
+            lo_v = -1.0
+            hi_v = 0.0
+        }
+        let span = scalpta.math.max_f64(hi_v - lo_v, 1e-12)
+        cam = PanelCam {
+            scale: 1.0
+            persp_tan: .Some(th)
+            depth_origin: hi_v
+            depth_span: span
+            ..cam
+        }
     }
     let fb = Framebuffer.new(w, h, false)
-    rasterize_panel(mut fb, meshes, cam, mode)
+    let opts = PreviewOptions {
+        size: w
+        view: ""
+        mode: mode
+        aa: false
+        labels: false
+        transparent: false
+    }
+    rasterize_panel(mut fb, meshes, cam, opts, false)
     encode_png_rgba(fb.w, fb.h, fb.rgba)
 }
 
-/// Emit a dimensioned 1200x900 3-view + isometric SVG technical blueprint.
-pub fn draw_blueprint_svg(
-    title: str
-    meshes: Vec<scalpta.mesh.PolyMesh>
-    unit: scalpta.units.Unit
-) -> Vec<u8> {
-    let bb = scalpta.math.Aabb.empty()
-    let total_vol: f64 = 0.0
-    let total_faces: u64 = 0
-    for m in meshes {
-        bb.include_aabb(m.aabb())
-        let inv = scalpta.invariants.compute(m)
-        total_vol += inv.volume
-        total_faces += inv.faces
-    }
-    if !bb.is_valid() {
-        bb = scalpta.math.Aabb { min: scalpta.math.Vec3.splat(-1.0), max: scalpta.math.Vec3.splat(1.0) }
-    }
-    let sz = bb.size()
+// ---------------------------------------------------------------------------
+// SVG blueprint
+// ---------------------------------------------------------------------------
 
-    let svg = std.bytes.Bytes.new()
-    svg.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1200\" height=\"900\" viewBox=\"0 0 1200 900\">\n")
-    svg.push_str("  <rect width=\"1200\" height=\"900\" fill=\"#fafbfc\"/>\n")
-    svg.push_str("  <rect x=\"20\" y=\"20\" width=\"1160\" height=\"860\" fill=\"none\" stroke=\"#1f2937\" stroke-width=\"2\"/>\n")
-    svg.push_str("  <line x1=\"600\" y1=\"20\" x2=\"600\" y2=\"780\" stroke=\"#cbd5e1\" stroke-width=\"1\"/>\n")
-    svg.push_str("  <line x1=\"20\" y1=\"400\" x2=\"1180\" y2=\"400\" stroke=\"#cbd5e1\" stroke-width=\"1\"/>\n")
-    svg.push_str("  <line x1=\"20\" y1=\"780\" x2=\"1180\" y2=\"780\" stroke=\"#1f2937\" stroke-width=\"1.5\"/>\n")
-
-    // Four orthographic / isometric projection panels
-    let specs: [(str, str, u64, u64, u64, u64); 4] = [
-        ("FRONT (XZ)", "front", 30, 30, 560, 360),
-        ("RIGHT (YZ)", "right", 610, 30, 560, 360),
-        ("TOP (XY)", "top", 30, 410, 560, 360),
-        ("ISOMETRIC", "iso", 610, 410, 560, 360)
+priv fn blueprint_cam(
+    view_dir: scalpta.math.Vec3,
+    world_up: scalpta.math.Vec3,
+    bb: scalpta.math.Aabb,
+    vx: f64, vy: f64, vw: f64, vh: f64,
+    left: f64, right: f64, top: f64, bottom: f64
+) -> PanelCam {
+    let fwd = view_dir.normalized()
+    let right_v = fwd.cross(world_up).normalized()
+    let up_v = right_v.cross(fwd).normalized()
+    let corners = [
+        scalpta.math.Vec3.new(bb.min.x, bb.min.y, bb.min.z),
+        scalpta.math.Vec3.new(bb.max.x, bb.min.y, bb.min.z),
+        scalpta.math.Vec3.new(bb.min.x, bb.max.y, bb.min.z),
+        scalpta.math.Vec3.new(bb.max.x, bb.max.y, bb.min.z),
+        scalpta.math.Vec3.new(bb.min.x, bb.min.y, bb.max.z),
+        scalpta.math.Vec3.new(bb.max.x, bb.min.y, bb.max.z),
+        scalpta.math.Vec3.new(bb.min.x, bb.max.y, bb.max.z),
+        scalpta.math.Vec3.new(bb.max.x, bb.max.y, bb.max.z)
     ]
+    let u_min: f64 = std.f64.INFINITY
+    let u_max: f64 = std.f64.NEG_INFINITY
+    let v_min: f64 = std.f64.INFINITY
+    let v_max: f64 = std.f64.NEG_INFINITY
+    let d_min: f64 = std.f64.INFINITY
+    let d_max: f64 = std.f64.NEG_INFINITY
+    for p in corners {
+        let u = p.dot(right_v)
+        let v = p.dot(up_v)
+        let d = p.dot(fwd)
+        if u < u_min { u_min = u } else {}
+        if u > u_max { u_max = u } else {}
+        if v < v_min { v_min = v } else {}
+        if v > v_max { v_max = v } else {}
+        if d < d_min { d_min = d } else {}
+        if d > d_max { d_max = d } else {}
+    }
+    let u_span = scalpta.math.max_f64(u_max - u_min, 1e-9)
+    let v_span = scalpta.math.max_f64(v_max - v_min, 1e-9)
+    let fit_w = scalpta.math.max_f64(vw - left - right, 1.0)
+    let fit_h = scalpta.math.max_f64(vh - top - bottom, 1.0)
+    let scale = scalpta.math.min_f64(fit_w / u_span, fit_h / v_span)
+    PanelCam {
+        origin: scalpta.math.Vec3.zero()
+        right: right_v
+        up: up_v
+        fwd: fwd
+        cx: vx + left + 0.5 * fit_w
+        cy: vy + top + 0.5 * fit_h
+        u_mid: 0.5 * (u_min + u_max)
+        v_mid: 0.5 * (v_min + v_max)
+        scale: scale
+        persp_tan: .None
+        depth_origin: d_min
+        depth_span: scalpta.math.max_f64(d_max - d_min, 1e-9)
+        u_min: u_min
+        u_max: u_max
+        v_min: v_min
+        v_max: v_max
+        px0: vx.to_u64()
+        py0: vy.to_u64()
+        pw: vw.to_u64()
+        ph: vh.to_u64()
+    }
+}
 
-    for sp in specs {
-        let (lbl, vname, px, py, pw, ph) = sp
-        svg.push_str("  <text x=\"${px + 12}\" y=\"${py + 22}\" font-family=\"monospace\" font-size=\"13\" font-weight=\"bold\" fill=\"#334155\">$lbl</text>\n")
-        let cam = make_view_cam(vname, bb, px, py, pw, ph)
-        svg.push_str("  <g stroke=\"#0f172a\" stroke-width=\"1.1\" fill=\"none\" stroke-linecap=\"round\">\n")
-        for m in meshes {
-            // Draw sharp / silhouette edges cleanly (dihedral > 18 deg or silhouette)
-            let normals: Vec<scalpta.math.Vec3> = Vec.with_capacity(m.faces.len())
-            for fi in 0..m.faces.len() { normals.push(m.face_normal(fi)) }
-            let edge_adj: Map<(u64, u64), Vec<u64>> = Map.new()
-            for fi in 0..m.faces.len() {
-                let fv = m.faces[fi].verts
-                let n = fv.len()
-                for i in 0..n {
-                    let u = fv[i]
-                    let v = fv[(i + 1) % n]
+priv fn blueprint_face_normals(m: scalpta.mesh.PolyMesh) -> Vec<scalpta.math.Vec3> {
+    let out: Vec<scalpta.math.Vec3> = Vec.with_capacity(m.faces.len())
+    for fi in 0..m.faces.len() {
+        out.push(m.face_normal(fi))
+    }
+    out
+}
+
+priv fn blueprint_edges_for_view(
+    meshes: Vec<scalpta.mesh.PolyMesh>, cam: PanelCam
+) -> Vec<(scalpta.math.Vec3, scalpta.math.Vec3)> {
+    let cos_thresh = std.f64.cos(scalpta.math.deg_to_rad(22.0))
+    let out: Vec<(scalpta.math.Vec3, scalpta.math.Vec3)> = []
+    for m in meshes {
+        let normals = blueprint_face_normals(m)
+        let edge_adj: Map<(u64, u64), Vec<u64>> = Map.new()
+        for fi in 0..m.faces.len() {
+            let fv = m.faces[fi].verts
+            let n = fv.len()
+            for i in 0..n {
+                let u = fv[i]
+                let v = fv[(i + 1) % n]
+                if u != v {
                     let key = if u < v { (u, v) } else { (v, u) }
                     if edge_adj.remove(key) is .Some(list) {
                         list.push(fi)
@@ -620,56 +2029,365 @@ pub fn draw_blueprint_svg(
                     }
                 }
             }
-            let ekeys = edge_adj.keys_view()
-            for ki in 0..ekeys.len() {
-                let e = ekeys[ki]
-                let draw_it = false
-                if edge_adj.get_view(e) is .Some(fl) {
-                    if fl.len() < 2 {
+        }
+        let ekeys = edge_adj.keys_view()
+        for ki in 0..ekeys.len() {
+            let e = ekeys[ki]
+            let draw_it = false
+            if edge_adj.get_view(e) is .Some(fl) {
+                if fl.len() < 2 {
+                    draw_it = true
+                } else {
+                    let n0 = normals[fl[0]]
+                    let n1 = normals[fl[1]]
+                    let d0 = n0.dot(cam.fwd)
+                    let d1 = n1.dot(cam.fwd)
+                    if n0.dot(n1) < cos_thresh || (d0 * d1 <= 0.0 && (d0 != 0.0 || d1 != 0.0)) {
                         draw_it = true
-                    } else {
-                        let n0 = normals[fl[0]]
-                        let n1 = normals[fl[1]]
-                        let d0 = n0.dot(cam.fwd)
-                        let d1 = n1.dot(cam.fwd)
-                        if n0.dot(n1) < 0.94 || (d0 * d1 <= 0.0) {
-                            draw_it = true
-                        }
                     }
                 }
-                if draw_it {
-                    let (u, v) = e
-                    let (x0, y0, _) = project_point(cam, m.verts[u])
-                    let (x1, y1, _) = project_point(cam, m.verts[v])
-                    svg.push_str("    <line x1=\"")
-                    scalpta.math.push_f64_fixed(mut svg, x0, 1)
-                    svg.push_str("\" y1=\"")
-                    scalpta.math.push_f64_fixed(mut svg, y0, 1)
-                    svg.push_str("\" x2=\"")
-                    scalpta.math.push_f64_fixed(mut svg, x1, 1)
-                    svg.push_str("\" y2=\"")
-                    scalpta.math.push_f64_fixed(mut svg, y1, 1)
-                    svg.push_str("\"/>\n")
-                }
+            }
+            if draw_it {
+                out.push((m.verts[e.0], m.verts[e.1]))
             }
         }
+    }
+    out
+}
+
+priv fn blueprint_depth_buffer(
+    meshes: Vec<scalpta.mesh.PolyMesh>, cam: PanelCam
+) -> (Vec<f64>, u64, u64, i64, i64) {
+    let x0 = std.f64.floor(cam.px0.to_f64()).to_i64()
+    let y0 = std.f64.floor(cam.py0.to_f64()).to_i64()
+    let bw = (std.f64.ceil(cam.pw.to_f64()).to_i64() + 2).to_u64()
+    let bh = (std.f64.ceil(cam.ph.to_f64()).to_i64() + 2).to_u64()
+    let db: Vec<f64> = Vec.filled(bw * bh, std.f64.INFINITY)
+    let x1 = x0 + bw.to_i64() - 1
+    let y1 = y0 + bh.to_i64() - 1
+    for m in meshes {
+        let tm = m.triangulated()
+        for fi in 0..tm.faces.len() {
+            let f = tm.faces[fi]
+            if f.verts.len() != 3 { continue }
+            let (ax, ay, az) = project_point(cam, tm.verts[f.verts[0]])
+            let (bx, by, bz) = project_point(cam, tm.verts[f.verts[1]])
+            let (cx, cy, cz) = project_point(cam, tm.verts[f.verts[2]])
+            let area = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay)
+            if scalpta.math.abs_f64(area) < 1e-6 { continue }
+            let inv_area = 1.0 / area
+            let bx0 = std.f64.floor(scalpta.math.min_f64(ax, scalpta.math.min_f64(bx, cx))).to_i64()
+            let by0 = std.f64.floor(scalpta.math.min_f64(ay, scalpta.math.min_f64(by, cy))).to_i64()
+            let bx1 = std.f64.ceil(scalpta.math.max_f64(ax, scalpta.math.max_f64(bx, cx))).to_i64()
+            let by1 = std.f64.ceil(scalpta.math.max_f64(ay, scalpta.math.max_f64(by, cy))).to_i64()
+            let ix0 = if bx0 < x0 { x0 } else { bx0 }
+            let iy0 = if by0 < y0 { y0 } else { by0 }
+            let ix1 = if bx1 > x1 { x1 } else { bx1 }
+            let iy1 = if by1 > y1 { y1 } else { by1 }
+            if ix0 > ix1 || iy0 > iy1 { continue }
+            let y = iy0
+            while y <= iy1 {
+                let py = y.to_f64() + 0.5
+                let x = ix0
+                while x <= ix1 {
+                    let px = x.to_f64() + 0.5
+                    let w0 = ((bx - px) * (cy - py) - (cx - px) * (by - py)) * inv_area
+                    let w1 = ((cx - px) * (ay - py) - (ax - px) * (cy - py)) * inv_area
+                    let w2 = 1.0 - w0 - w1
+                    if w0 >= -1e-6 && w1 >= -1e-6 && w2 >= -1e-6 {
+                        let z = w0 * az + w1 * bz + w2 * cz
+                        let lx = (x - x0).to_u64()
+                        let ly = (y - y0).to_u64()
+                        let idx = ly * bw + lx
+                        if z < db[idx] { db[idx] = z }
+                    }
+                    x += 1
+                }
+                y += 1
+            }
+        }
+    }
+    (db, bw, bh, x0, y0)
+}
+
+priv fn blueprint_split_edge(
+    db: Vec<f64>, bw: u64, bh: u64, x0: i64, y0: i64,
+    cam: PanelCam, a: scalpta.math.Vec3, b: scalpta.math.Vec3
+) -> (Vec<(scalpta.math.Vec3, scalpta.math.Vec3)>, Vec<(scalpta.math.Vec3, scalpta.math.Vec3)>) {
+    let visible: Vec<(scalpta.math.Vec3, scalpta.math.Vec3)> = []
+    let hidden: Vec<(scalpta.math.Vec3, scalpta.math.Vec3)> = []
+    let (ax, ay, az) = project_point(cam, a)
+    let (bx, by, bz) = project_point(cam, b)
+    let len = std.f64.hypot(bx - ax, by - ay)
+    if len < 0.3 { return (visible, hidden) }
+    let steps_f = std.f64.ceil(len / 2.0)
+    let steps = if steps_f < 1.0 { 1 } else if steps_f > 256.0 { 256 } else { steps_f.to_i64() }
+    let eps = 1e-4
+    let prev_state = false
+    let run_start: f64 = 0.0
+    for i in 0..=steps {
+        let t = i.to_f64() / steps.to_f64()
+        let sx = ax + (bx - ax) * t
+        let sy = ay + (by - ay) * t
+        let sz = az + (bz - az) * t
+        let ix = std.f64.round(sx).to_i64()
+        let iy = std.f64.round(sy).to_i64()
+        let vis = true
+        if ix >= x0 && iy >= y0 && ix < x0 + bw.to_i64() && iy < y0 + bh.to_i64() {
+            let lx = (ix - x0).to_u64()
+            let ly = (iy - y0).to_u64()
+            let zz = db[ly * bw + lx]
+            if zz < sz - eps { vis = false }
+        }
+        if i == 0 {
+            prev_state = vis
+            run_start = 0.0
+        } else if vis != prev_state {
+            let tm = (i.to_f64() - 0.5) / steps.to_f64()
+            if tm > run_start + 1e-5 {
+                let seg = (a.lerp(b, run_start), a.lerp(b, tm))
+                if prev_state { visible.push(seg) } else { hidden.push(seg) }
+            }
+            run_start = tm
+            prev_state = vis
+        }
+    }
+    if prev_state {
+        if 1.0 > run_start + 1e-5 {
+            visible.push((a.lerp(b, run_start), b))
+        }
+    } else {
+        if 1.0 > run_start + 1e-5 {
+            hidden.push((a.lerp(b, run_start), b))
+        }
+    }
+    (visible, hidden)
+}
+
+priv fn push_svg_line(
+    mut svg: std.bytes.Bytes, p0: scalpta.math.Vec3, p1: scalpta.math.Vec3, cam: PanelCam
+) {
+    let (x0, y0, _) = project_point(cam, p0)
+    let (x1, y1, _) = project_point(cam, p1)
+    svg.push_str("    <line x1=\"")
+    scalpta.math.push_f64_fixed(mut svg, x0, 1)
+    svg.push_str("\" y1=\"")
+    scalpta.math.push_f64_fixed(mut svg, y0, 1)
+    svg.push_str("\" x2=\"")
+    scalpta.math.push_f64_fixed(mut svg, x1, 1)
+    svg.push_str("\" y2=\"")
+    scalpta.math.push_f64_fixed(mut svg, y1, 1)
+    svg.push_str("\"/>\n")
+}
+
+/// Emit a dimensioned 1200x900 3-view + isometric SVG technical blueprint.
+pub fn draw_blueprint_svg(
+    title: str
+    meshes: Vec<scalpta.mesh.PolyMesh>
+    unit: scalpta.units.Unit
+) -> Vec<u8> {
+    blueprint(title,meshes,unit,false,[])
+}
+
+pub fn draw_annotated_svg(title: str, meshes: Vec<scalpta.mesh.PolyMesh>, unit: scalpta.units.Unit, fits: Vec<FitSpec>) -> Vec<u8> {
+    blueprint(title,meshes,unit,true,fits)
+}
+
+priv fn blueprint(title: str, meshes: Vec<scalpta.mesh.PolyMesh>, unit: scalpta.units.Unit, show_bores: bool, fits: Vec<FitSpec>) -> Vec<u8> {
+    let bores: Vec<scalpta.cad.CylinderFeature> = []
+    if show_bores {
+        for m in meshes {
+            for f in scalpta.cad.geometric_cylinder_features(m) { bores.push(f.clone()) }
+        }
+    }
+    let bb = scalpta.math.Aabb.empty()
+    let total_vol: f64 = 0.0
+    let total_faces: u64 = 0
+    let total_genus: i64 = 0
+    let all_watertight = !meshes.is_empty()
+    let first_verts: u64 = 0
+    for mi in 0..meshes.len() {
+        let m = meshes[mi]
+        if mi == 0 { first_verts = m.verts.len() }
+        bb.include_aabb(m.aabb())
+        let inv = scalpta.invariants.compute(m)
+        total_vol += inv.volume
+        total_faces += inv.faces
+        total_genus += inv.genus
+        if !inv.watertight || inv.non_manifold_edges != 0 {
+            all_watertight = false
+        }
+    }
+    if !bb.is_valid() {
+        bb = scalpta.math.Aabb { min: scalpta.math.Vec3.splat(-1.0), max: scalpta.math.Vec3.splat(1.0) }
+    }
+    let sz = bb.size()
+    let u_sym = unit.symbol()
+
+    let svg = std.bytes.Bytes.new()
+    svg.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1200\" height=\"900\" viewBox=\"0 0 1200 900\">\n")
+    svg.push_str("  <rect width=\"1200\" height=\"900\" fill=\"#f8fafc\"/>\n")
+    svg.push_str("  <rect x=\"20\" y=\"20\" width=\"1160\" height=\"860\" fill=\"none\" stroke=\"#1e293b\" stroke-width=\"2\"/>\n")
+    svg.push_str("  <line x1=\"600\" y1=\"20\" x2=\"600\" y2=\"880\" stroke=\"#cbd5e1\" stroke-width=\"1\" stroke-dasharray=\"6,4\"/>\n")
+    svg.push_str("  <line x1=\"20\" y1=\"450\" x2=\"1180\" y2=\"450\" stroke=\"#cbd5e1\" stroke-width=\"1\" stroke-dasharray=\"6,4\"/>\n")
+    svg.push_str("  <defs><marker id=\"arr\" viewBox=\"0 0 10 10\" refX=\"5\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M 0 1 L 10 5 L 0 9 z\" fill=\"#2563eb\"/></marker></defs>\n")
+
+    let specs: [(str, scalpta.math.Vec3, scalpta.math.Vec3, f64, f64, f64, f64, bool); 4] = [
+        ("FRONT (XZ)", scalpta.math.Vec3.new(0.0, 1.0, 0.0), scalpta.math.Vec3.unit_z(), 20.0, 20.0, 580.0, 430.0, true),
+        ("RIGHT (YZ)", scalpta.math.Vec3.new(-1.0, 0.0, 0.0), scalpta.math.Vec3.unit_z(), 600.0, 20.0, 580.0, 430.0, true),
+        ("TOP (XY)", scalpta.math.Vec3.new(0.0, 0.0, -1.0), scalpta.math.Vec3.unit_y(), 20.0, 450.0, 580.0, 430.0, true),
+        ("ISOMETRIC 3/4", scalpta.math.Vec3.new(-1.0, 1.0, -0.78), scalpta.math.Vec3.unit_z(), 600.0, 450.0, 580.0, 340.0, false)
+    ]
+
+    for sp in specs {
+        let lbl = sp.0
+        let dir = sp.1
+        let up = sp.2
+        let vx = sp.3
+        let vy = sp.4
+        let vw = sp.5
+        let vh = sp.6
+        let has_dims = sp.7
+        let pad: (f64, f64, f64, f64) = if has_dims {
+            (36.0, 116.0, 64.0, 52.0)
+        } else {
+            (36.0, 36.0, 48.0, 24.0)
+        }
+        let cam = blueprint_cam(dir, up, bb, vx, vy, vw, vh, pad.0, pad.1, pad.2, pad.3)
+        svg.push_str("  <text x=\"")
+        scalpta.math.push_f64_fixed(mut svg, vx + 16.0, 1)
+        svg.push_str("\" y=\"")
+        scalpta.math.push_f64_fixed(mut svg, vy + 26.0, 1)
+        svg.push_str("\" font-family=\"ui-monospace, Menlo, monospace\" font-size=\"13\" font-weight=\"700\" fill=\"#475569\">$lbl</text>\n")
+
+        let min_x = cam.cx + (cam.u_min - cam.u_mid) * cam.scale
+        let max_x = cam.cx + (cam.u_max - cam.u_mid) * cam.scale
+        let min_y = cam.cy - (cam.v_max - cam.v_mid) * cam.scale
+        let max_y = cam.cy - (cam.v_min - cam.v_mid) * cam.scale
+
+        let edges = blueprint_edges_for_view(meshes, cam)
+        let (db, bw, bh, dx0, dy0) = blueprint_depth_buffer(meshes, cam)
+        let visible_edges: Vec<(scalpta.math.Vec3, scalpta.math.Vec3)> = []
+        let hidden_edges: Vec<(scalpta.math.Vec3, scalpta.math.Vec3)> = []
+        for ei in 0..edges.len() {
+            let e = edges[ei]
+            let split = blueprint_split_edge(db, bw, bh, dx0, dy0, cam, e.0, e.1)
+            for v in split.0 { visible_edges.push(v) }
+            for h in split.1 { hidden_edges.push(h) }
+        }
+
+        if has_dims && !hidden_edges.is_empty() {
+            svg.push_str("  <g stroke=\"#94a3b8\" stroke-width=\"0.85\" stroke-dasharray=\"4,3\" stroke-linecap=\"round\">\n")
+            for hi in 0..hidden_edges.len() {
+                push_svg_line(mut svg, hidden_edges[hi].0, hidden_edges[hi].1, cam)
+            }
+            svg.push_str("  </g>\n")
+        }
+        svg.push_str("  <g stroke=\"#0f172a\" stroke-width=\"1.35\" stroke-linecap=\"round\">\n")
+        for vi in 0..visible_edges.len() {
+            push_svg_line(mut svg, visible_edges[vi].0, visible_edges[vi].1, cam)
+        }
         svg.push_str("  </g>\n")
+
+        if has_dims {
+            if show_bores { annotate_bores(mut svg,cam,bores,fits) }
+            let dim_h = if lbl.starts_with("FRONT") || lbl.starts_with("TOP") { sz.x } else { sz.y }
+            let dim_v = if lbl.starts_with("TOP") { sz.y } else { sz.z }
+            let dy = max_y + 24.0
+            let dx = max_x + 24.0
+            svg.push_str("  <g stroke=\"#2563eb\" stroke-width=\"1.1\" fill=\"#2563eb\" font-family=\"ui-monospace, Menlo, monospace\" font-size=\"12\">\n")
+            svg.push_str("    <line x1=\"")
+            scalpta.math.push_f64_fixed(mut svg, min_x, 1)
+            svg.push_str("\" y1=\"")
+            scalpta.math.push_f64_fixed(mut svg, max_y, 1)
+            svg.push_str("\" x2=\"")
+            scalpta.math.push_f64_fixed(mut svg, min_x, 1)
+            svg.push_str("\" y2=\"")
+            scalpta.math.push_f64_fixed(mut svg, dy + 5.0, 1)
+            svg.push_str("\" stroke-opacity=\"0.45\"/>\n")
+            svg.push_str("    <line x1=\"")
+            scalpta.math.push_f64_fixed(mut svg, max_x, 1)
+            svg.push_str("\" y1=\"")
+            scalpta.math.push_f64_fixed(mut svg, max_y, 1)
+            svg.push_str("\" x2=\"")
+            scalpta.math.push_f64_fixed(mut svg, max_x, 1)
+            svg.push_str("\" y2=\"")
+            scalpta.math.push_f64_fixed(mut svg, dy + 5.0, 1)
+            svg.push_str("\" stroke-opacity=\"0.45\"/>\n")
+            svg.push_str("    <line x1=\"")
+            scalpta.math.push_f64_fixed(mut svg, min_x, 1)
+            svg.push_str("\" y1=\"")
+            scalpta.math.push_f64_fixed(mut svg, dy, 1)
+            svg.push_str("\" x2=\"")
+            scalpta.math.push_f64_fixed(mut svg, max_x, 1)
+            svg.push_str("\" y2=\"")
+            scalpta.math.push_f64_fixed(mut svg, dy, 1)
+            svg.push_str("\" marker-start=\"url(#arr)\" marker-end=\"url(#arr)\"/>\n")
+            svg.push_str("    <text x=\"")
+            scalpta.math.push_f64_fixed(mut svg, 0.5 * (min_x + max_x), 1)
+            svg.push_str("\" y=\"")
+            scalpta.math.push_f64_fixed(mut svg, dy + 16.0, 1)
+            svg.push_str("\" text-anchor=\"middle\" stroke=\"none\">")
+            svg.push_str(scalpta.math.fmt_f64(dim_h, 3))
+            svg.push_str(" $u_sym</text>\n")
+            svg.push_str("    <line x1=\"")
+            scalpta.math.push_f64_fixed(mut svg, max_x, 1)
+            svg.push_str("\" y1=\"")
+            scalpta.math.push_f64_fixed(mut svg, min_y, 1)
+            svg.push_str("\" x2=\"")
+            scalpta.math.push_f64_fixed(mut svg, dx + 5.0, 1)
+            svg.push_str("\" y2=\"")
+            scalpta.math.push_f64_fixed(mut svg, min_y, 1)
+            svg.push_str("\" stroke-opacity=\"0.45\"/>\n")
+            svg.push_str("    <line x1=\"")
+            scalpta.math.push_f64_fixed(mut svg, max_x, 1)
+            svg.push_str("\" y1=\"")
+            scalpta.math.push_f64_fixed(mut svg, max_y, 1)
+            svg.push_str("\" x2=\"")
+            scalpta.math.push_f64_fixed(mut svg, dx + 5.0, 1)
+            svg.push_str("\" y2=\"")
+            scalpta.math.push_f64_fixed(mut svg, max_y, 1)
+            svg.push_str("\" stroke-opacity=\"0.45\"/>\n")
+            svg.push_str("    <line x1=\"")
+            scalpta.math.push_f64_fixed(mut svg, dx, 1)
+            svg.push_str("\" y1=\"")
+            scalpta.math.push_f64_fixed(mut svg, min_y, 1)
+            svg.push_str("\" x2=\"")
+            scalpta.math.push_f64_fixed(mut svg, dx, 1)
+            svg.push_str("\" y2=\"")
+            scalpta.math.push_f64_fixed(mut svg, max_y, 1)
+            svg.push_str("\" marker-start=\"url(#arr)\" marker-end=\"url(#arr)\"/>\n")
+            svg.push_str("    <text x=\"")
+            scalpta.math.push_f64_fixed(mut svg, dx + 8.0, 1)
+            svg.push_str("\" y=\"")
+            scalpta.math.push_f64_fixed(mut svg, 0.5 * (min_y + max_y) + 4.0, 1)
+            svg.push_str("\" stroke=\"none\">")
+            svg.push_str(scalpta.math.fmt_f64(dim_v, 3))
+            svg.push_str(" $u_sym</text>\n  </g>\n")
+        }
     }
 
-    // Dimension callouts on Front (X, Z) and Top (Y)
-    let sx_s = scalpta.math.fmt_f64_trim(sz.x, 3)
-    let sy_s = scalpta.math.fmt_f64_trim(sz.y, 3)
-    let sz_s = scalpta.math.fmt_f64_trim(sz.z, 3)
-    let u_sym = unit.symbol()
-    svg.push_str("  <text x=\"260\" y=\"382\" font-family=\"monospace\" font-size=\"12\" fill=\"#2563eb\">W = $sx_s $u_sym</text>\n")
-    svg.push_str("  <text x=\"840\" y=\"382\" font-family=\"monospace\" font-size=\"12\" fill=\"#2563eb\">D = $sy_s $u_sym</text>\n")
-    svg.push_str("  <text x=\"260\" y=\"762\" font-family=\"monospace\" font-size=\"12\" fill=\"#2563eb\">H = $sz_s $u_sym</text>\n")
-
-    // Engineering title block
     let vol_s = scalpta.math.fmt_volume(total_vol)
-    svg.push_str("  <text x=\"40\" y=\"816\" font-family=\"monospace\" font-size=\"16\" font-weight=\"bold\" fill=\"#0f172a\">SCALPTA ENGINEERING BLUEPRINT — $title</text>\n")
-    svg.push_str("  <text x=\"40\" y=\"846\" font-family=\"monospace\" font-size=\"13\" fill=\"#475569\">UNITS: $u_sym  |  EXTENTS: $sx_s x $sy_s x $sz_s $u_sym  |  VOLUME: $vol_s ${u_sym}3  |  FACES: $total_faces  |  PARTS: ${meshes.len()}</text>\n")
-    svg.push_str("</svg>\n")
+    let esc_title = title.replace("&", "&amp;").replace("<", "&lt;")
+    let wt_str = if all_watertight { "WATERTIGHT (NM=0)" } else { "NON-MANIFOLD" }
+    let wt_col = if all_watertight { "#059669" } else { "#dc2626" }
+    svg.push_str("  <g font-family=\"ui-monospace, Menlo, monospace\">\n")
+    svg.push_str("    <rect x=\"615\" y=\"795\" width=\"555\" height=\"75\" fill=\"#ffffff\" stroke=\"#1e293b\" stroke-width=\"1.5\"/>\n")
+    svg.push_str("    <line x1=\"615\" y1=\"825\" x2=\"1170\" y2=\"825\" stroke=\"#1e293b\" stroke-width=\"1\"/>\n")
+    svg.push_str("    <line x1=\"900\" y1=\"825\" x2=\"900\" y2=\"870\" stroke=\"#1e293b\" stroke-width=\"1\"/>\n")
+    svg.push_str("    <text x=\"628\" y=\"815\" font-size=\"14\" font-weight=\"700\" fill=\"#0f172a\">PART: $esc_title</text>\n")
+    svg.push_str("    <text x=\"1158\" y=\"815\" text-anchor=\"end\" font-size=\"12\" font-weight=\"700\" fill=\"#2563eb\">SCALPTA CAD</text>\n")
+    svg.push_str("    <text x=\"628\" y=\"844\" font-size=\"11\" fill=\"#334155\">SIZE: ")
+    scalpta.math.push_f64_fixed(mut svg, sz.x, 3)
+    svg.push_str(" x ")
+    scalpta.math.push_f64_fixed(mut svg, sz.y, 3)
+    svg.push_str(" x ")
+    scalpta.math.push_f64_fixed(mut svg, sz.z, 3)
+    svg.push_str(" $u_sym</text>\n")
+    svg.push_str("    <text x=\"628\" y=\"861\" font-size=\"11\" fill=\"#334155\">VOL: $vol_s $u_sym^3  |  GENUS: ${total_genus}</text>\n")
+    svg.push_str("    <text x=\"912\" y=\"844\" font-size=\"11\" fill=\"#334155\">MESH: V=$first_verts F=$total_faces</text>\n")
+    svg.push_str("    <text x=\"912\" y=\"861\" font-size=\"11\" font-weight=\"700\" fill=\"$wt_col\">$wt_str</text>\n")
+    svg.push_str("  </g>\n</svg>\n")
     svg.into_vec()
 }
 

@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace scalpta.import
+
+@derive(Copy)
+priv struct Frame {
+    x: scalpta.math.Vec3
+    y: scalpta.math.Vec3
+    z: scalpta.math.Vec3
+    t: scalpta.math.Vec3
+}
+
+priv fn Frame.vector(f: Frame, v: scalpta.math.Vec3) -> scalpta.math.Vec3 {
+    f.x.scale(v.x).add(f.y.scale(v.y)).add(f.z.scale(v.z))
+}
+
+priv fn Frame.point(f: Frame, v: scalpta.math.Vec3) -> scalpta.math.Vec3 {
+    f.vector(v).add(f.t)
+}
+
+priv fn values(node: std.json.DocNode, key: str, move fallback: Vec<f64>) -> Vec<f64> fails { ImportError } {
+    if node.get(key) is .Some(a) {
+        if !a.is_array() || a.len() != fallback.len() { fail ImportError { message: "invalid node $key" } }
+        for i in 0..fallback.len() {
+            if a.at(i) is .Some(n) && n.as_f64() is .Some(v) && v.is_finite() {
+                fallback[i] = v
+            } else { fail ImportError { message: "invalid node $key value" } }
+        }
+    }
+    fallback
+}
+
+priv fn child_frame(parent: Frame, node: std.json.DocNode) -> Frame fails { ImportError } {
+    let m: Vec<f64> = if node.get("matrix").is_some() {
+        values(node, "matrix", [1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 0.0,0.0,0.0,1.0])?
+    } else {
+        let t = values(node, "translation", [0.0,0.0,0.0])?
+        let s = values(node, "scale", [1.0,1.0,1.0])?
+        let q = values(node, "rotation", [0.0,0.0,0.0,1.0])?
+        trs_matrix(t,s,q)?
+    }
+    matrix_frame(parent,m)
+}
+
+priv fn trs_matrix(t: Vec<f64>, s: Vec<f64>, q: Vec<f64>) -> Vec<f64> fails { ImportError } {
+    let x = q[0]
+    let y = q[1]
+    let z = q[2]
+    let w = q[3]
+    let norm = x*x+y*y+z*z+w*w
+    if norm < 1e-15 { fail ImportError { message: "invalid node quaternion" } }
+    let k = 2.0 / norm
+    [(1.0-k*(y*y+z*z))*s[0], k*(x*y+w*z)*s[0], k*(x*z-w*y)*s[0], 0.0,
+     k*(x*y-w*z)*s[1], (1.0-k*(x*x+z*z))*s[1], k*(y*z+w*x)*s[1], 0.0,
+     k*(x*z+w*y)*s[2], k*(y*z-w*x)*s[2], (1.0-k*(x*x+y*y))*s[2], 0.0,
+     t[0],t[1],t[2],1.0]
+}
+
+priv fn matrix_frame(parent: Frame,m: Vec<f64>) -> Frame {
+    Frame {
+        x: parent.vector(scalpta.math.Vec3.new(m[0],m[1],m[2]))
+        y: parent.vector(scalpta.math.Vec3.new(m[4],m[5],m[6]))
+        z: parent.vector(scalpta.math.Vec3.new(m[8],m[9],m[10]))
+        t: parent.point(scalpta.math.Vec3.new(m[12],m[13],m[14]))
+    }
+}
+
+priv struct Visit {
+    index: u64
+    frame: Frame
+    path: str
+    ancestry: Map<str,scalpta.assemblies.Trs> = Map.new()
+    rigid: bool = true
+}
+
+priv fn place_nodes(root: std.json.DocNode, parts: Vec<ImportedPart>, scale: f64, yup: bool, max_faces: u64, bin: [u8]) -> Vec<ImportedPart> fails { ImportError } {
+    let base = Frame {
+        x: scalpta.math.Vec3.new(scale,0.0,0.0)
+        y: if yup { scalpta.math.Vec3.new(0.0,0.0,scale) } else { scalpta.math.Vec3.new(0.0,scale,0.0) }
+        z: if yup { scalpta.math.Vec3.new(0.0,-scale,0.0) } else { scalpta.math.Vec3.new(0.0,0.0,scale) }
+        t: scalpta.math.Vec3.zero()
+    }
+    let out: Vec<ImportedPart> = []
+    let .Some(nodes) = root.get("nodes") else {
+        for p in parts {
+            if p.mesh.faces.is_empty() { continue }
+            let mesh = p.mesh.clone()
+            for v in mut mesh.verts { v = base.point(v) }
+            mesh.weld(1e-6)
+            out.push(ImportedPart { name: p.name.clone(), mesh })
+        }
+        return out
+    }
+    let queue: Vec<Visit> = []
+    if root.get("scenes") is .Some(scenes) {
+        let index = if root.get("scene") is .Some(si) { si.as_u64() ?? 0 } else { 0 }
+        if scenes.at(index) is .Some(scene) && scene.get("nodes") is .Some(ids) {
+            for i in 0..ids.len() {
+                if ids.at(i) is .Some(id) { queue.push(Visit { index: id.as_u64() ?? nodes.len(), frame: base, path: "" }) }
+            }
+        }
+    } else {
+        let children: Set<u64> = Set.new()
+        for i in 0..nodes.len() {
+            if nodes.at(i) is .Some(n) && n.get("children") is .Some(ids) {
+                for j in 0..ids.len() {
+                    if ids.at(j) is .Some(id) { let _ = children.insert(id.as_u64() ?? nodes.len()) }
+                }
+            }
+        }
+        for i in 0..nodes.len() {
+            if !children.contains(i) { queue.push(Visit { index: i, frame: base, path: "" }) }
+        }
+    }
+    let seen: Set<u64> = Set.new()
+    let names: Set<str> = Set.new()
+    let count: u64 = 0
+    let cursor: u64 = 0
+    while cursor < queue.len() {
+        let visit = queue[cursor].clone()
+        cursor += 1
+        let idx = visit.index
+        if seen.contains(idx) { fail ImportError { message: "repeated GLB node $idx" } }
+        let _ = seen.insert(idx)
+        let .Some(node) = nodes.at(idx) else { fail ImportError { message: "invalid GLB node index" } }
+        let frame = child_frame(visit.frame, node)?
+        let label = if node.get("name") is .Some(n) { n.as_str() ?? "" } else { "" }
+        if node.get("mesh") is .Some(ref_id) {
+            let mi = ref_id.as_u64() ?? parts.len()
+            if mi >= parts.len() { fail ImportError { message: "invalid GLB mesh index" } }
+            let budget = (max_faces-count)/std.num.max(parts[mi].mesh.faces.len(),1)
+            let placements = instance_frames(root,node,frame,bin,budget)?
+            for j in 0..placements.len() {
+                let placed = placements[j]
+                count += parts[mi].mesh.faces.len()
+                if count > max_faces { fail ImportError { message: "GLB exceeds face limit $max_faces" } }
+                let mesh = parts[mi].mesh.clone()
+                for v in mut mesh.verts { v = placed.point(v) }
+                if placed.x.cross(placed.y).dot(placed.z) < 0.0 { mesh.flip_winding() }
+                mesh.weld(1e-6)
+                if !visit.path.is_empty() {
+                    mesh.imported_frames = visit.ancestry.clone()
+                    mesh.rigid_groups = visit.rigid
+                    mesh.group = .Some(visit.path.clone())
+                    mesh.group_pivot = .Some(scalpta.mesh.Pivot.point(visit.frame.t))
+                }
+                let name = if label.is_empty() { parts[mi].name.clone() } else { label.clone() }
+                if placements.len() > 1 { name = "${name}_$j" }
+                while names.contains(name) { name = "${name}_$idx" }
+                let _ = names.insert(name.clone())
+                if !mesh.faces.is_empty() { out.push(ImportedPart { name, mesh }) }
+            }
+        }
+        if node.get("children") is .Some(ids) {
+            let segment = if label.is_empty() { "node_$idx" } else { label.clone() }
+            let path = if visit.path.is_empty() { segment.clone() } else { "${visit.path}/$segment" }
+            if path.len() > 4096 { fail ImportError { message: "GLB group path too long" } }
+            let ancestry = visit.ancestry.clone()
+            let transform = group_transform(frame,scale,yup)
+            if transform is .Some(t) { ancestry.insert(path.clone(),t) }
+            let rigid = visit.rigid && transform.is_some()
+            for j in 0..ids.len() {
+                if ids.at(j) is .Some(id) { queue.push(Visit { index: id.as_u64() ?? nodes.len(), frame, path: path.clone(), rigid, ancestry: ancestry.clone() }) }
+            }
+        }
+    }
+    out
+}
+
+test "GLB shared meshes retain world transforms and group origins" {
+    let a = scalpta.primitives.make_box(2.0,3.0,4.0)
+    a.group = .Some("rack")
+    a.group_pivot = .Some(scalpta.mesh.Pivot.point(scalpta.math.Vec3.new(2.0,3.0,5.0)))
+    let b = a.clone()
+    for v in mut b.verts { v = v.add(scalpta.math.Vec3.new(8.0,9.0,10.0)) }
+    let data = scalpta.export.write_glb_bytes(["a","b"], [a,b], .Millimeter, .Center, 35.0)
+    let parts = import_glb_parts(data.view_of(), .Millimeter, .None)?
+    assert parts.len() == 2
+    for part in parts {
+        let inv = scalpta.invariants.compute(part.mesh)
+        assert part.mesh.group == .Some("rack")
+        assert std.f64.abs(inv.volume - 24.0) < 0.001
+        if part.name == "b" {
+            assert inv.bbox_min.sub(scalpta.math.Vec3.new(7.0,7.5,8.0)).len() < 0.001
+        } else { assert part.name == "a" }
+    }
+}
+
+priv fn group_transform(f: Frame, scale: f64, yup: bool) -> Option<scalpta.assemblies.Trs> {
+    let x = f.x.div(scale)
+    let y = if yup { f.z.div(-scale) } else { f.y.div(scale) }
+    let z = if yup { f.y.div(scale) } else { f.z.div(scale) }
+    for v in [x,y,z] { if std.f64.abs(v.len_sq()-1.0) > 1e-5 { return .None } }
+    if x.cross(y).sub(z).len() > 1e-5 || std.f64.abs(x.dot(y)) > 1e-5 { return .None }
+    let rotation = scalpta.math.Mat3 {
+        m00: x.x, m01: y.x, m02: z.x
+        m10: x.y, m11: y.y, m12: z.y
+        m20: x.z, m21: y.z, m22: z.z
+    }
+    .Some(scalpta.assemblies.Trs { rotation, translation: f.t, scale: scalpta.math.Vec3.splat(1.0) })
+}
+
+priv fn instance_frames(root: std.json.DocNode, node: std.json.DocNode, parent: Frame, bin: [u8], limit: u64) -> Vec<Frame> fails { ImportError } {
+    let .Some(ext) = node.get("extensions") else { return [parent] }
+    let .Some(gpu) = ext.get("EXT_mesh_gpu_instancing") else { return [parent] }
+    let bad = ImportError { message: "invalid or oversized GPU instance attributes (expected float TRS)" }
+    let attrs = gpu.get("attributes") ?? fail bad
+    let accs = root.get("accessors") ?? fail bad
+    let views = root.get("bufferViews") ?? fail bad
+    let streams: Vec<(u64,u64)> = []
+    let count: u64 = 0
+    for key in ["TRANSLATION","ROTATION","SCALE"] {
+        let .Some(id) = attrs.get(key) else { streams.push((0,0)); continue }
+        let idx = id.as_u64() ?? fail bad
+        let (off,n,ct) = read_accessor_meta(accs,views,idx) ?? fail bad
+        if ct != 5126 || n == 0 || n > 100000 || n > limit || (count != 0 && n != count) { fail bad }
+        count = n
+        let acc = accs.at(idx) ?? fail bad
+        let ty = if key == "ROTATION" { "VEC4" } else { "VEC3" }
+        if ((acc.get("type") ?? fail bad).as_str() ?? "") != ty { fail bad }
+        let width: u64 = if key == "ROTATION" { 16 } else { 12 }
+        let vi = (acc.get("bufferView") ?? fail bad).as_u64() ?? fail bad
+        let bv = views.at(vi) ?? fail bad
+        let stride = if bv.get("byteStride") is .Some(s) { s.as_u64() ?? 0 } else { width }
+        let len = (bv.get("byteLength") ?? fail bad).as_u64() ?? fail bad
+        let rel = if acc.get("byteOffset") is .Some(r) { r.as_u64() ?? 0 } else { 0 }
+        if stride < width || stride > 252 { fail bad }
+        let span = (n-1)*stride+width
+        if off+span > bin.len() || rel+span > len { fail bad }
+        streams.push((off,stride))
+    }
+    if count == 0 { fail bad }
+    let frames: Vec<Frame> = []
+    for i in 0..count {
+        let rows: Vec<Vec<f64>> = [[0.0,0.0,0.0],[0.0,0.0,0.0,1.0],[1.0,1.0,1.0]]
+        for k in 0..3 {
+            let (off,stride) = streams[k]
+            if stride == 0 { continue }
+            for j in 0..rows[k].len() {
+                let f = read_f32_le(bin,off+i*stride+j*4)
+                if !f.is_finite() { fail bad }
+                rows[k][j] = f
+            }
+        }
+        frames.push(matrix_frame(parent,trs_matrix(rows[0],rows[2],rows[1])?))
+    }
+    frames
+}

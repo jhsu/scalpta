@@ -12,7 +12,7 @@ function Invoke-WebRequest {
 }
 try {
     ./install.ps1 -NoPath
-    $env:SCALPTA_VERSION = 'v0.1.0'
+    $env:SCALPTA_VERSION = 'v0.2.0'
     ./install.ps1 -NoPath
     $hash = '0' * 64
     try {
